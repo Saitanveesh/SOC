@@ -1,0 +1,31 @@
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+config/lab.local.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Lab evidence and machine images
+*.pcap
+*.pcapng
+*.evtx
+*.log
+*.qcow2
+*.vmdk
+*.vdi
+*.iso
+*.ova
+*.tar
+*.tar.gz
+evidence/
+offline/packages/
+reports/private/
+
+# Local development
+__pycache__/
+.venv/
+node_modules/
+.DS_Store

@@ -1,0 +1,43 @@
+{
+  "instance_id": "PTI-01",
+  "deployment_status": "planned",
+  "roles": {
+    "attacker": {
+      "host": "",
+      "address": ""
+    },
+    "victim": {
+      "host": "",
+      "address": "",
+      "vm_name": ""
+    },
+    "monitor": {
+      "host": "",
+      "management_address": "",
+      "capture_interface": ""
+    },
+    "blue_team": {
+      "host": "",
+      "address": ""
+    }
+  },
+  "network": {
+    "exercise_subnet": "",
+    "management_subnet": "",
+    "mirror_source": "",
+    "mirror_destination": "",
+    "internal_time_server": "",
+    "external_connectivity_allowed": false
+  },
+  "training_target": {
+    "platform": "Ubuntu VM",
+    "application": "OWASP Juice Shop",
+    "version": "",
+    "image_digest": ""
+  },
+  "safety": {
+    "faculty_approval": false,
+    "isolation_verified": false,
+    "snapshot_verified": false
+  }
+}
