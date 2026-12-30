@@ -1,0 +1,32 @@
+# Design decisions
+
+This file records the proposed shared design for approval by the project lead. Once merged to main, the accepted baseline is authoritative. It does not certify that hardware or software has been tested.
+
+| ID | Decision | State |
+| --- | --- | --- |
+| D01 | One pilot on three or four systems before any scale-up | Agreed scope |
+| D02 | Role names instead of physical computer numbers | Agreed scope |
+| D03 | Full OS VMs as primary sandboxes; containers optional | Proposed baseline |
+| D04 | Windows first, Linux second; web-only pilot replaced | Proposed baseline |
+| D05 | macOS deferred because no Apple hardware is available | Hardware confirmed unavailable |
+| D06 | Wazuh, Suricata, Sysmon, Zeek and existing security tools | Proposed baseline |
+| D07 | Proxmox, OPNsense and Ansible subject to hardware and network checks | Proposed baseline |
+| D08 | Offline operation; no campus or internet route | Agreed scope |
+| D09 | AI work in parallel with synthetic data; live use only after pilot and approval | Proposed baseline |
+| D10 | Approved Git main branch is the source of truth | Agreed workflow |
+| D11 | No arbitrary AI offensive execution; reviewed benign tests and human-approved response | Proposed baseline |
+| D12 | Custom frontend, enterprise expansion and 50-system rollout are later work | Proposed baseline |
+
+## Open questions
+
+- Exact hardware, RAM, storage, switch models and capture interfaces.
+- Whether three or four physical hosts will be used.
+- Windows licensing, approved OS version and offline activation.
+- Exact approved training application and scenario.
+- Stable versions of monitoring tools and offline installer checksums.
+- Available compute resources for a local AI model.
+- Assigned contributors and review responsibilities.
+
+## Changes
+
+To propose a change, record the affected decision, the reason, alternatives, impact on safety, affected files and required tests. The project lead decides whether to approve it. Do not silently overwrite an accepted decision.

@@ -1,24 +1,29 @@
-# How we know it works
+# Acceptance checks
 
-Run these checks in the real lab. All checks start as not tested.
+Run these in the real lab and record evidence. All checks are not tested.
 
 | ID | Check | Pass condition |
 | --- | --- | --- |
-| T01 | Role assignment | All four roles are recorded and reachable only as intended |
-| T02 | External isolation | No route to internet or university production networks |
-| T03 | Access control | Attacker can reach assigned target but not management or analyst services |
-| T04 | Network capture | Monitor sees both directions of approved test traffic |
-| T05 | Endpoint events | Victim agent is connected and known event is visible |
-| T06 | Alert | Approved exercise produces the expected genuine alert |
-| T07 | Investigation | Analyst can identify the source, target and supporting evidence |
-| T08 | Response | Approved fix or protective control is applied and documented |
-| T09 | Retest | The same test verifies the stated improvement |
-| T10 | Recovery | Victim restores to clean state and monitoring reconnects |
-| T11 | Repeatability | Full exercise works across three consecutive runs |
+| T01 | Role assignment | All roles recorded without fixed PC numbers |
+| T02 | External isolation | No route to internet or campus |
+| T03 | Access controls | Only approved paths work; management and analyst services protected |
+| T04 | Network capture | Both directions of approved exercise traffic observed |
+| T05 | Endpoint events | Windows agent and Sysmon events visible |
+| T06 | Alert | Approved scenario produces expected genuine alert |
+| T07 | Investigation | Blue team identifies source, target and supporting evidence |
+| T08 | Response | Approved fix or protective control applied and documented |
+| T09 | Retest | Same test validates the stated improvement |
+| T10 | Recovery | Clean VM restored and monitoring reconnects |
+| T11 | Repeatability | Three consecutive complete exercises |
 | T12 | Offline use | Required services operate without external connectivity |
-| T13 | Monitoring failure | Missing agent or capture data is noticed and exercise is stopped |
-| T14 | Performance | Event delay, storage use and packet loss are recorded under pilot load |
+| T13 | Monitoring failure | Missing logs or capture noticed and exercise stopped |
+| T14 | Performance | Event delay, storage and packet loss recorded |
+| T15 | Victim realism | Approved apps, synthetic users and files present |
+| T16 | Guest isolation | Host and management access restricted |
+| T17 | Image and licensing | Official media and approved license recorded |
 
-Suggested initial targets: alerts visible within 10 seconds under pilot load, and a baseline victim restored within 5 minutes. These are targets, not verified performance.
+Initial targets: alert visible within 10 seconds under pilot load; restore within 5 minutes if feasible. These are unverified engineering targets.
 
-For each test record the date, reviewer, result, evidence location and any open problem. A failed or untested safety check blocks live exercises. Scaling requires faculty approval and a passed pilot.
+Record date, reviewer, result, private evidence reference and open issues. Failed or untested safety checks block exercises. Scaling requires an accepted pilot and faculty approval.
+
+AI evaluation is separate: see [AI checks](../ai/evaluation.md). No AI live trial before the pilot passes and the safety checks and approval are complete.

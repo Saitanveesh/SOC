@@ -1,0 +1,28 @@
+{
+  "version": "0.1",
+  "mode": "synthetic_only",
+  "entries": [
+    {
+      "id": "SIM-001",
+      "name": "Labeled authentication failure event replay",
+      "kind": "synthetic_event_replay",
+      "expected_signal": "Authentication failure",
+      "live_allowed": false
+    },
+    {
+      "id": "SIM-002",
+      "name": "Labeled file change event replay",
+      "kind": "synthetic_event_replay",
+      "expected_signal": "File integrity event",
+      "live_allowed": false
+    },
+    {
+      "id": "SIM-003",
+      "name": "Labeled network alert replay",
+      "kind": "synthetic_event_replay",
+      "expected_signal": "Network IDS event",
+      "live_allowed": false
+    }
+  ],
+  "notes": "Example catalogue only. No execution commands, live target addresses or real event data."
+}

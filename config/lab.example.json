@@ -30,10 +30,18 @@
     "external_connectivity_allowed": false
   },
   "training_target": {
-    "platform": "Ubuntu VM",
-    "application": "OWASP Juice Shop",
+    "platform": "Windows VM",
+    "os_version": "",
+    "application": "",
     "version": "",
-    "image_digest": ""
+    "media_checksum": "",
+    "baseline_snapshot": ""
+  },
+  "ai": {
+    "enabled": false,
+    "mode": "synthetic_only",
+    "external_api_allowed": false,
+    "live_actions_allowed": false
   },
   "safety": {
     "faculty_approval": false,
