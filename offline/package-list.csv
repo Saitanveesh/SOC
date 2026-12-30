@@ -1,9 +1,13 @@
 component,version,official_source,filename,sha256,license,verified
 Wazuh,,,,,,no
 Suricata,,,,,,no
-Ubuntu,,,,,,no
-Docker,,,,,,no
-OWASP Juice Shop,,,,,,no
+Windows installation media,,,,,,no
+Sysmon,,,,,,no
 Kali Linux,,,,,,no
 Proxmox VE,,,,,,no
 OPNsense,,,,,,no
+Approved training apps,,,,,,no
+Ubuntu - later,,,,,,no
+Zeek - later,,,,,,no
+Local AI runtime - optional,,,,,,no
+Local AI model - optional,,,,,,no

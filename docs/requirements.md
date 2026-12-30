@@ -1,28 +1,22 @@
-# What we need
+# Requirements
 
-## Before installing anything
+Before installing anything, confirm faculty approval, host CPU and virtualization support, RAM, storage, existing operating systems, NICs and switch mirroring. Confirm the monitor can receive passive traffic and has a separate management path. Confirm firewall or equivalent controls and no route to the internet or campus network.
 
-- Confirm faculty approval for the machines and network used in the pilot.
-- Record CPU model, RAM, free disk space, operating system and virtualization support.
-- Check whether a switch can copy traffic to a monitoring port (SPAN).
-- Check the monitor has a suitable capture interface and a separate management connection.
-- Confirm a firewall or equivalent control can limit traffic to approved destinations.
-- Confirm the lab has no route to the internet or campus network.
-- Decide where approved offline installers and backups will be stored.
+## Starting estimates
 
-## Suggested pilot resources
-
-These are starting estimates, not measured requirements.
-
-| Role | RAM | Free disk space |
+| Role | RAM | Free disk |
 | --- | --- | --- |
 | Attacker | 8 GB | 60 GB |
-| Victim | 16 GB | 100 GB |
+| Windows victim host | 16 GB or more | 120 GB |
 | Monitor | 32 GB | 500 GB |
 | Blue team | 8 GB | 50 GB |
 
-For a shared blue team and monitor computer, allow extra capacity for both roles. Measure CPU, memory, disk use and lost packets during the pilot.
+These are planning estimates, not measured requirements. A shared monitor and blue team host needs extra capacity. Verify Windows guest requirements, host overhead and snapshot storage before sizing. Measure event rate, disk use, CPU and dropped packets.
 
-## Local details
+## Software and licensing
 
-Keep actual addresses, device names, switch ports and hardware serial numbers in a private local inventory. The public example is in [config](../config/lab.example.json).
+Use official OS images and approved application packages. Confirm Windows license and offline activation, exact monitoring version compatibility and package checksums. No Apple hardware is available, so macOS is deferred.
+
+For AI research, survey available CPU, RAM, GPU and GPU memory. Choose a local model only after this survey. A rule-based fallback must work without the model. No runtime cloud service is required.
+
+Keep actual addresses, serial numbers and device names in a private local inventory. Use config/lab.example.json as a blank template.

@@ -1,28 +1,47 @@
-# Development plan
+# Project phases
 
-## Stage 1: One working lab
+The project lead approves each phase based on evidence, not just completed documentation.
 
-- [ ] Survey the hardware and network.
-- [ ] Set up network isolation and traffic capture.
-- [ ] Prepare the monitor.
-- [ ] Prepare one victim VM.
-- [ ] Verify endpoint and network monitoring.
-- [ ] Run one approved purple team exercise.
-- [ ] Investigate, respond, retest and restore.
-- [ ] Repeat the exercise and record the results.
+```mermaid
+flowchart TD
+    P0[0 - Design and survey] --> P1[1 - Isolation and infrastructure]
+    P1 --> P2[2 - Monitoring]
+    P2 --> P3[3 - Windows victim]
+    P3 --> P4[4 - Manual purple team pilot]
+    P0 --> A1[AI track - synthetic logs and simulations]
+    P4 --> G{Pilot accepted?}
+    A1 --> A2[Offline AI prototype evaluation]
+    G -->|No| P4
+    G -->|Yes| P5[5 - Additional operating systems]
+    G -->|Yes| A3[AI-assisted lab trial with approval]
+    A2 --> A3
+    P5 --> P6[6 - Enterprise simulation]
+    P6 --> P7[7 - Repeatable deployment]
+    P7 --> P8[8 - Management interface]
+    P8 --> P9[9 - Scale to more workstations]
+```
 
-## Stage 2: Repeat the setup
+| Phase | Work | Exit check | State |
+| --- | --- | --- | --- |
+| 0 | Approve scope, survey hosts, network and licenses | Lead accepts baseline and survey | Design proposed |
+| 1 | Isolated network, VM host, time source, offline packages | Isolation and permitted paths verified | Not started |
+| 2 | Wazuh, Suricata and dashboard | Known endpoint and network events visible | Not started |
+| 3 | Windows VM, approved apps, Sysmon and snapshot | Guest works, sends logs and restores | Not started |
+| 4 | One approved exercise and defensive retest | All applicable pilot checks pass | Not started |
+| AI-A | Synthetic data, benign replay and read-only analysis | Offline evaluation and safety checks pass | Parallel design |
+| AI-B | Controlled AI-assisted trial | Pilot passed and lead approves trial | Blocked by pilot |
+| 5 | Add Linux then Windows Server | Each target has its own accepted tests | Deferred |
+| 6 | Simulated company network | Identity, services and monitoring validated | Deferred |
+| 7 | Ansible, VM templates and repeatable recovery | Rebuild reference lab from documented steps | Deferred |
+| 8 | Optional FastAPI, React and PostgreSQL management layer | Integration tests and role access checks | Deferred |
+| 9 | Capacity test and staged expansion | Faculty approval and measured capacity | Deferred |
 
-After Stage 1 passes, use Ansible and VM templates to make the setup repeatable. Keep each instance's settings separate from its deployment instructions.
+macOS is not a dependency of any phase. FreeBSD or Android emulation can be explored later if resources allow.
 
-## Stage 3: Expand the lab
+## Current work
 
-Only after the pilot is approved, measure monitor capacity and plan independent exercise networks and access controls. Up to 50 workstations is the long-term scope, not the pilot scope.
+The next milestone is the hardware and network survey and approval of the revised design. No live installation or test results have been recorded.
 
 ## Long-term tools
 
-Proxmox for VMs, Docker for training apps, OPNsense for firewall control, Wazuh for central monitoring, Suricata for network alerts, Zeek for network records, Sysmon for Windows logs, Auditd for Linux logs, Kali Linux for testing, Ansible for automation, and MITRE ATT&CK for describing security behaviors.
-
-A Python/FastAPI backend, React/TypeScript interface and PostgreSQL database may be added for lab management after the underlying tools work. They are not needed for the pilot.
-
-Windows targets, IPS blocking, scoring and multiple simultaneous exercises are later features.
+Proxmox, Docker, OPNsense, Wazuh, Suricata, Zeek, Sysmon, Linux Auditd, Kali Linux, Ansible and MITRE ATT&CK remain the proposed infrastructure baseline. Select exact supported versions after the survey. Keep AI optional, with a manual fallback.

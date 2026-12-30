@@ -1,48 +1,47 @@
 # SOC
 
-A cybersecurity training lab where students learn how attacks are detected, investigated and stopped.
+A cybersecurity training lab for learning how security incidents are detected, investigated and fixed.
 
-## What we are building
+Start with one isolated exercise using four roles: attacker, victim, monitor and blue team. Any suitable computer can serve a role. The first victim is a complete Windows virtual machine. Linux comes next. Expand to the other workstations only after the first setup passes its tests.
 
-Start with one small lab. It has four roles:
-
-- Attacker: carries out approved security tests.
-- Victim: runs an intentionally weak training application.
-- Monitor: collects activity and raises alerts.
-- Blue team: investigates alerts and fixes problems.
-
-The monitor may run on a separate computer or in a separate virtual machine. No role is tied to a particular computer number.
-
-The first setup must work before we expand to the rest of the lab.
+```mermaid
+flowchart LR
+    A[Red team] -->|Approved exercise| V[Windows victim VM]
+    V -->|System and app events| M[SOC monitor]
+    N[Network sensor] -->|Network alerts| M
+    M -->|Alerts| B[Blue team]
+    B -->|Approved fix and retest| V
+```
 
 ## Start here
 
-1. [Understand the design](docs/architecture.md)
-2. [Check what is needed](docs/requirements.md)
-3. [Plan the network](network/README.md)
-4. [Prepare the pilot](docs/setup.md)
-5. [Run the first exercise](scenarios/first-exercise.md)
-6. [Check the results](tests/acceptance.md)
+| Read | Why |
+| --- | --- |
+| [Project scope](docs/scope.md) | What we are building and what is not included |
+| [Architecture](docs/architecture.md) | How the parts connect |
+| [Diagrams](docs/diagrams.md) | Visual guide to the whole project |
+| [Roadmap](docs/roadmap.md) | Phases and when to move forward |
+| [Decisions](docs/decisions.md) | Agreed design and open questions |
+| [Requirements](docs/requirements.md) | Hardware and software checks |
+| [Setup](docs/setup.md) | Order of installation |
+| [Victim](victim/README.md) | Operating systems and training apps |
+| [AI automation](ai/README.md) | AI-assisted testing and defense |
+| [First exercise](scenarios/first-exercise.md) | The first end-to-end test |
+| [Acceptance tests](tests/acceptance.md) | How to prove it works |
+| [Contributing](CONTRIBUTING.md) | How the team works |
+| [Agent instructions](AGENTS.md) | What coding assistants must read and follow |
 
 ## Project folders
 
-| Folder | What it contains |
-| --- | --- |
-| docs | Design, setup, safety and future plans |
-| config | Example settings and role assignments |
-| network | Network layout and connection rules |
-| attacker | Rules for the testing station |
-| victim | Training application and recovery plan |
-| monitor | Event collection and alerts |
-| blue-team | Investigation and response guide |
-| scenarios | Repeatable exercises |
-| tests | Checks that prove the lab works |
-| automation | Future setup automation |
-| offline | Software preparation for the isolated lab |
-| reports | Blank exercise report |
+- docs: design and project plan
+- config: example role assignments
+- network: connections and access rules
+- attacker, victim, monitor, blue-team: the four roles
+- scenarios, tests, reports: exercises, checks and results
+- automation: repeatable setup
+- ai: AI-assisted exercise and defense design
+- offline: offline software preparation
 
 ## Status
 
-Planning and design only. The software has not been installed or tested on the lab machines.
-
-This is an authorized training environment. Keep it disconnected from the internet and university production networks.
+Design only. The pilot has not been deployed or tested in the lab. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.
