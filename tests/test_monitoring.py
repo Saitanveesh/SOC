@@ -1,0 +1,131 @@
+"""Monitoring record format and mock adapter tests (synthetic data)."""
+
+import unittest
+
+import helpers
+from soc.monitoring import (
+    InMemoryMonitorAdapter,
+    load_synthetic_samples,
+    validate_record,
+)
+
+SAMPLES = helpers.ROOT / "monitoring/samples.synthetic.json"
+
+
+def endpoint_event(**overrides):
+    event = {
+        "kind": "endpoint_event",
+        "event_id": "EVT-TEST-001",
+        "exercise_id": "EX-TEST-001",
+        "instance_id": "PTI-01",
+        "timestamp": "2026-01-01T10:00:00+00:00",
+        "role": "victim",
+        "event_type": "authentication_failure",
+        "summary": "Synthetic test event.",
+        "severity": "medium",
+        "synthetic": True,
+    }
+    event.update(overrides)
+    return event
+
+
+class SampleDataTests(unittest.TestCase):
+    def test_committed_samples_are_valid_and_synthetic(self):
+        records = load_synthetic_samples(SAMPLES)
+        self.assertGreaterEqual(len(records), 7)
+        kinds = {record["kind"] for record in records}
+        self.assertEqual(
+            kinds,
+            {
+                "endpoint_event",
+                "network_event",
+                "security_alert",
+                "asset",
+                "monitoring_health",
+                "exercise",
+                "incident",
+            },
+        )
+        self.assertTrue(all(r["synthetic"] is True for r in records))
+
+    def test_missing_sample_file_is_a_clear_error(self):
+        with self.assertRaises(ValueError) as caught:
+            load_synthetic_samples(helpers.ROOT / "monitoring/nope.json")
+        self.assertIn("not found", str(caught.exception))
+
+
+class RecordValidationTests(unittest.TestCase):
+    def test_valid_endpoint_event(self):
+        self.assertEqual(validate_record(endpoint_event()), [])
+
+    def test_unknown_kind(self):
+        errors = validate_record(endpoint_event(kind="mystery"))
+        self.assertTrue(any("kind" in e for e in errors))
+
+    def test_missing_and_empty_fields(self):
+        event = endpoint_event(summary="")
+        del event["severity"]
+        errors = validate_record(event)
+        self.assertTrue(any("summary" in e for e in errors))
+        self.assertTrue(any("severity" in e for e in errors))
+
+    def test_unknown_field_rejected(self):
+        errors = validate_record(endpoint_event(raw_packet="..."))
+        self.assertTrue(any("unknown field" in e for e in errors))
+
+    def test_bad_timestamp_severity_and_role(self):
+        errors = validate_record(
+            endpoint_event(
+                timestamp="yesterday", severity="scary", role="principal"
+            )
+        )
+        self.assertEqual(len(errors), 3)
+
+    def test_alert_evidence_must_be_id_list(self):
+        alert = {
+            "kind": "security_alert",
+            "alert_id": "ALERT-1",
+            "exercise_id": "EX-1",
+            "instance_id": "PTI-01",
+            "timestamp": "2026-01-01T10:00:00+00:00",
+            "title": "Synthetic alert",
+            "severity": "high",
+            "evidence_event_ids": "EVT-1",
+            "status": "open",
+        }
+        errors = validate_record(alert)
+        self.assertTrue(any("evidence_event_ids" in e for e in errors))
+
+    def test_non_object_record(self):
+        self.assertTrue(validate_record("not a record"))
+
+
+class MockAdapterTests(unittest.TestCase):
+    def test_submit_filter_and_health(self):
+        adapter = InMemoryMonitorAdapter()
+        for record in load_synthetic_samples(SAMPLES):
+            adapter.submit(record)
+        endpoint_events = adapter.records(kind="endpoint_event")
+        self.assertEqual(len(endpoint_events), 3)
+        exercise_records = adapter.records(exercise_id="EX-SYN-001")
+        self.assertGreaterEqual(len(exercise_records), 5)
+        health = adapter.health()
+        self.assertEqual(
+            health["wazuh-agent (synthetic)"]["status"], "healthy"
+        )
+
+    def test_invalid_record_is_rejected_not_stored(self):
+        adapter = InMemoryMonitorAdapter()
+        with self.assertRaises(ValueError):
+            adapter.submit(endpoint_event(severity="scary"))
+        self.assertEqual(adapter.records(), [])
+
+    def test_returned_records_are_copies(self):
+        adapter = InMemoryMonitorAdapter()
+        adapter.submit(endpoint_event())
+        adapter.records()[0]["summary"] = "tampered"
+        self.assertNotEqual(adapter.records()[0]["summary"], "tampered")
+
+
+if __name__ == "__main__":
+    unittest.main()

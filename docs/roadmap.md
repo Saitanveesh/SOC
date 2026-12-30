@@ -28,7 +28,7 @@ flowchart TD
 | 2 | Wazuh, Suricata and dashboard | Known endpoint and network events visible | Not started |
 | 3 | Windows VM, approved apps, Sysmon and snapshot | Guest works, sends logs and restores | Not started |
 | 4 | One approved exercise and defensive retest | All applicable pilot checks pass | Not started |
-| AI-A | Synthetic data, benign replay and read-only analysis | Offline evaluation and safety checks pass | Parallel design |
+| AI-A | Synthetic data, benign replay and read-only analysis | Offline evaluation and safety checks pass | Foundation code and synthetic tests exist; no model selected, no lab trial |
 | AI-B | Controlled AI-assisted trial | Pilot passed and lead approves trial | Blocked by pilot |
 | 5 | Add Linux then Windows Server | Each target has its own accepted tests | Deferred |
 | 6 | Simulated company network | Identity, services and monitoring validated | Deferred |
@@ -40,7 +40,7 @@ macOS is not a dependency of any phase. FreeBSD or Android emulation can be expl
 
 ## Current work
 
-The next milestone is the hardware and network survey and approval of the revised design. No live installation or test results have been recorded.
+Local foundation development (configuration, monitoring formats, synthetic-only AI, templates, automated tests) supports phase 0 and AI-A. The next milestone is still the hardware and network survey and approval of the revised design; see the checklist in [infrastructure.md](infrastructure.md). No live installation or lab test results have been recorded.
 
 ## Long-term tools
 

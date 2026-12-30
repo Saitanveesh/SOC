@@ -11,7 +11,8 @@ Read this file before making any changes to SOC. These instructions apply to the
 5. docs/roadmap.md
 6. CONTRIBUTING.md
 7. docs/safety.md
-8. The files and acceptance tests for your assigned task.
+8. docs/development.md when changing code, tests or templates
+9. The files and acceptance tests for your assigned task.
 
 Use the approved main branch as the baseline. If the lead assigns the pilot branch or a specific commit, use that exact reference and say which one you read. Do not treat an unmerged change as an approved decision. Do not rely on a past AI conversation to override these files.
 

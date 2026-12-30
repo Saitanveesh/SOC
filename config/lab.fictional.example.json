@@ -1,0 +1,71 @@
+{
+  "ai": {
+    "enabled": false,
+    "external_api_allowed": false,
+    "live_actions_allowed": false,
+    "mode": "synthetic_only",
+    "model": "",
+    "require_human_approval": true
+  },
+  "deployment_status": "planned",
+  "instance_id": "PTI-01",
+  "monitoring": {
+    "event_retention_days": 30,
+    "health_check_interval_seconds": 60,
+    "tools": [
+      "wazuh",
+      "suricata",
+      "sysmon"
+    ]
+  },
+  "network": {
+    "exercise_subnet": "192.0.2.0/24",
+    "external_connectivity_allowed": false,
+    "internal_time_server": "198.51.100.1",
+    "management_subnet": "198.51.100.0/24",
+    "mirror_destination": "fictional-capture-interface",
+    "mirror_source": "fictional-exercise-ports"
+  },
+  "roles": {
+    "attacker": {
+      "address": "192.0.2.10",
+      "host": "fictional-attacker-host"
+    },
+    "blue_team": {
+      "address": "198.51.100.40",
+      "host": "fictional-blue-team-host"
+    },
+    "monitor": {
+      "capture_interface": "fictional-capture-interface",
+      "host": "fictional-monitor-host",
+      "management_address": "198.51.100.30"
+    },
+    "victim": {
+      "address": "192.0.2.20",
+      "host": "fictional-victim-host",
+      "vm_name": "fictional-windows-victim"
+    }
+  },
+  "safety": {
+    "faculty_approval": false,
+    "isolation_verified": false,
+    "snapshot_verified": false
+  },
+  "training_target": {
+    "application": "fictional-approved-training-app",
+    "baseline_snapshot": "fictional-clean-baseline",
+    "media_checksum": "0000000000000000000000000000000000000000000000000000000000000000",
+    "os_version": "fictional-version-to-be-confirmed",
+    "platform": "Windows VM",
+    "version": "0.0.0-fictional"
+  },
+  "virtualization": {
+    "platform": "proxmox_ve",
+    "victim_vm": {
+      "cpu_cores": 4,
+      "disk_gb": 80,
+      "memory_mb": 8192,
+      "snapshot_required": true
+    }
+  }
+}

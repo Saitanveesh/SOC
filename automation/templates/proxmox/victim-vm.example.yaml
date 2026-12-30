@@ -1,0 +1,18 @@
+# TEMPLATE ONLY - do not apply to any physical lab computer yet.
+# Planning values for the victim VM on Proxmox VE. Fill the placeholders
+# only after the hardware survey, licensing check and lead approval.
+# This file is not a Proxmox configuration file and runs nothing.
+hypervisor: proxmox_ve            # proposed, subject to hardware survey
+vm_name: "{{VICTIM_VM_NAME}}"
+guest_os: "{{WINDOWS_VERSION_FROM_OFFICIAL_MEDIA}}"
+cpu_cores: "{{CPU_CORES_AFTER_SURVEY}}"
+memory_mb: "{{MEMORY_MB_AFTER_SURVEY}}"
+disk_gb: "{{DISK_GB_AFTER_SURVEY}}"
+network_bridge_exercise: "{{EXERCISE_BRIDGE}}"
+network_bridge_management: "{{MANAGEMENT_BRIDGE_OR_NONE}}"
+snapshot_required_before_exercise: true
+host_folder_sharing: disabled
+clipboard_sharing: disabled
+notes: >
+  Official installation media and approved licence only.
+  No unofficial images. Record the media checksum in the local config.

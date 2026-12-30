@@ -28,20 +28,24 @@ flowchart LR
 | [AI automation](ai/README.md) | AI-assisted testing and defense |
 | [First exercise](scenarios/first-exercise.md) | The first end-to-end test |
 | [Acceptance tests](tests/acceptance.md) | How to prove it works |
+| [Development guide](docs/development.md) | Set up, run tests and understand the foundation code |
+| [Infrastructure preparation](docs/infrastructure.md) | Templates and the hardware survey checklist |
 | [Contributing](CONTRIBUTING.md) | How the team works |
 | [Agent instructions](AGENTS.md) | What coding assistants must read and follow |
 
 ## Project folders
 
-- docs: design and project plan
-- config: example role assignments
+- docs: design, project plan and development guide
+- src/soc: foundation code (configuration checking, monitoring record formats, optional synthetic-only AI)
+- config: example role assignments and validated configuration files
+- monitoring: synthetic sample records in the shared formats
 - network: connections and access rules
 - attacker, victim, monitor, blue-team: the four roles
 - scenarios, tests, reports: exercises, checks and results
-- automation: repeatable setup
+- automation: repeatable setup and infrastructure templates
 - ai: AI-assisted exercise and defense design
 - offline: offline software preparation
 
 ## Status
 
-Design only. The pilot has not been deployed or tested in the lab. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.
+Foundation code exists for local development: validated configuration, monitoring record formats with synthetic samples, an optional synthetic-only AI module with human approval, infrastructure templates and automated tests. **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.
