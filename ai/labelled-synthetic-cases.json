@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "case_id": "CASE-SYN-01",
+      "event_types": [
+        "authentication_failure",
+        "authentication_failure",
+        "authentication_failure"
+      ],
+      "label": "alert"
+    },
+    {
+      "case_id": "CASE-SYN-02",
+      "event_types": [
+        "file_integrity_change"
+      ],
+      "label": "alert"
+    },
+    {
+      "case_id": "CASE-SYN-03",
+      "event_types": [
+        "authentication_success",
+        "application_started"
+      ],
+      "label": "no_alert"
+    },
+    {
+      "case_id": "CASE-SYN-04",
+      "event_types": [
+        "authentication_failure",
+        "authentication_success"
+      ],
+      "label": "no_alert"
+    },
+    {
+      "case_id": "CASE-SYN-05",
+      "event_types": [
+        "authentication_failure",
+        "authentication_failure",
+        "authentication_failure",
+        "authentication_failure"
+      ],
+      "label": "alert"
+    },
+    {
+      "case_id": "CASE-SYN-06",
+      "event_types": [],
+      "label": "no_alert"
+    }
+  ],
+  "notes": "Labelled synthetic cases for measuring the rule-based baseline. Each case lists synthetic event types and the correct label. Not real lab data."
+}

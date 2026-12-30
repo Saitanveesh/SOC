@@ -29,3 +29,9 @@ __pycache__/
 .venv/
 node_modules/
 .DS_Store
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+htmlcov/

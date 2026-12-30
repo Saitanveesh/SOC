@@ -46,4 +46,20 @@ Only after manual PTI-01 passes and faculty and project lead approve. Start with
 
 Use [evaluation checks](evaluation.md). Measure what the model gets right, misses or invents, as well as latency and resource use. Compare against the rule-based baseline and manual analyst.
 
-The model, runtime, dataset and implementation are not selected or tested yet.
+## Implementation status
+
+Foundation code exists in `src/soc/ai/` and runs on synthetic data
+only: catalogue validation (`catalogue.example.json`), a deterministic
+rule-based analyser as the baseline and fallback, structured output
+validation that rejects unknown fields, unknown catalogue IDs,
+invented evidence IDs and command-like fields, a human approval
+workflow where the requester cannot approve their own request, audit
+records, and precision/recall/false-alert scoring on the labelled
+synthetic cases in `labelled-synthetic-cases.json`. A local model can
+later be plugged in behind the `LocalModelClient` interface; invalid
+or missing model output falls back to the rule-based result.
+
+The model and runtime are **not selected yet**; that waits for the
+hardware survey. Nothing here has shell access, target selection or
+any connection to the live lab, and the core SOC works without this
+module. See [docs/development.md](../docs/development.md).

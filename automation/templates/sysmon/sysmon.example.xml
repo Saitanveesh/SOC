@@ -1,0 +1,12 @@
+<!-- TEMPLATE ONLY - do not deploy. This skeleton shows the file shape;
+     the real event selections must be reviewed against the official
+     Sysmon documentation and tested on the victim VM build.
+     Placeholder values in {{...}}. -->
+<Sysmon schemaversion="{{SYSMON_SCHEMA_VERSION}}">
+  <HashAlgorithms>sha256</HashAlgorithms>
+  <EventFiltering>
+    <!-- Event rules are added during the lab build after review.
+         Start from a known, reviewed baseline configuration rather
+         than inventing rules here. -->
+  </EventFiltering>
+</Sysmon>

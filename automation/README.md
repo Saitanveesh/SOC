@@ -8,4 +8,4 @@ Automation must not modify other lab computers, remove network isolation, instal
 
 MUSE can implement reviewed tasks one at a time. Each task needs an expected result and a way to test or undo the change.
 
-No automated deployment code is included at this stage.
+Planning templates with placeholders are in [templates/](templates/README.md). They are marked do-not-apply and contain no deployment code: the Ansible skeleton only accepts fictional example hosts and changes nothing. No automated deployment code is included at this stage.

@@ -1,0 +1,112 @@
+{
+  "notes": "Synthetic sample records only. Fictional exercise, fictional people, TEST-NET style example data. Not real lab evidence.",
+  "records": [
+    {
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "exercise",
+      "scenario_id": "WIN-001",
+      "started_at": "2026-01-01T10:00:00+00:00",
+      "status": "running",
+      "synthetic": true
+    },
+    {
+      "asset_id": "ASSET-SYN-VICTIM",
+      "instance_id": "PTI-01",
+      "kind": "asset",
+      "name": "fictional-windows-victim",
+      "operating_system": "Windows VM (fictional example)",
+      "role": "victim",
+      "synthetic": true
+    },
+    {
+      "event_id": "EVT-SYN-001",
+      "event_type": "authentication_failure",
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "endpoint_event",
+      "role": "victim",
+      "severity": "medium",
+      "summary": "Synthetic failed login for fictional employee account.",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:01:00+00:00",
+      "user": "fictional.employee"
+    },
+    {
+      "event_id": "EVT-SYN-002",
+      "event_type": "authentication_failure",
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "endpoint_event",
+      "role": "victim",
+      "severity": "medium",
+      "summary": "Synthetic failed login for fictional employee account.",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:01:20+00:00",
+      "user": "fictional.employee"
+    },
+    {
+      "event_id": "EVT-SYN-003",
+      "event_type": "authentication_failure",
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "endpoint_event",
+      "role": "victim",
+      "severity": "high",
+      "summary": "Synthetic failed login for fictional employee account.",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:01:40+00:00",
+      "user": "fictional.employee"
+    },
+    {
+      "destination_port": 443,
+      "destination_role": "victim",
+      "event_id": "EVT-SYN-004",
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "network_event",
+      "protocol": "tcp",
+      "severity": "medium",
+      "source_role": "attacker",
+      "summary": "Synthetic network alert for approved exercise traffic.",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:02:00+00:00"
+    },
+    {
+      "alert_id": "ALERT-SYN-001",
+      "evidence_event_ids": [
+        "EVT-SYN-001",
+        "EVT-SYN-002",
+        "EVT-SYN-003"
+      ],
+      "exercise_id": "EX-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "security_alert",
+      "severity": "high",
+      "status": "open",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:02:05+00:00",
+      "title": "Repeated synthetic authentication failures"
+    },
+    {
+      "component": "wazuh-agent (synthetic)",
+      "detail": "Synthetic heartbeat received.",
+      "instance_id": "PTI-01",
+      "kind": "monitoring_health",
+      "status": "healthy",
+      "synthetic": true,
+      "timestamp": "2026-01-01T10:02:10+00:00"
+    },
+    {
+      "alert_id": "ALERT-SYN-001",
+      "assigned_to": "fictional-analyst",
+      "exercise_id": "EX-SYN-001",
+      "incident_id": "INC-SYN-001",
+      "instance_id": "PTI-01",
+      "kind": "incident",
+      "status": "investigating",
+      "summary": "Blue team is checking the synthetic alert evidence.",
+      "synthetic": true
+    }
+  ]
+}

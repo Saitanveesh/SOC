@@ -2,6 +2,12 @@
 
 Run these in the real lab and record evidence. All checks are not tested.
 
+These are lab acceptance tests. They are separate from the automated
+tests in this folder (`python3 -m unittest discover -s tests -v`),
+which run locally on synthetic data and prove only that the foundation
+code behaves as written. Passing automated tests never marks any
+check below as passed. See [README.md](README.md).
+
 | ID | Check | Pass condition |
 | --- | --- | --- |
 | T01 | Role assignment | All roles recorded without fixed PC numbers |

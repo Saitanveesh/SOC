@@ -1,0 +1,23 @@
+# TEMPLATE ONLY - do not deploy. Placeholder values in {{...}}.
+# Detection-only (IDS) mode on mirrored exercise traffic.
+# Review against the official Suricata documentation for the exact
+# version selected after the hardware survey.
+vars:
+  address-groups:
+    HOME_NET: "[{{EXERCISE_SUBNET}}]"
+    EXTERNAL_NET: "!$HOME_NET"
+af-packet:
+  - interface: "{{CAPTURE_INTERFACE}}"
+    cluster-id: 99
+    cluster-type: cluster_flow
+    defrag: yes
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: "{{EVE_JSON_PATH}}"
+      types:
+        - alert
+        - anomaly
+# Rules come from the approved offline package set; record the rule
+# version and checksum in offline/package-list.csv before use.

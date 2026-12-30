@@ -37,11 +37,31 @@
     "media_checksum": "",
     "baseline_snapshot": ""
   },
+  "monitoring": {
+    "tools": [
+      "wazuh",
+      "suricata",
+      "sysmon"
+    ],
+    "event_retention_days": null,
+    "health_check_interval_seconds": null
+  },
+  "virtualization": {
+    "platform": "",
+    "victim_vm": {
+      "cpu_cores": null,
+      "memory_mb": null,
+      "disk_gb": null,
+      "snapshot_required": true
+    }
+  },
   "ai": {
     "enabled": false,
     "mode": "synthetic_only",
     "external_api_allowed": false,
-    "live_actions_allowed": false
+    "live_actions_allowed": false,
+    "require_human_approval": true,
+    "model": ""
   },
   "safety": {
     "faculty_approval": false,

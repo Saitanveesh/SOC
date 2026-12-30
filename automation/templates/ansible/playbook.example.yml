@@ -1,0 +1,19 @@
+---
+# Harmless skeleton ONLY. It changes nothing: it prints the role names
+# from the example inventory so the team can learn the file shape.
+# Real setup tasks are added one at a time, after the manual pilot is
+# verified, each with an expected result and a way to undo it.
+# Never point this at real lab computers in the foundation phase.
+- name: Show planned roles (no changes)
+  hosts: all
+  gather_facts: false
+  connection: local
+  tasks:
+    - name: Confirm this is only the example inventory
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname.endswith('.example.invalid')
+        fail_msg: "Refusing to run: this skeleton only accepts example hosts."
+    - name: Print the planned role
+      ansible.builtin.debug:
+        msg: "Planned role host: {{ inventory_hostname }} (no changes made)"
