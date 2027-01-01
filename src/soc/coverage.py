@@ -3,11 +3,12 @@
 For every technique in the bundled MITRE subset this module states
 one status, with the evidence behind it kept separate:
 
-- ``validated``: a labelled validation run measured true positives
-  for the technique, or a detection alert for it was observed in
-  the event store. Synthetic validation and synthetic alerts are
-  labelled as such; they validate rule logic on synthetic data,
-  not live detection.
+- ``validated``: a clean labelled validation run measured true
+  positives for the technique with no false positives or false
+  negatives for that technique. An observed alert -- synthetic or
+  not -- never validates a technique by itself; alerts are reported
+  as evidence only. Synthetic validation validates rule logic on
+  synthetic data, not live detection.
 - ``telemetry_missing``: an enabled rule exists, but none of the
   telemetry sources that could feed it was ever observed in the
   supplied records. The rule is configured; it has nothing to see.
@@ -235,26 +236,52 @@ def _configured_sources(platform: Any, twin: dict) -> set[str]:
 
 
 def _validation_techniques(validation_run: Any) -> dict[str, dict]:
-    """Technique -> validation evidence where true positives > 0."""
+    """Technique -> evidence from a *clean* validation run only.
+
+    Clean for a technique means: at least one enabled rule measured
+    true positives, and no rule for that technique measured a false
+    positive or a false negative. A run with errors, or metrics that
+    are not plain counts, validates nothing.
+    """
     if not isinstance(validation_run, dict):
         return {}
-    per_rule = validation_run.get("per_rule")
-    if not isinstance(per_rule, dict) and isinstance(
-        validation_run.get("run"), dict
-    ):
-        per_rule = validation_run["run"].get("per_rule")
+    run = validation_run
+    if isinstance(validation_run.get("run"), dict):
+        run = validation_run["run"]
+    if run.get("status") in ("error", "failed") or run.get("errors"):
+        return {}
+    per_rule = run.get("per_rule")
     if not isinstance(per_rule, dict):
         return {}
-    evidence: dict[str, dict] = {}
+    by_technique: dict[str, dict] = {}
     for rule_id, metrics in per_rule.items():
         if not isinstance(metrics, dict):
             continue
         technique = metrics.get("technique")
-        if technique in MITRE_TECHNIQUES and (metrics.get("tp") or 0) > 0:
-            evidence.setdefault(technique, {"rule_ids": [], "tp": 0})
-            evidence[technique]["rule_ids"].append(rule_id)
-            evidence[technique]["tp"] += int(metrics["tp"])
-    return evidence
+        if technique not in MITRE_TECHNIQUES:
+            continue
+        counts = {}
+        for key in ("tp", "fp", "fn"):
+            value = metrics.get(key, 0)
+            if not isinstance(value, int) or isinstance(value, bool) \
+                    or value < 0:
+                counts = None
+                break
+            counts[key] = value
+        if counts is None:
+            by_technique.setdefault(technique, {"clean": False})
+            by_technique[technique]["clean"] = False
+            continue
+        entry = by_technique.setdefault(
+            technique, {"rule_ids": [], "tp": 0, "clean": True})
+        if counts["fp"] or counts["fn"]:
+            entry["clean"] = False
+        if counts["tp"] > 0 and metrics.get("enabled", True) is not False:
+            entry["rule_ids"].append(rule_id)
+            entry["tp"] += counts["tp"]
+    return {technique: {"rule_ids": entry["rule_ids"], "tp": entry["tp"]}
+            for technique, entry in by_technique.items()
+            if entry.get("clean") and entry.get("tp", 0) > 0}
 
 
 def _alert_technique(alert: dict, rule_technique: dict[str, str]) -> str | None:
@@ -272,13 +299,14 @@ def _percent(part: int, total: int) -> float:
 
 
 def _latency(records: list[dict]) -> dict:
-    """Recorded detection latency from alert/evidence timestamps.
+    """Detection latency: alert creation minus event time.
 
-    Latency for one alert is its timestamp minus the newest
-    evidence event timestamp. Detection alerts are timestamped at
-    their last evidence event by construction, so 0 seconds is the
-    expected value for them; this measures what the records say,
-    not processing time on any machine.
+    The alert's own ``timestamp`` is the event time (detection sets
+    it to the last evidence event), so subtracting evidence times
+    from it is tautologically zero and measures nothing. Latency is
+    therefore ``created_at`` (or detected/inserted/recorded time)
+    minus the newest evidence event time, from the stored records.
+    Without a creation time the latency is unknown, not zero.
     """
     by_id = {}
     for record in records:
@@ -287,19 +315,28 @@ def _latency(records: list[dict]) -> dict:
             by_id[record_id] = record
     samples: list[float] = []
     invalid = 0
+    unavailable = 0
     for record in records:
         if record.get("kind") != "security_alert":
             continue
-        alert_time = _parse_time(record.get("timestamp"))
+        created = None
+        for field in ("created_at", "detected_at", "inserted_at",
+                      "recorded_at", "ingested_at"):
+            created = _parse_time(record.get(field))
+            if created is not None:
+                break
         evidence_times = [
             _parse_time(by_id[event_id].get("timestamp"))
             for event_id in _as_list(record.get("evidence_event_ids"))
             if event_id in by_id
         ]
         evidence_times = [t for t in evidence_times if t is not None]
-        if alert_time is None or not evidence_times:
+        event_time = max(evidence_times) if evidence_times else _parse_time(
+            record.get("timestamp"))
+        if created is None or event_time is None:
+            unavailable += 1
             continue
-        seconds = (alert_time - max(evidence_times)).total_seconds()
+        seconds = (created - event_time).total_seconds()
         if seconds < 0:
             invalid += 1
             continue
@@ -311,15 +348,16 @@ def _latency(records: list[dict]) -> dict:
             "p50": None,
             "p95": None,
             "invalid_samples": invalid,
+            "unavailable_samples": unavailable,
             "note": (
-                "no alert with usable evidence timestamps was "
-                "supplied, so detection latency is unknown, not zero"
+                "no alert carries a creation/detection time separate "
+                "from its event timestamp, so detection latency is "
+                "unknown, not zero"
             ),
         }
     ordered = sorted(samples)
 
     def percentile(fraction: float) -> float:
-        # Nearest-rank: simple and stated, no interpolation claim.
         rank = max(1, int(fraction * len(ordered) + 0.999999))
         return ordered[min(rank, len(ordered)) - 1]
 
@@ -329,11 +367,10 @@ def _latency(records: list[dict]) -> dict:
         "p50": percentile(0.50),
         "p95": percentile(0.95),
         "invalid_samples": invalid,
+        "unavailable_samples": unavailable,
         "note": (
-            "alert timestamp minus newest evidence event timestamp "
-            "from the records; detection alerts are timestamped at "
-            "their last evidence event, so 0 is expected for them "
-            "and this is not a processing-time measurement"
+            "alert creation time minus newest evidence event time "
+            "from the stored records"
         ),
     }
 
@@ -432,6 +469,43 @@ def _endpoint_coverage(assets: list[dict], records: list[dict],
     return rows
 
 
+_ROLE_SEGMENTS = {
+    "attacker": "exercise", "victim": "exercise",
+    "monitor": "soc", "blue_team": "soc",
+    "admin": "management", "management": "management",
+    "firewall": "boundary",
+}
+
+
+def _segment_key(value: Any) -> str:
+    text = str(value or "").strip().lower().replace("-", "_").replace(
+        " ", "_")
+    for suffix in ("_segment", "_network"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    return text
+
+
+def _record_segment_keys(record: dict) -> set[str]:
+    """Segments a network record is actually scoped to.
+
+    From explicit segment fields or the roles it names -- never
+    from its sensor source alone, so one zeek record cannot mark
+    every segment observed.
+    """
+    keys = set()
+    for field in ("segment", "network_segment", "source_segment",
+                  "destination_segment"):
+        if record.get(field):
+            keys.add(_segment_key(record[field]))
+    for field in ("source_role", "destination_role", "role"):
+        role = str(record.get(field) or "").strip().lower().replace(
+            "-", "_").replace(" ", "_")
+        if role in _ROLE_SEGMENTS:
+            keys.add(_ROLE_SEGMENTS[role])
+    return keys
+
+
 def _network_coverage(twin: dict, records: list[dict],
                       configured_sources: set[str],
                       platform: Any) -> list[dict]:
@@ -470,7 +544,43 @@ def _network_coverage(twin: dict, records: list[dict],
                 )
                 if isinstance(s, str)
             ]
-            matched = [s for s in sensors if s in observed_sources]
+            # Segment-scoped telemetry only: a record counts for
+            # this segment only if it names this segment (field,
+            # role mapping, member node or listed role).
+            seg_keys = {_segment_key(name),
+                        _segment_key(segment.get("id"))} - {""}
+            member_ids = {str(v) for v in _as_list(segment.get("node_ids"))}
+            seg_roles = {str(r).strip().lower().replace("-", "_")
+                         for r in _as_list(segment.get("roles"))}
+            now = datetime.now(timezone.utc)
+            scoped = []
+            for record in network_records:
+                stamp = _parse_time(record.get("timestamp"))
+                if stamp is not None and stamp > now:
+                    continue  # future-dated: clock skew, not observed
+                record_nodes = {str(record.get(f)) for f in (
+                    "asset_id", "source_asset_id",
+                    "destination_asset_id", "node_id") if record.get(f)}
+                record_roles = {
+                    str(record.get(f) or "").strip().lower().replace(
+                        "-", "_")
+                    for f in ("source_role", "destination_role", "role")}
+                if (_record_segment_keys(record) & seg_keys
+                        or record_nodes & member_ids
+                        or record_roles & seg_roles):
+                    scoped.append(record)
+            scoped_sources = sorted(
+                {str(r["source"]).lower() for r in scoped if r.get("source")}
+                & set(NETWORK_SOURCES))
+            matched = ([s for s in sensors if s in scoped_sources]
+                       if sensors else scoped_sources)
+            scoped_moments = [
+                (_parse_time(r.get("timestamp")), r.get("timestamp"))
+                for r in scoped]
+            scoped_moments = [(m, t) for m, t in scoped_moments
+                              if m is not None]
+            segment_last_seen = (max(scoped_moments)[1]
+                                 if scoped_moments else None)
             claimed = str(
                 segment.get("sensor_status") or segment.get("status") or ""
             ).lower()
@@ -484,16 +594,16 @@ def _network_coverage(twin: dict, records: list[dict],
                 provenance = (
                     "network_event records observed from "
                     + ", ".join(matched)
-                    + f" for segment {name}"
+                    + f" scoped to segment {name}"
                 )
-                row_last_seen = last_seen
+                row_last_seen = segment_last_seen
             elif sensors or claimed in ("configured", "planned", "active"):
                 sensor_status = "configured"
                 provenance = (
                     f"segment {name} lists sensor(s) "
                     + (", ".join(sensors) or "unspecified")
-                    + " but no network_event records from them were "
-                    "supplied; configured, not observed"
+                    + " but no network_event records scoped to this "
+                    "segment were supplied; configured, not observed"
                     + ("; twin provenance was inferred and is not "
                        "treated as confirmed" if inferred else "")
                 )
@@ -592,10 +702,13 @@ def analyze_coverage(
         _as_list(twin.get("observed_telemetry"))
         or _as_list(twin.get("telemetry_sources"))
     )
+    _now = datetime.now(timezone.utc)
     observed_sources = {
         str(r["source"]).lower()
         for r in records
         if isinstance(r.get("source"), str)
+        and not (_parse_time(r.get("timestamp")) is not None
+                 and _parse_time(r.get("timestamp")) > _now)
     } & set(ENDPOINT_SOURCES + NETWORK_SOURCES)
     for source in _as_list(
         twin.get("observed_telemetry") or twin.get("telemetry_sources")
@@ -666,28 +779,28 @@ def analyze_coverage(
 
         validated_by = None
         evidence_basis = ""
+        alert_info = observed_alerts.get(technique)
         if technique in validated_by_validation:
             validated_by = "validation"
             info = validated_by_validation[technique]
             evidence_basis = (
-                f"labelled synthetic validation measured "
-                f"{info['tp']} true positive(s) for "
+                f"clean labelled synthetic validation measured "
+                f"{info['tp']} true positive(s) and no false "
+                f"positives/negatives for "
                 + ", ".join(sorted(info["rule_ids"]))
                 + "; synthetic evidence, not live proof"
             )
-        elif technique in observed_alerts:
-            validated_by = "observed_alert"
-            info = observed_alerts[technique]
+        elif alert_info:
+            # An alert (synthetic or not) is evidence a rule fired;
+            # it is not a clean validation run and never validates.
             synthetic_note = (
-                f" ({info['synthetic_alerts']} marked synthetic)"
-                if info["synthetic_alerts"]
-                else ""
-            )
+                f" ({alert_info['synthetic_alerts']} marked synthetic)"
+                if alert_info["synthetic_alerts"] else "")
             evidence_basis = (
-                f"{info['alerts']} detection alert(s) for this "
-                f"technique observed in the supplied records"
-                f"{synthetic_note}"
-            )
+                f"{alert_info['alerts']} detection alert(s) for this "
+                f"technique in the supplied records{synthetic_note}; "
+                "an alert alone does not validate the technique -- "
+                "a clean labelled validation run is required")
         is_validated = validated_by is not None
 
         if is_validated:
@@ -713,12 +826,15 @@ def analyze_coverage(
                     disabled_by_technique.get(technique, [])
                 ),
                 "validated_by": validated_by,
+                "observed_alerts": (alert_info or {}).get("alerts", 0),
+                "synthetic_alerts": (alert_info or {}).get(
+                    "synthetic_alerts", 0),
                 "evidence_basis": evidence_basis or (
-                    "enabled rule exists but no validation or "
-                    "observed alert evidence was supplied"
+                    "enabled rule exists but no clean validation "
+                    "evidence was supplied"
                     if is_configured
-                    else "no enabled rule and no validation or "
-                    "observed alert evidence was supplied"
+                    else "no enabled rule and no clean validation "
+                    "evidence was supplied"
                 ),
                 "required_telemetry": required,
                 "available_telemetry": available,
@@ -808,8 +924,9 @@ def analyze_coverage(
 
     notes = [
         "configured means an enabled rule exists; validated means "
-        "labelled synthetic validation true positives or an "
-        "observed detection alert; the two are never merged",
+        "a clean labelled validation run (true positives, no false "
+        "positives/negatives for the technique); an observed alert "
+        "alone never validates",
         "telemetry sources for a technique are alternatives: any "
         "one observed source is enough; missing_telemetry lists "
         "the acceptable sources only when none was observed",
@@ -829,7 +946,7 @@ def analyze_coverage(
     if not rules:
         notes.append(
             "no rules were supplied, so every technique without "
-            "validation or alert evidence is blind; this states "
+            "clean validation evidence is blind; this states "
             "the input, not necessarily the lab"
         )
     if any(r.get("synthetic") is True for r in records):
@@ -931,7 +1048,7 @@ def compare_coverage(before: dict, after: dict) -> dict:
         "note": (
             "status rank blind < telemetry_missing < configured < "
             "validated; a gain in configured coverage is not "
-            "validated coverage until validation or an observed "
-            "alert backs it"
+            "validated coverage until a clean validation run "
+            "backs it"
         ),
     }

@@ -16,9 +16,16 @@ Honesty rules:
 - A section whose module is not present in this checkout is reported
   as ``unavailable`` with the reason, never filled in with a guess.
   A section whose module raised is reported as ``error``.
-- Inferred edges are checked for honest labelling: an edge claimed
-  as ``confirmed`` fails the labelling check, because reconstruction
-  from stored records cannot confirm anything by itself.
+- Edges are checked for honest labelling: any edge claimed as
+  ``confirmed`` -- including ``observed`` provenance with
+  ``confirmed: true`` -- fails the labelling check, because
+  reconstruction from stored records cannot confirm anything by
+  itself. Unlabelled edges also fail.
+- Ground truth is never passed to a builder. Builders receive only
+  the inputs a real deployment would have (store, platform,
+  records, assets, rules and earlier builders' outputs); the known
+  answer, its expected categories and the scenario seed stay in
+  the scoring code.
 - Replay executes nothing; this evaluation only reads stored
   synthetic records back. No host is contacted and no command runs.
 
@@ -28,7 +35,8 @@ tests work standalone. Callers may also pass builder callables
 directly (``twin_builder=...`` and friends); a builder is called with
 whichever of these keyword arguments it accepts: ``store``,
 ``platform``, ``instance_id``, ``exercise_id``, ``incident_id``,
-``records``, ``assets``, ``ground_truth``, ``twin_state``, ``seed``.
+``records``, ``assets``, ``twin_state``. Ground truth and the
+scenario seed are deliberately not offered.
 """
 
 from __future__ import annotations
@@ -393,7 +401,10 @@ def _edge_scores(found_edges: list[Any], truth_edges: list[Any]) -> dict:
     found = {key for key in (_edge_key(e) for e in found_edges) if key}
     truth = {key for key in (_edge_key(e) for e in truth_edges) if key}
     matched = found & truth
-    precision = _ratio(len(matched), len(found))
+    # Precision is over every edge returned, duplicates and
+    # unkeyable edges included -- deduplicating first would flatter
+    # a builder that repeats itself.
+    precision = _ratio(len(matched), len(found_edges))
     recall = _ratio(len(matched), len(truth))
     return {
         "precision": precision,
@@ -491,11 +502,13 @@ def sync_accuracy(twin_state: Any, ground_truth: Any) -> dict:
 def reconstruction_accuracy(reconstruction: Any, ground_truth: Any) -> dict:
     """Edge precision/recall of a reconstruction, plus labelling check.
 
-    The labelling check fails if any edge claims ``confirmed``
-    provenance (reconstruction cannot confirm), and reports how many
-    edges are labelled ``inferred`` and how many carry no provenance
-    at all. ``accuracy`` is the edge F1; labelling is reported
-    separately so a high F1 cannot hide dishonest labels.
+    The labelling check fails if any edge claims confirmation --
+    ``confirmed: true`` with any provenance (including
+    ``observed``), or a ``confirmed``/``confirmed-from-alert``
+    provenance -- because reconstruction cannot confirm. It also
+    fails on unlabelled edges. ``accuracy`` is the edge F1;
+    labelling is reported separately so a high F1 cannot hide
+    dishonest labels.
     """
     truth = _truth_of(ground_truth)
     edges = _edges_of(reconstruction)
@@ -507,17 +520,18 @@ def reconstruction_accuracy(reconstruction: Any, ground_truth: Any) -> dict:
         provenance = edge.get("provenance") if isinstance(edge, dict) else None
         if provenance == "inferred":
             inferred += 1
-            if isinstance(edge, dict) and edge.get("confirmed") is True:
-                # Labelled inferred yet claimed confirmed: dishonest.
-                confirmed_claims += 1
-        elif provenance == "confirmed":
+        if isinstance(edge, dict) and edge.get("confirmed") is True:
+            # Any confirmed claim over-claims, whatever the
+            # provenance label beside it (observed included).
             confirmed_claims += 1
-        elif provenance is None:
+        elif provenance in ("confirmed", "confirmed-from-alert"):
+            confirmed_claims += 1
+        if provenance is None:
             unlabelled += 1
     result: dict[str, Any] = {
         "accuracy": scores["f1"],
         **scores,
-        "labelling_ok": confirmed_claims == 0,
+        "labelling_ok": confirmed_claims == 0 and unlabelled == 0,
         "inferred_edges": inferred,
         "confirmed_claims": confirmed_claims,
         "unlabelled_edges": unlabelled,
@@ -713,8 +727,20 @@ def _load_builder(section: str) -> tuple[Callable | None, str]:
     )
 
 
+_LEAKAGE_KEYS = frozenset({
+    "ground_truth", "truth", "expected", "expected_categories",
+    "expected_recommendation_categories", "seed", "scenario",
+})
+
+
 def _call_builder(builder: Callable, context: dict) -> Any:
-    """Call a builder with only the keyword arguments it declares."""
+    """Call a builder with only the keyword arguments it declares.
+
+    Ground-truth-shaped keys are stripped even if a caller put them
+    in the context: a builder that declares ``ground_truth`` (or
+    ``**kwargs``) must never receive the known answer.
+    """
+    context = {k: v for k, v in context.items() if k not in _LEAKAGE_KEYS}
     try:
         signature = inspect.signature(builder)
     except (TypeError, ValueError):
@@ -886,8 +912,6 @@ def run_evaluation(
                 "records": scenario["records"],
                 "events": scenario["records"],
                 "assets": scenario["assets"],
-                "ground_truth": truth,
-                "seed": seed,
                 "rules": _builtin_rules(),
             }
 
@@ -1078,8 +1102,6 @@ def run_evaluation(
                         "records": records,
                         "events": records,
                         "assets": scenario["assets"],
-                        "ground_truth": truth,
-                        "seed": seed,
                     }
                     try:
                         _state, twin_ms = _timed(
@@ -1136,7 +1158,9 @@ def run_evaluation(
             "tool or network is contacted, and replay executes "
             "nothing.",
             "Accuracy scores compare module output with the known "
-            "ground truth (role/edge/category precision, recall, F1).",
+            "ground truth (role/edge/category precision, recall, F1). "
+            "Ground truth and the scenario seed are never passed to "
+            "builders; they only score the outputs.",
             "Latencies are wall-clock measurements from this run on "
             "this machine (time.perf_counter). Event-to-state latency "
             "inserts one record and rebuilds the state, five times.",

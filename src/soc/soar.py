@@ -13,8 +13,11 @@ human to carry out through the normal lab process:
   restore a VM. This module never calls Proxmox, a firewall or a
   host, and there is no code path here that can.
 
-Approval steps need an approver who is not the requester and whose
-role is admin, faculty or analyst. Every step needs a manual
+Approval steps need an approver who is neither the requester nor
+the person performing the step, and whose role is admin, faculty
+or analyst. A run snapshots the playbook definition (and its
+version hash) at start: replacing the playbook mid-run never
+changes the steps, title or recovery guidance of a running run. Every step needs a manual
 confirmation note from the person who did it. Each transition is
 stored in the run history and returned as an audit-ready entry with
 the same fields :meth:`soc.platform.Platform.audit` accepts, so the
@@ -27,6 +30,7 @@ parameters. Errors are plain ``ValueError`` with simple English.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -88,6 +92,8 @@ CREATE TABLE IF NOT EXISTS soar_runs (
     current_step INTEGER NOT NULL DEFAULT 0,
     step_states_json TEXT NOT NULL,
     history_json TEXT NOT NULL,
+    playbook_snapshot_json TEXT NOT NULL DEFAULT '',
+    playbook_version TEXT NOT NULL DEFAULT '', 
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -494,6 +500,14 @@ class SoarEngine:
         self._db = sqlite3.connect(self.path)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
+        # Migrate databases created before playbook snapshots.
+        columns = {row[1] for row in self._db.execute(
+            "PRAGMA table_info(soar_runs)")}
+        for column in ("playbook_snapshot_json", "playbook_version"):
+            if column not in columns:
+                self._db.execute(
+                    f"ALTER TABLE soar_runs ADD COLUMN {column} "
+                    "TEXT NOT NULL DEFAULT ''")
         self._db.commit()
         if seed_builtins:
             self.seed_builtin_playbooks()
@@ -659,7 +673,17 @@ class SoarEngine:
             )
 
     def _run_record(self, row: sqlite3.Row) -> dict:
-        playbook = self.get_playbook(row["playbook_id"]) or {}
+        # The snapshot taken at run start governs the run; the
+        # current catalogue entry is only a fallback for legacy
+        # runs created before snapshots existed.
+        snapshot = None
+        keys = row.keys()
+        if "playbook_snapshot_json" in keys and row["playbook_snapshot_json"]:
+            try:
+                snapshot = json.loads(row["playbook_snapshot_json"])
+            except json.JSONDecodeError:
+                snapshot = None
+        playbook = snapshot or self.get_playbook(row["playbook_id"]) or {}
         steps = playbook.get("steps", [])
         index = row["current_step"]
         current = steps[index] if 0 <= index < len(steps) else None
@@ -683,6 +707,10 @@ class SoarEngine:
             "recovery_steps": playbook.get("recovery_steps", []),
             "recovery_summary": playbook.get("recovery_summary", ""),
             "recovery_required": row["status"] in ("cancelled", "failed"),
+            "playbook_snapshot": snapshot,
+            "playbook_version": (
+                row["playbook_version"]
+                if "playbook_version" in keys else ""),
             "execution": EXECUTION_NOTE,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -776,13 +804,18 @@ class SoarEngine:
             "note": "",
             "approved_by": "",
         }
+        snapshot = deepcopy(playbook)
+        snapshot_json = json.dumps(snapshot, sort_keys=True)
+        playbook_version = hashlib.sha256(
+            snapshot_json.encode()).hexdigest()[:16]
         with self._db:
             self._db.execute(
                 "INSERT INTO soar_runs (run_id, playbook_id, incident_id, "
                 "alert_id, exercise_id, instance_id, requester, status, "
                 "current_step, step_states_json, history_json, "
+                "playbook_snapshot_json, playbook_version, "
                 "created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     playbook["playbook_id"],
@@ -794,6 +827,8 @@ class SoarEngine:
                     status,
                     json.dumps(step_states, sort_keys=True),
                     json.dumps([history_entry], sort_keys=True),
+                    snapshot_json,
+                    playbook_version,
                     now,
                     now,
                 ),
@@ -801,6 +836,7 @@ class SoarEngine:
         self._record_event(
             run_id, requester, "run_started", history_entry["step_id"],
             {"playbook_id": playbook["playbook_id"],
+             "playbook_version": playbook_version,
              "incident_id": incident_id, "alert_id": alert_id},
         )
         run = self.get_run(run_id)
@@ -832,9 +868,10 @@ class SoarEngine:
 
         ``note`` (manual confirmation) is always required. When the
         current step needs approval, ``approved_by`` must name a
-        person other than the requester and ``approved_by_role`` must
-        be admin, faculty or analyst. Nothing is executed here: the
-        step action was a request/record for a human.
+        person other than both the requester and the step actor,
+        and ``approved_by_role`` must be admin, faculty or analyst.
+        Nothing is executed here: the step action was a
+        request/record for a human.
         """
         run = self._require_run(run_id)
         if run["status"] in _TERMINAL:
@@ -849,14 +886,30 @@ class SoarEngine:
             raise ValueError("run has no current step to advance")
         approver = ""
         if step["approval_required"]:
+            # Two-phase approval: an approver records approval first
+            # (approve_step); the person performing the step then
+            # advances. A recorded approval is used when the caller
+            # does not supply a distinct approver directly.
+            pending = (run["step_states"][run["current_step_index"]]
+                       .get("pending_approval") or {})
+            if (not approved_by
+                    or approved_by.casefold() == actor.casefold()):
+                approved_by = pending.get("approved_by") or approved_by
+                approved_by_role = (
+                    pending.get("approved_by_role") or approved_by_role)
             approver = _text(approved_by or "", "approved_by")
             approver_role = _text(
                 approved_by_role, "approved_by_role"
             ).lower()
-            if approver == run["requester"]:
+            if approver.casefold() == run["requester"].casefold():
                 raise ValueError(
                     "the approver must be a different person from the "
                     "requester"
+                )
+            if approver.casefold() == actor.casefold():
+                raise ValueError(
+                    "the approver must be a different person from the "
+                    "person performing the step"
                 )
             if approver_role not in APPROVER_ROLES:
                 raise ValueError(
@@ -911,8 +964,13 @@ class SoarEngine:
         else:
             run["current_step_index"] = next_index
             run["step_states"][next_index]["status"] = "current"
-            playbook = self.get_playbook(run["playbook_id"])
-            next_step = playbook["steps"][next_index]
+            snapshot = run.get("playbook_snapshot") or {}
+            steps = snapshot.get("steps") or []
+            if next_index < len(steps):
+                next_step = steps[next_index]
+            else:  # legacy run without a snapshot
+                playbook = self.get_playbook(run["playbook_id"])
+                next_step = playbook["steps"][next_index]
             run["status"] = (
                 "awaiting_approval"
                 if next_step["approval_required"]
@@ -935,6 +993,53 @@ class SoarEngine:
 
     # Short alias for callers that prefer it.
     advance = advance_step
+
+    def approve_step(self, run_id: str, *, approver: str,
+                     approver_role: str = "") -> dict:
+        """Record approval for the current step (phase one).
+
+        The approver must differ from the requester and hold an
+        approver role. The step is performed afterwards by another
+        person via advance_step, which consumes this approval.
+        """
+        run = self._require_run(run_id)
+        if run["status"] in _TERMINAL:
+            raise ValueError(
+                f"run is {run['status']}; it cannot be approved")
+        approver = _text(approver, "approver")
+        role = _text(approver_role, "approver_role").lower()
+        step = run["current_step"]
+        if step is None or not step["approval_required"]:
+            raise ValueError("current step does not require approval")
+        if approver.casefold() == run["requester"].casefold():
+            raise ValueError(
+                "the approver must be a different person from the "
+                "requester")
+        if role not in APPROVER_ROLES:
+            raise ValueError(
+                "approver_role must be one of "
+                + ", ".join(APPROVER_ROLES))
+        state = run["step_states"][run["current_step_index"]]
+        state["pending_approval"] = {
+            "approved_by": approver,
+            "approved_by_role": role,
+            "approved_at": _now_text(),
+        }
+        run["history"].append({
+            "timestamp": _now_text(), "actor": approver,
+            "action": "step_approved", "step_id": step["step_id"],
+            "note": "", "approved_by": approver,
+        })
+        self._save_run(run)
+        self._record_event(
+            run["run_id"], approver, "step_approved", step["step_id"],
+            {"approved_by_role": role})
+        result = self.get_run(run["run_id"])
+        result["audit_entry"] = self._audit_entry(
+            approver, "soar_step_approved", run["run_id"], "approved",
+            f"Step {step['step_id']} approved ({EXECUTION_NOTE}).")
+        result["audit_entries"] = [result["audit_entry"]]
+        return result
 
     def _end_run(self, run_id, *, actor, note, status, action):
         run = self._require_run(run_id)

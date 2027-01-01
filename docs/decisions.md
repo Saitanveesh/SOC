@@ -32,6 +32,8 @@ This file records the proposed shared design for approval by the project lead. O
 
 | D23 | Continuous security validation is record-based and non-destructive: campaigns, control checks, gap analysis and assessments judge stored state (unknown is never a pass); benign simulations run labelled synthetic records in isolated stores only; rule lifecycle gates validation before approval and approval before deployment preparation; approval-gated autonomous validation orchestrates predefined catalogue tests against registered victim assets only, executes nothing on the victim, requires admin approval by a different person plus fresh isolation attestation in laboratory mode, and emergency stop is always available to admin/faculty | Agreed development direction |
 
+| D24 | Enterprise twin: asset-level entity identity with per-field provenance, idempotent sync with conflict records, typed knowledge graph, exposure and what-if prediction (never infrastructure modification); UI follows docs/ui-standards.md operational design system; Python retained, scale measured at 50-1000 assets |
+
 ## Open questions
 
 - Exact hardware, RAM, storage, switch models and capture interfaces.

@@ -2,9 +2,15 @@
 
 This is the only module allowed to import ``http.client``, and it may
 only talk to a model running on this machine or the private lab
-network. Public endpoints and ordinary hostnames are refused at
-construction time, before any connection is attempted, so lab data
-cannot be sent to an external AI service by misconfiguration.
+network. The allowlist is explicit -- loopback, RFC 1918 private
+and IPv6 unique-local addresses only. ``ipaddress``'s ``is_private``
+is NOT used: it also admits 0.0.0.0, link-local and the TEST-NET /
+documentation ranges, none of which is a lab model host. Public
+endpoints and ordinary hostnames are refused at construction time,
+before any connection is attempted, so lab data cannot be sent to
+an external AI service by misconfiguration. Plain HTTP is allowed
+only on loopback; a private-network endpoint must use HTTPS, so
+lab data is not sent in clear text across the lab LAN.
 
 Everything degrades to the deterministic rule-based analyser from
 :mod:`soc.ai.analysis`: no model, a failed model, invalid model
@@ -16,6 +22,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import ssl
 import json
 import re
 from pathlib import Path
@@ -100,10 +107,23 @@ class ModelEndpointError(ValueError):
     """The configured model endpoint is not a local/private address."""
 
 
-def _check_local_host(host: str) -> str:
-    """Return the host to connect to, or refuse non-local endpoints."""
+# Explicit allowlist. Deliberately narrower than is_private:
+# 0.0.0.0/:: (unspecified), link-local (169.254.0.0/16, fe80::/10),
+# TEST-NET/documentation (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24, 2001:db8::/32), CGNAT, multicast and reserved
+# space are all refused.
+_LOOPBACK_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "::1/128"))
+_PRIVATE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_TIMEOUT_SECONDS = 60.0
+
+
+def _check_local_host(host: str) -> tuple[str, bool]:
+    """Return (host, is_loopback), or refuse non-local endpoints."""
     if host.lower() == "localhost":
-        return "127.0.0.1"
+        return "127.0.0.1", True
     text = host[1:-1] if host.startswith("[") else host
     try:
         address = ipaddress.ip_address(text)
@@ -113,12 +133,21 @@ def _check_local_host(host: str) -> str:
             "'localhost' or a loopback/private IP address is allowed, "
             "so lab data cannot leave the range"
         ) from None
-    if not (address.is_loopback or address.is_private):
-        raise ModelEndpointError(
-            f"model endpoint {host!r} is a public address; only "
-            "loopback or private lab addresses are allowed"
-        )
-    return text
+    if isinstance(address, ipaddress.IPv6Address) \
+            and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+        text = str(address)
+    if any(address in net for net in _LOOPBACK_NETWORKS
+           if address.version == net.version):
+        return text, True
+    if any(address in net for net in _PRIVATE_NETWORKS
+           if address.version == net.version):
+        return text, False
+    raise ModelEndpointError(
+        f"model endpoint {host!r} is not a loopback or RFC 1918 / "
+        "unique-local private address; public, unspecified, "
+        "link-local and documentation-range addresses are refused"
+    )
 
 
 class LocalHTTPModelClient:
@@ -126,9 +155,11 @@ class LocalHTTPModelClient:
 
     Implements the ``LocalModelClient`` protocol from
     :mod:`soc.ai.analysis`. Construction refuses any endpoint that is
-    not loopback/private. ``analyse`` raises on transport errors,
-    timeouts, non-200 replies and non-JSON replies; callers are
-    expected to fall back to the rule-based analyser.
+    not loopback/private (explicit allowlist), plain HTTP off
+    loopback, and timeouts outside (0, 60] seconds. ``analyse``
+    caps the response size and raises on transport errors,
+    timeouts, oversized/non-200 replies and non-JSON replies;
+    callers are expected to fall back to the rule-based analyser.
     """
 
     def __init__(self, endpoint: str, timeout: float = 5) -> None:
@@ -139,29 +170,47 @@ class LocalHTTPModelClient:
             raise ModelEndpointError(
                 f"model endpoint {endpoint!r} is not a valid http URL"
             )
-        if match.group("scheme").lower() != "http":
+        scheme = match.group("scheme").lower()
+        if scheme not in ("http", "https"):
             raise ModelEndpointError(
-                "model endpoint must use plain http on the local/lab "
-                "network; other schemes are refused"
+                "model endpoint scheme must be http (loopback only) "
+                "or https (private lab network); other schemes are "
+                "refused"
             )
-        self.host = _check_local_host(match.group("host"))
+        self.host, self.is_loopback = _check_local_host(match.group("host"))
+        if scheme == "http" and not self.is_loopback:
+            raise ModelEndpointError(
+                "plain http is allowed only on loopback; a private "
+                "lab-network model endpoint must use https so lab "
+                "data is not sent in clear text"
+            )
+        self.scheme = scheme
         port_text = match.group("port")
-        self.port = int(port_text) if port_text else 80
+        self.port = int(port_text) if port_text else (
+            443 if scheme == "https" else 80)
         if not 1 <= self.port <= 65535:
             raise ModelEndpointError(f"model endpoint port {self.port} is invalid")
         self.path = match.group("path") or "/analyse"
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
             raise ModelEndpointError("timeout must be a number of seconds")
-        if timeout <= 0:
-            raise ModelEndpointError("timeout must be more than zero seconds")
+        if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
+            raise ModelEndpointError(
+                "timeout must be more than zero and at most "
+                f"{MAX_TIMEOUT_SECONDS:g} seconds")
         self.timeout = float(timeout)
         self.endpoint = endpoint.strip()
 
     def analyse(self, request: dict) -> dict:
         body = json.dumps(request).encode("utf-8")
-        connection = http.client.HTTPConnection(
-            self.host, self.port, timeout=self.timeout
-        )
+        if self.scheme == "https":
+            connection = http.client.HTTPSConnection(
+                self.host, self.port, timeout=self.timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            connection = http.client.HTTPConnection(
+                self.host, self.port, timeout=self.timeout
+            )
         try:
             connection.request(
                 "POST",
@@ -173,7 +222,11 @@ class LocalHTTPModelClient:
                 },
             )
             response = connection.getresponse()
-            raw = response.read()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    "local model reply exceeded the "
+                    f"{MAX_RESPONSE_BYTES}-byte response cap")
         except OSError as exc:
             raise RuntimeError(f"local model request failed: {exc}") from None
         finally:
@@ -426,3 +479,55 @@ def simulation_suggestions(
         if entry is not None and entry.get("live_allowed") is False:
             suggestions.append(entry)
     return suggestions
+
+
+def twin_context_pack(entity_id: str, graph, evidence_ids=()) -> dict:
+    """Evidence-grounded twin context for optional AI analysis.
+
+    Contains only recorded graph neighbourhood and evidence IDs.
+    The core twin works without this; no execution privilege is
+    granted to any model consuming the pack.
+    """
+    neighbourhood = graph.neighbours(entity_id, depth=2, limit=100)
+    return {
+        "entity_id": entity_id,
+        "neighbourhood": neighbourhood,
+        "evidence_ids": [str(e) for e in evidence_ids],
+        "provenance": "recorded twin state; inferred relationships "
+                      "remain labelled inferred",
+        "execution": "none: analysis only, human authorization "
+                     "required for any action",
+    }
+
+
+def rank_recommendations(recommendations) -> list[dict]:
+    """Rank defensive recommendations with explanation/confidence.
+
+    Deterministic rule-based ranking (severity weight x confidence);
+    works with no AI model. Each item keeps its evidence and the
+    human-approval requirement.
+    """
+    weights = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    ranked = []
+    for rec in recommendations or []:
+        if not isinstance(rec, dict):
+            continue
+        severity = str(rec.get("severity") or "medium").lower()
+        confidence = rec.get("confidence")
+        try:
+            confidence = float(confidence)
+        except (TypeError, ValueError):
+            confidence = 0.5
+        confidence = max(0.0, min(1.0, confidence))
+        score = weights.get(severity, 2) * confidence
+        ranked.append({
+            **rec,
+            "rank_score": round(score, 4),
+            "explanation": (
+                f"severity {severity} x confidence {confidence:.2f}"),
+            "approval_required": True,
+            "execution": "manual/recorded only",
+        })
+    ranked.sort(key=lambda r: (-r["rank_score"],
+                               str(r.get("title") or "")))
+    return ranked

@@ -340,6 +340,12 @@ class AdapterLabellingTests(unittest.TestCase):
         def wazuh_transport(method, url, headers, body):
             if url.endswith("/security/user/authenticate"):
                 return 200, {}, b'{"data": {"token": "tok"}}'
+            if "/agents" in url:
+                # Audit fix: healthy needs agent evidence too.
+                return 200, {}, (
+                    b'{"data": {"affected_items": '
+                    b'[{"id": "001", "name": "victim",'
+                    b' "status": "active"}]}}')
             return 200, {}, b'{"data": {"wazuh-managerd": "running"}}'
 
         with tempfile.TemporaryDirectory() as tmp:

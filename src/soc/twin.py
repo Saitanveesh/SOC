@@ -258,7 +258,7 @@ def _config_controls(config: dict | None) -> list[dict]:
     return controls
 
 
-def _role_activity(records: list[dict]) -> dict[str, dict]:
+def _role_activity(records: list[dict], now: datetime | None = None) -> dict[str, dict]:
     """Per-role event counts, sources and first/last seen times."""
     activity: dict[str, dict] = {}
 
@@ -267,33 +267,40 @@ def _role_activity(records: list[dict]) -> dict[str, dict]:
             "count": 0, "endpoint": 0, "network": 0, "alert": 0,
             "sources": {}, "first_seen": None, "last_seen": None,
             "endpoint_sources": {}, "network_sources": {},
+            "clock_skew": False, "future_count": 0,
         })
 
     def touch(entry: dict, record: dict, kind_key: str) -> None:
         entry["count"] += 1
         entry[kind_key] += 1
+        stamp = record.get("timestamp")
+        moment = _parse_time(stamp)
+        future = bool(now is not None and moment is not None and moment > now)
+        if future:
+            # Future-dated records are clock skew, not observation:
+            # counted, flagged, but they never set last-seen.
+            entry["clock_skew"] = True
+            entry["future_count"] += 1
         source = str(record.get("source") or "").strip().lower()
         if source:
             entry["sources"][source] = entry["sources"].get(source, 0) + 1
-            if kind_key == "endpoint" and source in _ENDPOINT_SOURCES:
-                seen = entry["endpoint_sources"].setdefault(
-                    source, {"count": 0, "last_seen": None})
-                seen["count"] += 1
-                stamp = record.get("timestamp")
-                if stamp and (seen["last_seen"] is None or stamp > seen["last_seen"]):
-                    seen["last_seen"] = stamp
-            if kind_key == "network" and source in _NETWORK_SOURCES:
-                seen = entry["network_sources"].setdefault(
-                    source, {"count": 0, "last_seen": None})
-                seen["count"] += 1
-                stamp = record.get("timestamp")
-                if stamp and (seen["last_seen"] is None or stamp > seen["last_seen"]):
-                    seen["last_seen"] = stamp
-        stamp = record.get("timestamp")
-        if isinstance(stamp, str) and stamp:
-            if entry["first_seen"] is None or stamp < entry["first_seen"]:
+            for key, allowed in (("endpoint_sources", _ENDPOINT_SOURCES),
+                                 ("network_sources", _NETWORK_SOURCES)):
+                if kind_key == key.split("_")[0] and source in allowed:
+                    seen = entry[key].setdefault(
+                        source, {"count": 0, "last_seen": None})
+                    seen["count"] += 1
+                    if moment is not None and not future and (
+                            seen["last_seen"] is None
+                            or moment > _parse_time(seen["last_seen"])):
+                        seen["last_seen"] = stamp
+        if moment is not None and not future:
+            # Parsed-instant ordering, never text ordering (offsets).
+            if entry["first_seen"] is None or moment < _parse_time(
+                    entry["first_seen"]):
                 entry["first_seen"] = stamp
-            if entry["last_seen"] is None or stamp > entry["last_seen"]:
+            if entry["last_seen"] is None or moment > _parse_time(
+                    entry["last_seen"]):
                 entry["last_seen"] = stamp
 
     by_id = {}
@@ -391,6 +398,22 @@ def _add_control(node: dict, control: dict) -> None:
     node["controls"].append(control)
 
 
+def _record_identity(record: dict) -> str:
+    """Stable identity for idempotent update application."""
+    rid = record.get("event_id") or record.get("alert_id") or record.get("id")
+    if rid:
+        return f"{record.get('kind') or 'record'}:{rid}"
+    return "hash:" + hashlib.sha256(
+        json.dumps(record, sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
+def _is_tombstone_asset(asset: dict) -> bool:
+    return str(asset.get("status") or "").strip().lower() in (
+        "deleted", "tombstone", "tombstoned") or bool(
+        asset.get("deleted") or asset.get("tombstone"))
+
+
 def build_twin(
     platform: Any = None,
     store: Any = None,
@@ -415,12 +438,21 @@ def build_twin(
             or isinstance(stale_after_seconds, bool) or stale_after_seconds <= 0):
         raise ValueError("stale_after_seconds must be a positive number")
     moment = _now(now)
-    assets = _assets_from(platform, instance_id)
+    all_assets = _assets_from(platform, instance_id)
+    # Deleted assets become tombstones: they do not reappear as
+    # nodes or placeholders, and update_twin honours the tombstone.
+    tombstones = [{
+        "asset_id": str(a.get("asset_id") or a.get("id") or ""),
+        "role": _clean_role(a.get("role")),
+        "status": "deleted",
+        "deleted_at": a.get("deleted_at") or a.get("updated_at"),
+    } for a in all_assets if _is_tombstone_asset(a)]
+    assets = [a for a in all_assets if not _is_tombstone_asset(a)]
     records = _records_from(store, instance_id, exercise_id)
     network_records = [r for r in records if r.get("kind") == "network_event"]
     topology = build_topology(assets, network_records,
                               instance_id=instance_id, config=config)
-    activity = _role_activity(records)
+    activity = _role_activity(records, moment)
     services = _services_from(platform, adapter_health, moment, stale_after_seconds)
     configured_controls = _config_controls(config)
     notes = list(topology["source_notes"])
@@ -455,12 +487,32 @@ def build_twin(
             last_moment = health_last
             last_seen = _time_text(health_last)
 
-        placeholder = raw["kind"] == "role" and raw["source"] == "observed_events"
-        if last_moment is not None and _is_stale(last_moment, moment, stale_after_seconds):
+        placeholder = raw["kind"] == "role" and raw["source"] in (
+            "observed_events", "configured_role")
+        # Role activity names a role, not an asset. When several
+        # assets share the role and no asset-specific health check
+        # backs this node, attribution is role-scoped/inferred --
+        # never observed/high for every asset at once.
+        role_scope = bool(
+            raw["kind"] in ("asset", "firewall")
+            and role_counts.get(role, 0) > 1
+            and not (health_last is not None and not _is_stale(
+                health_last, moment, stale_after_seconds))
+            and seen.get("count"))
+        clock_skew = bool(seen.get("clock_skew"))
+        if last_moment is not None and last_moment > moment:
+            provenance = ("configured" if raw["source"] in
+                          ("asset", "config") else "unknown")
+            clock_skew = True
+            last_seen, last_moment = None, None
+        elif last_moment is not None and _is_stale(
+                last_moment, moment, stale_after_seconds):
             provenance = "stale"
+        elif last_moment is not None and role_scope:
+            provenance = "inferred"
         elif last_moment is not None:
             provenance = "observed"
-        elif raw["source"] in ("asset", "config"):
+        elif raw["source"] in ("asset", "config", "configured_role"):
             provenance = "configured"
         else:
             provenance = "unknown"
@@ -478,8 +530,13 @@ def build_twin(
                 "status": "unknown",
                 "provenance": "stale" if provenance == "stale" else "unknown",
                 "last_seen": last_seen,
-                "detail": "events were stored for this role, but no health "
-                          "check is recorded, so health is unknown",
+                "detail": ("events were stored for this role, but no health "
+                           "check is recorded, so health is unknown"
+                           + ("; several assets share the role, so the "
+                              "events are role-scoped, not asset proof"
+                              if role_scope else "")
+                           + ("; future-dated records indicate clock skew"
+                              if clock_skew else "")),
             }
         elif raw["source"] in ("asset", "config"):
             health = {
@@ -527,7 +584,24 @@ def build_twin(
             "services": [],
             "agents": [],
             "controls": [],
+            "role_scope": role_scope,
+            "clock_skew": clock_skew,
             "event_counts": {
+                "total": seen.get("count", 0),
+                "endpoint": seen.get("endpoint", 0),
+                "network": seen.get("network", 0),
+                "alert": seen.get("alert", 0),
+            },
+            # Counts are role-level whenever the role is shared;
+            # the asset-level count is then honestly unknown.
+            "event_counts_scope": "role" if role_scope else "asset",
+            "role_event_counts": {
+                "total": seen.get("count", 0),
+                "endpoint": seen.get("endpoint", 0),
+                "network": seen.get("network", 0),
+                "alert": seen.get("alert", 0),
+            },
+            "asset_event_counts": None if role_scope else {
                 "total": seen.get("count", 0),
                 "endpoint": seen.get("endpoint", 0),
                 "network": seen.get("network", 0),
@@ -538,7 +612,9 @@ def build_twin(
             "unknown_reasons": {},
             "confidence": (
                 "high" if provenance == "observed" and not placeholder
-                else "medium" if provenance in ("observed", "configured", "stale")
+                and not role_scope and not clock_skew
+                else "medium" if provenance in ("observed", "configured",
+                                                "stale") and not role_scope
                 else "low"
             ),
         }
@@ -554,7 +630,8 @@ def build_twin(
         for source, info in sorted(seen.get("endpoint_sources", {}).items()):
             stamp = _parse_time(info.get("last_seen"))
             provenance = (
-                "stale" if _is_stale(stamp, moment, stale_after_seconds)
+                "unknown" if stamp is None or stamp > moment
+                else "stale" if _is_stale(stamp, moment, stale_after_seconds)
                 else "observed"
             )
             control = {
@@ -570,6 +647,10 @@ def build_twin(
                 "assignment_provenance": (
                     "observed" if len(by_role.get(role, [])) == 1 else "inferred"
                 ),
+                "scope": "asset" if len(by_role.get(role, [])) == 1 else "role",
+                "event_count_scope": (
+                    "asset" if len(by_role.get(role, [])) == 1 else "role"),
+                "clock_skew": bool(stamp is not None and stamp > moment),
             }
             for node in by_role.get(role, []):
                 _add_control(node, dict(control))
@@ -585,7 +666,8 @@ def build_twin(
             merged["count"] += info["count"]
             if info.get("last_seen") and (
                     merged["last_seen"] is None
-                    or info["last_seen"] > merged["last_seen"]):
+                    or _parse_time(info["last_seen"])
+                    > _parse_time(merged["last_seen"])):
                 merged["last_seen"] = info["last_seen"]
     for source, info in sorted(sensor_sources.items()):
         stamp = _parse_time(info.get("last_seen"))
@@ -594,12 +676,16 @@ def build_twin(
             "type": "network_sensor",
             "source": source,
             "provenance": (
-                "stale" if _is_stale(stamp, moment, stale_after_seconds)
+                "unknown" if stamp is None or stamp > moment
+                else "stale" if _is_stale(stamp, moment, stale_after_seconds)
                 else "observed"
             ),
             "configured": False,
             "last_seen": info.get("last_seen"),
             "event_count": info["count"],
+            "event_count_scope": "role",
+            "scope": "role",
+            "clock_skew": bool(stamp is not None and stamp > moment),
             "basis": f"network events from {source} are stored; the "
                      "sensor host itself is not recorded",
             "assignment_provenance": "inferred",
@@ -619,6 +705,8 @@ def build_twin(
             "event_count": 0,
             "basis": entry["basis"] + "; configured is not proof it runs",
             "assignment_provenance": "configured",
+            "scope": "role",
+            "event_count_scope": "role",
         }
         targets = by_role.get(entry["role"], []) if entry["role"] else []
         if targets:
@@ -650,6 +738,14 @@ def build_twin(
         if not node["controls"]:
             unknowns["controls"] = (
                 "no agent or control is observed or configured for this node")
+        if node.get("clock_skew"):
+            unknowns["clock_skew"] = (
+                "future-dated records for this role indicate clock "
+                "skew; they are not counted as observed")
+        if node.get("role_scope"):
+            unknowns["asset_event_counts"] = (
+                "event counts are role-level; several assets share "
+                "the role and asset-level counts are unknown")
         if node["placeholder"]:
             unknowns["asset_identity"] = (
                 "this role was seen in events but no asset is registered for it")
@@ -805,6 +901,9 @@ def build_twin(
         "controls": controls,
         "summary": {},
         "source_notes": notes,
+        "tombstones": tombstones,
+        "applied_record_ids": sorted(
+            {_record_identity(r) for r in records}),
     }
     state["summary"] = _summarise(state, record_count=len(records))
     return state
@@ -869,6 +968,24 @@ def update_twin(
         raise ValueError("new_records must be a record or a list of records")
     state = copy.deepcopy(previous_state)
     moment = _now(now)
+    # Idempotency: records already applied (by stable identity) are
+    # skipped, so re-applying the same batch changes nothing.
+    applied = set(state.get("applied_record_ids") or [])
+    fresh_records = []
+    for record in records:
+        identity = _record_identity(record)
+        if identity in applied:
+            continue
+        applied.add(identity)
+        fresh_records.append(record)
+    records = fresh_records
+    # Parsed-timestamp order (offsets honoured), stable for ties.
+    records.sort(key=lambda r: (
+        _parse_time(r.get("timestamp")) is None,
+        _parse_time(r.get("timestamp")) or moment))
+    tombstones = list(state.get("tombstones") or [])
+    tombstoned_roles = {t.get("role") for t in tombstones
+                        if isinstance(t, dict)}
     state.setdefault("nodes", [])
     state.setdefault("edges", [])
     state.setdefault("segments", [])
@@ -878,8 +995,12 @@ def update_twin(
     for node in state["nodes"]:
         nodes_by_role.setdefault(node.get("role", "unknown"), []).append(node)
 
-    def ensure_role_node(role: str) -> dict:
+    def ensure_role_node(role: str) -> dict | None:
         existing = nodes_by_role.get(role)
+        if not existing and role in tombstoned_roles:
+            # A deleted asset's role does not reappear as a fresh
+            # placeholder from later role-scoped records.
+            return None
         if existing:
             return existing[0] if len(existing) == 1 else _role_placeholder(state, nodes_by_role, role)
         node = {
@@ -929,30 +1050,85 @@ def update_twin(
             node["event_sources"].append(source)
             node["event_sources"].sort()
         stamp = record.get("timestamp")
-        if isinstance(stamp, str) and stamp:
-            if node.get("first_seen") is None or stamp < node["first_seen"]:
+        stamp_at = _parse_time(stamp)
+        if stamp_at is not None and stamp_at > moment:
+            node["clock_skew"] = True
+        elif stamp_at is not None:
+            if node.get("first_seen") is None or stamp_at < _parse_time(
+                    node["first_seen"]):
                 node["first_seen"] = stamp
-            if node.get("last_seen") is None or stamp > node["last_seen"]:
+            if node.get("last_seen") is None or stamp_at > _parse_time(
+                    node["last_seen"]):
                 node["last_seen"] = stamp
             node["last_seen_scope"] = (
-                "asset" if len(nodes_by_role.get(node["role"], [])) == 1 else "role"
-            )
+                "asset" if len(nodes_by_role.get(node["role"], [])) == 1
+                else "role")
 
-    activity = _role_activity(records)
+    activity = _role_activity(records, moment)
+
+    def role_targets(role: str) -> list[dict]:
+        """Nodes a role-scoped record may be attributed to.
+
+        Several assets sharing a role: only the role placeholder
+        carries the counts; assets are flagged role-scoped instead
+        of each claiming the full role activity.
+        """
+        nodes = list(nodes_by_role.get(role, []))
+        assets = [n for n in nodes if n.get("kind") in ("asset", "firewall")]
+        if len(assets) > 1:
+            for node in assets:
+                node["role_scope"] = True
+                node["event_counts_scope"] = "role"
+                node["asset_event_counts"] = None
+            placeholder = ensure_role_node(role)
+            return [placeholder] if placeholder is not None else []
+        if nodes:
+            return nodes
+        node = ensure_role_node(role)
+        return [node] if node is not None else []
+
     for record in records:
         kind = record.get("kind")
+        if kind in ("asset_deleted", "asset_tombstone", "tombstone") or (
+                kind == "asset" and _is_tombstone_asset(record)):
+            asset_id = str(record.get("asset_id") or record.get("id") or "")
+            role = _clean_role(record.get("role"))
+            removed = [n for n in state["nodes"]
+                       if asset_id and n.get("id") == asset_id]
+            for node in removed:
+                state["nodes"].remove(node)
+                nodes_by_role[node["role"]] = [
+                    n for n in nodes_by_role.get(node["role"], [])
+                    if n is not node]
+                role = node["role"]
+                for segment in state["segments"]:
+                    if node["id"] in segment.get("node_ids", []):
+                        segment["node_ids"].remove(node["id"])
+            state["edges"] = [e for e in state["edges"]
+                              if e.get("source") != asset_id
+                              and e.get("target") != asset_id]
+            tombstone = {"asset_id": asset_id, "role": role,
+                         "status": "deleted",
+                         "deleted_at": record.get("timestamp")
+                         or record.get("deleted_at")}
+            if tombstone not in tombstones:
+                tombstones.append(tombstone)
+            tombstoned_roles.add(role)
+            continue
         if kind == "endpoint_event":
             role = _clean_role(record.get("role"))
-            for node in list(nodes_by_role.get(role, [])) or [ensure_role_node(role)]:
+            for node in role_targets(role):
                 touch_node(node, record, "endpoint")
         elif kind == "network_event":
             source_role = _clean_role(record.get("source_role"))
             dest_role = _clean_role(record.get("destination_role"))
             source_node = ensure_role_node(source_role)
             dest_node = ensure_role_node(dest_role)
-            for role in (source_role, dest_role):
-                for node in list(nodes_by_role.get(role, [])):
-                    touch_node(node, record, "network")
+            if source_node is None or dest_node is None:
+                continue
+            for node in {id(source_node): source_node,
+                         id(dest_node): dest_node}.values():
+                touch_node(node, record, "network")
             edge_id = f"{source_node['id']}->{dest_node['id']}"
             edge = next((e for e in state["edges"] if e.get("id") == edge_id), None)
             if edge is None:
@@ -968,11 +1144,24 @@ def update_twin(
                     "basis": "stored network event(s) for this role pair",
                 }
                 state["edges"].append(edge)
-            edge["observed"] = True
-            edge["confirmed"] = True
-            edge["provenance"] = "observed"
+            stamp_at = _parse_time(record.get("timestamp"))
+            if stamp_at is not None and stamp_at > moment:
+                edge["clock_skew"] = True
+                if not edge.get("count"):
+                    edge["observed"] = False
+                    edge["confirmed"] = False
+                    edge["provenance"] = "unknown"
+                    edge["confidence"] = "low"
+            else:
+                edge["observed"] = True
+                edge["confirmed"] = True
+                edge["provenance"] = "observed"
+                edge["confidence"] = "high"
             edge["kind"] = (
-                "configured_and_observed" if edge.get("configured") else "observed")
+                "configured_and_observed" if edge.get("configured")
+                and edge.get("observed") else
+                "observed" if edge.get("observed") else "configured"
+                if edge.get("configured") else "unknown")
             edge["count"] = edge.get("count", 0) + 1
             port = record.get("destination_port")
             if isinstance(port, int) and not isinstance(port, bool):
@@ -982,10 +1171,13 @@ def update_twin(
                 edge["protocols"] = sorted(
                     set(edge.get("protocols", [])) | {protocol.strip()})
             stamp = record.get("timestamp")
-            if isinstance(stamp, str) and stamp:
-                if edge.get("first_seen") is None or stamp < edge["first_seen"]:
+            stamp_at = _parse_time(stamp)
+            if stamp_at is not None and stamp_at <= moment:
+                if edge.get("first_seen") is None or stamp_at < _parse_time(
+                        edge["first_seen"]):
                     edge["first_seen"] = stamp
-                if edge.get("last_seen") is None or stamp > edge["last_seen"]:
+                if edge.get("last_seen") is None or stamp_at > _parse_time(
+                        edge["last_seen"]):
                     edge["last_seen"] = stamp
         elif kind == "security_alert":
             # Alert counts are applied once below from activity, so a
@@ -993,13 +1185,15 @@ def update_twin(
             pass
         elif kind == "monitoring_health":
             role = _clean_role(record.get("role") or "monitor")
-            for node in list(nodes_by_role.get(role, [])) or [ensure_role_node(role)]:
+            for node in role_targets(role):
                 touch_node(node, record, "endpoint")
                 stamp = _parse_time(record.get("timestamp"))
                 node["health"] = {
                     "status": str(record.get("status") or "unknown"),
                     "provenance": (
-                        "stale" if _is_stale(stamp, moment, stale_after_seconds)
+                        "unknown" if stamp is None or stamp > moment
+                        else "stale" if _is_stale(
+                            stamp, moment, stale_after_seconds)
                         else "observed"),
                     "last_seen": record.get("timestamp"),
                     "detail": str(record.get("detail") or "monitoring health record"),
@@ -1008,7 +1202,7 @@ def update_twin(
     # Alert attribution through cited evidence, counted once.
     for role, seen in activity.items():
         if seen.get("alert"):
-            for node in nodes_by_role.get(role, []):
+            for node in role_targets(role):
                 counts = node.setdefault(
                     "event_counts",
                     {"total": 0, "endpoint": 0, "network": 0, "alert": 0})
@@ -1016,19 +1210,25 @@ def update_twin(
                 counts["total"] = counts.get("total", 0) + seen["alert"]
                 stamp = seen.get("last_seen")
                 if stamp and (node.get("last_seen") is None
-                              or stamp > node["last_seen"]):
+                              or _parse_time(stamp)
+                              > _parse_time(node["last_seen"])):
                     node["last_seen"] = stamp
 
     # Observed agents/sensors from the new records.
     for role, seen in activity.items():
         for source, info in sorted(seen.get("endpoint_sources", {}).items()):
             stamp = _parse_time(info.get("last_seen"))
-            for node in nodes_by_role.get(role, []):
+            for node in role_targets(role):
                 _add_control(node, {
                     "name": f"{source} endpoint agent", "type": "endpoint_agent",
                     "source": source,
-                    "provenance": ("stale" if _is_stale(stamp, moment, stale_after_seconds)
-                                   else "observed"),
+                    "provenance": (
+                        "unknown" if stamp is None or stamp > moment
+                        else "stale" if _is_stale(
+                            stamp, moment, stale_after_seconds)
+                        else "observed"),
+                    "event_count_scope": "role", "scope": "role",
+                    "clock_skew": bool(stamp is not None and stamp > moment),
                     "configured": False, "last_seen": info.get("last_seen"),
                     "event_count": info["count"],
                     "basis": f"endpoint event(s) from {source} for the {role} role",
@@ -1042,8 +1242,13 @@ def update_twin(
                 _add_control(node, {
                     "name": f"{source} network sensor", "type": "network_sensor",
                     "source": source,
-                    "provenance": ("stale" if _is_stale(stamp, moment, stale_after_seconds)
-                                   else "observed"),
+                    "provenance": (
+                        "unknown" if stamp is None or stamp > moment
+                        else "stale" if _is_stale(
+                            stamp, moment, stale_after_seconds)
+                        else "observed"),
+                    "event_count_scope": "role", "scope": "role",
+                    "clock_skew": bool(stamp is not None and stamp > moment),
                     "configured": False, "last_seen": info.get("last_seen"),
                     "event_count": info["count"],
                     "basis": f"network events from {source} are stored; the "
@@ -1055,10 +1260,26 @@ def update_twin(
         node["agents"] = [c for c in node.get("controls", [])
                           if c.get("type") in ("endpoint_agent", "network_sensor")]
         last = _parse_time(node.get("last_seen"))
-        if last is not None:
+        if last is not None and last > moment:
+            node["clock_skew"] = True
+            node["provenance"] = (
+                "configured" if node.get("source") in ("asset", "config")
+                else "unknown")
+            node["confidence"] = "low"
+        elif last is not None:
             node["provenance"] = (
                 "stale" if _is_stale(last, moment, stale_after_seconds)
+                else "inferred" if node.get("role_scope")
                 else "observed")
+            node["confidence"] = (
+                "high" if node["provenance"] == "observed"
+                and not node.get("placeholder")
+                and not node.get("role_scope")
+                and not node.get("clock_skew")
+                else "medium" if node["provenance"] in (
+                    "observed", "configured", "stale")
+                and not node.get("role_scope")
+                else "low")
             if node.get("health", {}).get("status") == "unknown":
                 node["health"]["provenance"] = (
                     "stale" if node["provenance"] == "stale" else "unknown")
@@ -1093,6 +1314,8 @@ def update_twin(
     state["stale_after_seconds"] = stale_after_seconds
     previous_count = (previous_state.get("summary") or {}).get("record_count", 0)
     state["summary"] = _summarise(state, record_count=previous_count + len(records))
+    state["applied_record_ids"] = sorted(applied)
+    state["tombstones"] = tombstones
     return state
 
 
@@ -1117,6 +1340,11 @@ def _role_placeholder(state: dict, nodes_by_role: dict, role: str) -> dict:
     }
     state["nodes"].append(node)
     nodes_by_role.setdefault(role, []).append(node)
+    for segment in state.get("segments", []):
+        if segment.get("id") == node["segment"]:
+            if node["id"] not in segment.setdefault("node_ids", []):
+                segment["node_ids"].append(node["id"])
+            break
     return node
 
 

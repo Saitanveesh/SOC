@@ -136,8 +136,12 @@ class Adapters(dict):
         statuses = [entry["status"] for entry in entries.values()]
         if all(status == "healthy" for status in statuses):
             overall = "healthy"
-        elif any(status == "healthy" for status in statuses):
+        elif any(status in ("healthy", "degraded", "stale")
+                 for status in statuses):
+            # Partial evidence is degraded, never healthy.
             overall = "degraded"
+        elif any(status == "unknown" for status in statuses):
+            overall = "unknown"
         elif self.is_laboratory:
             overall = "down"
         else:

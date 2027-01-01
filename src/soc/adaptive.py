@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 from copy import deepcopy
@@ -337,6 +338,32 @@ def prioritize_incidents(
 # Recommendation catalogue
 # ----------------------------------------------------------------------
 
+def _evidence_scope(evidence: list[str]) -> str:
+    """Stable scope hash of the evidence basis.
+
+    Timestamps are normalised out so the same evidence re-observed
+    later keeps its scope, while different evidence gets a
+    different scope (and therefore a different fingerprint).
+    """
+    normalised = [
+        re.sub(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+\-Zz]*", "<time>", str(item))
+        for item in evidence
+    ]
+    return hashlib.sha256(
+        json.dumps(sorted(normalised)).encode()).hexdigest()[:16]
+
+
+def _fingerprint(category, target, title, instance_id, evidence) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"category": category, "target": target, "title": title,
+             "instance_id": instance_id,
+             "evidence_scope": _evidence_scope(evidence)},
+            sort_keys=True, default=str,
+        ).encode()
+    ).hexdigest()
+
+
 def _recommendation(
     *,
     title: str,
@@ -350,17 +377,19 @@ def _recommendation(
     recovery_plan: str,
     target: dict | None,
     provenance: str,
+    instance_id: str | None = None,
 ) -> dict:
     if not evidence:
         raise ValueError("a recommendation needs an evidence basis")
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            {"category": category, "target": target, "title": title},
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
+    # Fingerprint includes instance and evidence scope: the same
+    # finding in another instance, or on different evidence, is a
+    # different recommendation and must not dedupe away.
+    fingerprint = _fingerprint(category, target, title, instance_id,
+                               evidence)
     return {
         "recommendation_id": f"REC-{fingerprint[:12].upper()}",
+        "instance_id": instance_id,
+        "evidence_scope": _evidence_scope(evidence),
         "title": title,
         "category": category,
         "priority": priority,
@@ -479,6 +508,7 @@ def recommend(
     alerts: list[dict] | None = None,
     compliance: list[dict] | None = None,
     settings: dict | None = None,
+    instance_id: str | None = None,
 ) -> list[dict]:
     """Propose approval-gated manual defensive actions from evidence.
 
@@ -491,6 +521,11 @@ def recommend(
     Anything not evidenced in the input produces nothing.
     """
     twin = twin if isinstance(twin, dict) else {}
+    if instance_id is None:
+        for source in (twin, coverage, posture):
+            if isinstance(source, dict) and source.get("instance_id"):
+                instance_id = str(source["instance_id"])
+                break
     if coverage is None and isinstance(twin.get("coverage"), dict):
         coverage = twin["coverage"]
     if posture is None and isinstance(twin.get("posture"), dict):
@@ -949,6 +984,18 @@ def recommend(
             ),
         ))
 
+    # Stamp instance/evidence scope and re-fingerprint, so identity
+    # is scoped even though catalogue entries are built generically.
+    for recommendation in recommendations:
+        recommendation["instance_id"] = instance_id
+        recommendation["evidence_scope"] = _evidence_scope(
+            recommendation["evidence"])
+        fingerprint = _fingerprint(
+            recommendation["category"], recommendation["target"],
+            recommendation["title"], instance_id,
+            recommendation["evidence"])
+        recommendation["recommendation_id"] = (
+            f"REC-{fingerprint[:12].upper()}")
     # De-duplicate identical recommendations, then sort by
     # priority, category and title for a stable order.
     unique: dict[str, dict] = {}
@@ -1220,6 +1267,15 @@ class AdaptiveService:
             raise ValueError("recommendations must be a list")
         created: list[dict] = []
         with self._lock:
+            # Dedupe is scoped by instance and evidence: an active
+            # record for one instance/evidence basis never suppresses
+            # the same finding elsewhere or on new evidence.
+            def dedupe_key(item: dict):
+                return (item.get("instance_id"),
+                        item.get("evidence_scope")
+                        or _evidence_scope(item.get("evidence") or []),
+                        item.get("recommendation_id"))
+
             active_ids = set()
             for row in self._db.execute(
                 "SELECT recommendation_json FROM "
@@ -1228,7 +1284,7 @@ class AdaptiveService:
             ).fetchall():
                 stored = json.loads(row["recommendation_json"])
                 if stored.get("recommendation_id"):
-                    active_ids.add(stored["recommendation_id"])
+                    active_ids.add(dedupe_key(stored))
             for recommendation in recommendations:
                 if not isinstance(recommendation, dict):
                     raise ValueError(
@@ -1253,7 +1309,8 @@ class AdaptiveService:
                 recommendation_id = recommendation.get(
                     "recommendation_id"
                 )
-                if recommendation_id and recommendation_id in active_ids:
+                if recommendation_id and \
+                        dedupe_key(recommendation) in active_ids:
                     continue
                 stored = deepcopy(recommendation)
                 stored["history"] = [
@@ -1278,7 +1335,7 @@ class AdaptiveService:
                         (_now_text(), encoded, requester),
                     )
                 if recommendation_id:
-                    active_ids.add(recommendation_id)
+                    active_ids.add(dedupe_key(recommendation))
                 created.append(self._record(self._get_row(cursor.lastrowid)))
         return created
 

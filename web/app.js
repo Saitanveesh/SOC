@@ -39,7 +39,12 @@ async function api(path, options) {
   const text = await res.text();
   if (text) { try { data = JSON.parse(text); } catch (e) { data = { error: text }; } }
   if (res.status === 401) { showLogin(); throw new Error("Session expired — please sign in again."); }
-  if (!res.ok) throw new Error((data && data.error) || ("Request failed (" + res.status + ")"));
+  if (!res.ok) {
+    const err = new Error((data && data.error) ||
+      ("Request failed (" + res.status + ")"));
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 const get = (p) => api(p);
@@ -76,35 +81,306 @@ function badges(row) {
 }
 function label(key) { return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
 
-/* Generic dense table. preferred: column order; actions(row)->html (already escaped ids). */
-function table(rows, preferred, actions, emptyText) {
+/* In-memory context shared across pages (twin / reconstruction /
+   coverage keep the selected asset and filters). Deliberately not
+   persisted: no web storage is used anywhere in this console. */
+const appState = {
+  selectedAssetId: null,
+  selectedRecord: null,
+  filters: {},
+  twin: { search: "", view: "physical", groupBy: "segment",
+          provenance: {}, type: "", selectedNodeId: null },
+  tables: {},
+};
+
+function stateBox(kind, message) {
+  return '<div class="state state-' + esc(kind) + '" role="status">' +
+    esc(message) + "</div>";
+}
+function sourceLine(source, generatedAt) {
+  return '<p class="source-line">Source: ' + esc(source) +
+    " · Freshness: " +
+    esc(generatedAt || "not provided by the API") + "</p>";
+}
+function openInspector(title, html) {
+  document.getElementById("inspector-title").textContent = title;
+  document.getElementById("inspector-body").innerHTML = String(html || "");
+  document.getElementById("inspector").hidden = false;
+}
+function closeInspector() {
+  document.getElementById("inspector").hidden = true;
+}
+function gotoButtons(row) {
+  if (!isObj(row)) return "";
+  let out = "";
+  const add = (page, text) => {
+    out += '<button type="button" class="btn small" data-goto="' +
+      esc(page) + '">' + esc(text) + "</button> ";
+  };
+  if (row.asset_id || row.id) add("twin", "Open in Digital Twin");
+  if (row.exercise_id) { add("reconstruction", "Reconstruction"); add("replay", "Replay"); }
+  if (row.incident_id) add("incidents", "Incidents");
+  if (row.alert_id) add("alerts", "Alerts");
+  if (row.evidence_id) add("reports", "Evidence");
+  return out ? '<p class="row-actions">' + out + "</p>" : "";
+}
+function inspectRecord(title, row, source) {
+  appState.selectedRecord = row;
+  const assetId = isObj(row) ? (row.asset_id || row.id || null) : null;
+  if (assetId) appState.selectedAssetId = String(assetId);
+  const fresh = isObj(row)
+    ? (row.updated_at || row.timestamp || row.last_seen || row.created_at)
+    : null;
+  openInspector(title,
+    sourceLine(source || "API record", fresh) +
+    (isObj(row) ? kvTable(row) : stateBox("empty",
+      "No record detail available.")) +
+    gotoButtons(row));
+}
+function contextBar() {
+  if (!appState.selectedAssetId) return "";
+  return '<div class="context-bar"><span>Selected asset context: ' +
+    '<strong class="mono">' + esc(appState.selectedAssetId) +
+    '</strong> (kept across Digital Twin, Reconstruction and Coverage)</span>' +
+    '<button type="button" class="btn small" data-clear-context="1">' +
+    "Clear context</button></div>";
+}
+
+/* ---------- generic dense table ----------
+   Search filter, sortable columns, pagination, expandable detail
+   rows, optional time-range filter, row selection into the
+   inspection panel. table() renders complete HTML immediately;
+   mountTable() attaches the controls (a MutationObserver mounts
+   tables inserted by any page, including sub-panel updates). */
+let denseTableSeq = 0;
+const denseTables = {};
+
+function filterRows(rows, st) {
+  const q = String(st.search || "").toLowerCase();
+  return rows.filter((row) => {
+    if (q && JSON.stringify(row).toLowerCase().indexOf(q) === -1)
+      return false;
+    if (st.opts.timeField && (st.from || st.to)) {
+      const raw = row[st.opts.timeField] || row.timestamp ||
+        row.created_at || row.last_seen;
+      const t = raw ? Date.parse(raw) : NaN;
+      if (isNaN(t)) return false;
+      if (st.from && t < Date.parse(st.from)) return false;
+      if (st.to && t > Date.parse(st.to)) return false;
+    }
+    return true;
+  });
+}
+function sortRows(rows, st) {
+  if (!st.sortKey) return rows.slice();
+  const key = st.sortKey, dir = st.sortDir;
+  return rows.slice().sort((a, b) => {
+    const av = a[key], bv = b[key];
+    if (av === null || av === undefined) return 1;
+    if (bv === null || bv === undefined) return -1;
+    const an = Number(av), bn = Number(bv);
+    if (!isNaN(an) && !isNaN(bn) && String(av).trim() !== "" &&
+        String(bv).trim() !== "")
+      return (an - bn) * dir;
+    return String(av).localeCompare(String(bv)) * dir;
+  });
+}
+function paginateRows(rows, st) {
+  const pages = Math.max(1, Math.ceil(rows.length / st.pageSize));
+  if (st.page >= pages) st.page = pages - 1;
+  if (st.page < 0) st.page = 0;
+  const start = st.page * st.pageSize;
+  return { pages: pages, start: start,
+           pageRows: rows.slice(start, start + st.pageSize) };
+}
+function denseCell(row, col, first) {
+  const v = row ? row[col] : null;
+  let cell = (col === "severity" || col === "status" || col === "state" ||
+    col === "provenance") ? chip(v) : esc(fmtVal(v));
+  if (first) cell += badges(row);
+  const mono = /(_id$|^id$|timestamp|_at$|last_seen|sha256|address)/.test(col);
+  return '<td' + (mono ? ' class="mono-cell"' : "") + ">" + cell + "</td>";
+}
+function denseDetailRow(row, colSpan) {
+  const items = Object.keys(row).map((k) =>
+    '<span class="detail-item"><span class="detail-key">' +
+    esc(label(k)) + ":</span> " + esc(fmtVal(row[k])) + "</span>").join("");
+  return '<tr class="detail-row"><td colspan="' + esc(colSpan) +
+    '"><div class="detail-grid">' + items + "</div>" +
+    gotoButtons(row) + "</td></tr>";
+}
+function denseTableInner(id) {
+  const st = denseTables[id];
+  const filtered = sortRows(filterRows(st.rows, st), st);
+  const pg = paginateRows(filtered, st);
+  let html = '<div class="dense-toolbar">' +
+    '<label>Search <input type="search" data-dt-search="1" value="' +
+    esc(st.search) + '" placeholder="Filter records" ' +
+    'aria-label="Filter table records"></label>';
+  if (st.opts.timeField) {
+    html += '<label>From <input type="datetime-local" data-dt-from="1" value="' +
+      esc(st.from) + '"></label>' +
+      '<label>To <input type="datetime-local" data-dt-to="1" value="' +
+      esc(st.to) + '"></label>';
+  }
+  html += '<span class="dense-count">' +
+    (filtered.length
+      ? "Showing " + (pg.start + 1) + "-" +
+        (pg.start + pg.pageRows.length) + " of " + filtered.length +
+        (filtered.length !== st.rows.length
+          ? " (filtered from " + st.rows.length + ")" : "")
+      : "No records match the current filter") +
+    "</span></div>";
+  if (!filtered.length) {
+    return html + stateBox("empty",
+      st.rows.length
+        ? "No records match the search / time-range filter. Clear the filter to see all records."
+        : (st.emptyText ||
+           "No records. Nothing has been created or imported yet."));
+  }
+  html += '<div class="table-wrap"><table><thead><tr><th aria-label="Expand"></th>';
+  st.cols.forEach((c) => {
+    const sorted = st.sortKey === c;
+    html += "<th" + (sorted
+      ? ' aria-sort="' + (st.sortDir === 1 ? "ascending" : "descending") + '"'
+      : "") + '><button type="button" class="sort-btn" data-dt-sort="' +
+      esc(c) + '" title="Sort by ' + esc(label(c)) + '">' +
+      esc(label(c)) + (sorted ? (st.sortDir === 1 ? " ^" : " v") : "") +
+      "</button></th>";
+  });
+  if (st.actions) html += "<th>Actions</th>";
+  html += "</tr></thead><tbody>";
+  pg.pageRows.forEach((row) => {
+    const idx = st.rows.indexOf(row);
+    const expanded = !!st.expanded[idx];
+    const selected = appState.selectedRecord === row ||
+      (st.opts.selectedValue &&
+       String(row.asset_id || row.id || "") === String(st.opts.selectedValue));
+    html += '<tr data-dt-row="' + esc(idx) + '"' +
+      (selected ? ' class="selected-row"' : "") + ">" +
+      '<td><button type="button" class="expand-btn" data-dt-expand="' +
+      esc(idx) + '" aria-expanded="' + (expanded ? "true" : "false") +
+      '" aria-label="Expand record detail">' +
+      (expanded ? "-" : "+") + "</button></td>";
+    st.cols.forEach((c, i) => { html += denseCell(row, c, i === 0); });
+    if (st.actions)
+      html += '<td><div class="row-actions">' + st.actions(row) + "</div></td>";
+    html += "</tr>";
+    if (expanded)
+      html += denseDetailRow(row, st.cols.length + (st.actions ? 2 : 1));
+  });
+  html += "</tbody></table></div>";
+  html += '<div class="dense-pagination">' +
+    '<button type="button" class="btn small" data-dt-prev="1"' +
+    (st.page <= 0 ? ' disabled title="Already on the first page"' : "") +
+    ">Previous</button>" +
+    "<span>Page " + (st.page + 1) + " of " + pg.pages + "</span>" +
+    '<button type="button" class="btn small" data-dt-next="1"' +
+    (st.page >= pg.pages - 1
+      ? ' disabled title="Already on the last page"' : "") +
+    ">Next</button>" +
+    '<label>Rows per page <select data-dt-pagesize="1">' +
+    [10, 25, 50, 100].map((n) =>
+      '<option value="' + n + '"' +
+      (st.pageSize === n ? " selected" : "") + ">" + n + "</option>").join("") +
+    "</select></label></div>";
+  return html;
+}
+function mountTable(el) {
+  if (!el || el.dataset.mounted) return;
+  el.dataset.mounted = "1";
+  const id = el.dataset.denseTable;
+  function rerender(focusSel) {
+    const active = document.activeElement;
+    const keepFocus = focusSel && active && el.contains(active);
+    el.innerHTML = denseTableInner(id);
+    if (keepFocus) {
+      const next = el.querySelector(focusSel);
+      if (next) {
+        next.focus();
+        if (next.setSelectionRange && next.value)
+          next.setSelectionRange(next.value.length, next.value.length);
+      }
+    }
+  }
+  el.addEventListener("input", (e) => {
+    const st = denseTables[id];
+    if (!st) return;
+    if (e.target.matches("[data-dt-search]")) {
+      st.search = e.target.value; st.page = 0;
+      appState.tables[id] = { search: st.search };
+      rerender("[data-dt-search]");
+    } else if (e.target.matches("[data-dt-from]")) {
+      st.from = e.target.value; st.page = 0; rerender("[data-dt-from]");
+    } else if (e.target.matches("[data-dt-to]")) {
+      st.to = e.target.value; st.page = 0; rerender("[data-dt-to]");
+    } else if (e.target.matches("[data-dt-pagesize]")) {
+      st.pageSize = Number(e.target.value) || 25; st.page = 0;
+      rerender("[data-dt-pagesize]");
+    }
+  });
+  el.addEventListener("click", (e) => {
+    const st = denseTables[id];
+    if (!st) return;
+    const sortBtn = e.target.closest("[data-dt-sort]");
+    if (sortBtn) {
+      const key = sortBtn.dataset.dtSort;
+      if (st.sortKey === key) st.sortDir = -st.sortDir;
+      else { st.sortKey = key; st.sortDir = 1; }
+      rerender('[data-dt-sort="' + key + '"]'); return;
+    }
+    if (e.target.closest("[data-dt-prev]")) {
+      st.page -= 1; rerender("[data-dt-prev]"); return; }
+    if (e.target.closest("[data-dt-next]")) {
+      st.page += 1; rerender("[data-dt-next]"); return; }
+    const exp = e.target.closest("[data-dt-expand]");
+    if (exp) {
+      const idx = exp.dataset.dtExpand;
+      st.expanded[idx] = !st.expanded[idx];
+      rerender('[data-dt-expand="' + idx + '"]'); return;
+    }
+    if (e.target.closest("button, a, input, select, textarea")) return;
+    const tr = e.target.closest("[data-dt-row]");
+    if (tr) {
+      const row = st.rows[Number(tr.dataset.dtRow)];
+      if (row) { inspectRecord(st.opts.title || "Record detail", row,
+        st.opts.source || "API record"); rerender(null); }
+    }
+  });
+}
+function mountTables(root) {
+  (root || document).querySelectorAll("[data-dense-table]")
+    .forEach(mountTable);
+}
+
+/* Generic dense table. preferred: column order; actions(row)->html
+   (already escaped ids); opts: {id, timeField, title, source,
+   selectedValue, pageSize}. Search, sort, pagination, expandable
+   detail and row inspection come from the dense-table helper. */
+function table(rows, preferred, actions, emptyText, opts) {
   // Some API lists are plain strings (e.g. mock_services); wrap them
   // so column lookup below cannot throw on a non-object row.
   rows = (rows || []).map((r) => (isObj(r) ? r : { value: r }));
+  opts = opts || {};
   if (!rows.length)
-    return '<div class="empty">' + esc(emptyText || "No records. Nothing has been created or imported yet.") + "</div>";
+    return stateBox("empty", emptyText ||
+      "No records. Nothing has been created or imported yet.");
   let cols = (preferred || []).filter((c) => rows.some((r) => r && c in r));
   if (!cols.length) {
     const seen = [];
     rows.forEach((r) => Object.keys(r || {}).forEach((k) => { if (!seen.includes(k)) seen.push(k); }));
     cols = seen.slice(0, 9);
   }
-  let html = '<div class="table-wrap"><table><thead><tr>';
-  cols.forEach((c) => { html += "<th>" + esc(label(c)) + "</th>"; });
-  if (actions) html += "<th>Actions</th>";
-  html += "</tr></thead><tbody>";
-  rows.forEach((row) => {
-    html += "<tr>";
-    cols.forEach((c, i) => {
-      const v = row ? row[c] : null;
-      let cell = (c === "severity" || c === "status" || c === "state") ? chip(v) : esc(fmtVal(v));
-      if (i === 0) cell += badges(row);
-      html += "<td>" + cell + "</td>";
-    });
-    if (actions) html += '<td><div class="row-actions">' + actions(row) + "</div></td>";
-    html += "</tr>";
-  });
-  return html + "</tbody></table></div>";
+  const id = opts.id || ("dt" + (++denseTableSeq));
+  const prior = appState.tables[id] || {};
+  denseTables[id] = {
+    rows: rows, cols: cols, actions: actions, emptyText: emptyText,
+    opts: opts, search: opts.search || prior.search || "",
+    sortKey: null, sortDir: 1, page: 0,
+    pageSize: opts.pageSize || 25, from: "", to: "", expanded: {},
+  };
+  return '<div class="dense-table" data-dense-table="' + esc(id) +
+    '" id="' + esc(id) + '">' + denseTableInner(id) + "</div>";
 }
 function kvTable(obj, emptyText) {
   if (!isObj(obj) || !Object.keys(obj).length)
@@ -164,16 +440,30 @@ function showApp() {
   document.querySelectorAll("#main-nav a").forEach((a) => {
     a.hidden = student && !STUDENT_PAGES.includes(a.dataset.page);
   });
-  document.querySelectorAll("#main-nav .nav-group").forEach((g) => {
-    let el = g.nextElementSibling, anyVisible = false;
-    while (el && !el.classList.contains("nav-group")) {
-      if (el.tagName === "A" && !el.hidden) anyVisible = true;
-      el = el.nextElementSibling;
-    }
+  document.querySelectorAll("[data-nav-group]").forEach((g) => {
+    const items = document.querySelector(
+      '[data-nav-items="' + g.dataset.navGroup + '"]');
+    const anyVisible = items && Array.from(
+      items.querySelectorAll("a")).some((a) => !a.hidden);
     g.hidden = !anyVisible;
+    if (items) items.hidden = !anyVisible ||
+      g.getAttribute("aria-expanded") === "false";
   });
   document.getElementById("user-box").innerHTML =
-    "<div>" + esc(currentUser.username) + '</div><div class="role">' + esc(currentUser.role || "") + "</div>";
+    esc(currentUser.username) + ' <span class="role">(' +
+    esc(currentUser.role || "") + ")</span>";
+}
+function setStatusBar(modeText, healthText, connectionText) {
+  if (modeText)
+    document.getElementById("status-mode").textContent = "Mode: " + modeText;
+  if (healthText)
+    document.getElementById("status-health").textContent =
+      "Health: " + healthText;
+  if (connectionText)
+    document.getElementById("status-connection").textContent =
+      "Connection: " + connectionText;
+  document.getElementById("status-freshness").textContent =
+    "Freshness: refreshed " + new Date().toLocaleTimeString();
 }
 async function refreshChrome() {
   try {
@@ -184,9 +474,13 @@ async function refreshChrome() {
       (h.integrity && h.integrity.ok === true));
     badge.textContent = "API: " + (h && h.status ? h.status : ok ? "ok" : "check health");
     badge.className = "badge " + (ok ? "ok" : "warn");
+    setStatusBar(null, badge.textContent.replace("API: ", ""),
+      navigator.onLine ? "online (API reachable)" : "offline");
   } catch (e) {
     const badge = document.getElementById("health-badge");
     badge.textContent = "API: unreachable"; badge.className = "badge bad";
+    setStatusBar(null, "unreachable",
+      "disconnected — API unreachable, data may be stale");
   }
   try {
     const mode = await get("/api/mode");
@@ -196,6 +490,7 @@ async function refreshChrome() {
     badge.className = "badge " + (lab ? "lab" : "warn");
     document.getElementById("lab-banner").hidden = !lab;
     if (lab) document.getElementById("demo-banner").hidden = true;
+    setStatusBar(lab ? "laboratory" : "development (demo data)", null, null);
   } catch (e) { /* mode badge stays as checking */ }
   try {
     const ov = await get("/api/overview");
@@ -212,13 +507,34 @@ async function navigate(page) {
       !STUDENT_PAGES.includes(page)) page = "faculty";
   currentPage = page;
   document.getElementById("page-title").textContent = PAGES[page];
-  document.querySelectorAll("#main-nav a").forEach((a) =>
-    a.classList.toggle("active", a.dataset.page === page));
-  content('<div class="empty">Loading ' + esc(PAGES[page]) + "…</div>");
+  document.querySelectorAll("#main-nav a").forEach((a) => {
+    const active = a.dataset.page === page;
+    a.classList.toggle("active", active);
+    if (active) {
+      const items = a.closest("[data-nav-items]");
+      if (items) {
+        items.hidden = false;
+        const group = document.querySelector(
+          '[data-nav-group="' + items.dataset.navItems + '"]');
+        if (group) group.setAttribute("aria-expanded", "true");
+      }
+    }
+  });
+  closeInspector();
+  content(stateBox("loading", "Loading " + PAGES[page] + "…"));
   try { await RENDER[page](); }
   catch (e) {
-    if (currentUser) content('<div class="empty error">Could not load this page: ' + esc(e.message) + "</div>");
+    if (currentUser) {
+      const kind = e.status === 403 ? "permission"
+        : (e.status ? "empty" : "disconnected");
+      const prefix = e.status === 403
+        ? "Permission denied for your role: "
+        : e.status ? "Could not load this page: "
+        : "Disconnected — the API could not be reached: ";
+      content(stateBox(kind, prefix + e.message));
+    }
   }
+  mountTables(document.getElementById("content"));
   refreshChrome();
 }
 
@@ -232,10 +548,10 @@ async function pageOverview() {
       "synthetic / demo records, labelled as such. They are not real lab evidence.</div>";
   const keys = Object.keys(counts);
   html += section("Counts", keys.length
-    ? '<div class="stat-grid">' + keys.map((k) =>
-        '<div class="stat"><div class="v">' + esc(fmtVal(counts[k])) + '</div><div class="k">' +
-        esc(label(k)) + "</div></div>").join("") + "</div>"
-    : '<div class="empty">No counts returned yet. Create assets, VMs or an exercise, or import logs.</div>');
+    ? table(keys.map((k) => ({ metric: label(k), count: counts[k] })),
+        ["metric", "count"], null, "No counts returned yet.",
+        { id: "overview-counts", title: "Count" })
+    : stateBox("empty", "No counts returned yet. Create assets, VMs or an exercise, or import logs."));
   const mocks = items(ov && ov.mock_services) .length ? items(ov.mock_services)
     : (Array.isArray(ov && ov.mock_services) ? ov.mock_services : []);
   html += section("Services", mocks.length
@@ -273,7 +589,9 @@ async function pageAssets() {
   content(form + section("Assets", table(rows,
     ["id", "name", "role", "host", "address", "operating_system", "status", "instance_id", "updated_at"],
     (r) => actionBtn("asset-edit", r.id, "Edit") + actionBtn("asset-delete", r.id, "Delete", "danger"),
-    "No assets yet. Add the attacker, victim, monitor and blue-team assets above.")));
+    "No assets yet. Add the attacker, victim, monitor and blue-team assets above.",
+    { id: "assets-table", title: "Asset",
+      selectedValue: appState.selectedAssetId })));
   document.getElementById("asset-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await post("/api/assets", formData(e.target)); flash("Asset created."); navigate("assets"); }
@@ -355,11 +673,14 @@ async function pageEvents() {
     '<button class="btn" type="submit">Apply filters</button></form>';
   content(form + section("Events", filters + '<div id="event-results"><div class="empty">Loading…</div></div>'));
   async function load(params) {
+    appState.filters.events = params || {};
     const qs = new URLSearchParams(Object.assign({ limit: "100", offset: "0" }, params || {}));
     const rows = items(await get("/api/events?" + qs.toString()));
     document.getElementById("event-results").innerHTML = table(rows,
       ["event_id", "id", "timestamp", "kind", "severity", "source", "summary", "title", "role", "exercise_id", "instance_id"],
-      null, "No events match. Import logs above, or clear the filters.");
+      null, "No events match. Import logs above, or clear the filters.",
+      { id: "events-table", timeField: "timestamp", title: "Event" });
+    mountTables(document.getElementById("event-results"));
   }
   document.getElementById("event-filters").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -373,7 +694,12 @@ async function pageEvents() {
       navigate("events");
     } catch (err) { flash(err.message, true); }
   });
-  await load({});
+  const priorFilters = appState.filters.events || {};
+  const filterForm = document.getElementById("event-filters");
+  Object.keys(priorFilters).forEach((k) => {
+    if (filterForm.elements[k]) filterForm.elements[k].value = priorFilters[k];
+  });
+  await load(priorFilters);
 }
 
 async function pageAlerts() {
@@ -383,7 +709,8 @@ async function pageAlerts() {
       ["alert_id", "event_id", "timestamp", "severity", "status", "summary", "title", "source", "exercise_id", "instance_id"],
       (r) => actionBtn("alert-ack", r.alert_id || r.id, "Acknowledge") +
         actionBtn("alert-close", r.alert_id || r.id, "Close"),
-      "No alerts. Alerts appear after events are imported or an exercise runs.")));
+      "No alerts. Alerts appear after events are imported or an exercise runs.",
+      { id: "alerts-table", timeField: "timestamp", title: "Alert" })));
 }
 
 async function pageIncidents() {
@@ -398,7 +725,9 @@ async function pageIncidents() {
   content(form + section("Incidents", table(rows,
     ["incident_id", "id", "summary", "status", "alert_id", "assigned_to", "exercise_id", "instance_id", "created_at", "updated_at"],
     (r) => actionBtn("incident-status", r.incident_id || r.id, "Change status"),
-    "No incidents yet. Open one above when an alert needs investigation.")));
+    "No incidents yet. Open one above when an alert needs investigation.",
+    { id: "incidents-table", timeField: "created_at",
+      title: "Incident" })));
   document.getElementById("incident-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await post("/api/incidents", formData(e.target)); flash("Incident created."); navigate("incidents"); }
@@ -559,7 +888,9 @@ async function pageReports() {
     "</select></label>" +
     '<label>or Exercise ID <input name="exercise_id_text" placeholder="paste an ID"></label>' +
     '<button class="btn primary" type="submit">Load report</button>' +
-    '<button class="btn" type="button" id="report-download" disabled>Download .md</button></form>' +
+    '<button class="btn" type="button" id="report-download" disabled ' +
+    'title="Load a report first">Download .md</button></form>' +
+    '<span class="disabled-reason">Download enables after a report loads.</span>' +
     note("Reports are generated from stored records. Demo / synthetic records stay labelled in the report.") +
     '<div id="report-out"></div></div>';
   const evForm = '<div class="panel"><h3>Add evidence note</h3><form class="inline" id="evidence-form">' +
@@ -584,7 +915,8 @@ async function pageReports() {
       const r = await get("/api/reports/" + encodeURIComponent(id));
       const text = typeof r === "string" ? r : (r && (r.markdown || r.report || r.text)) || JSON.stringify(r, null, 2);
       lastReport = { id: String(id), text: text };
-      document.getElementById("report-download").disabled = false;
+      const dl = document.getElementById("report-download");
+      dl.disabled = false; dl.title = "";
       out.innerHTML = '<pre class="report">' + esc(text) + "</pre>";
     } catch (err) { out.innerHTML = '<div class="empty error">' + esc(err.message) + "</div>"; }
   });
@@ -849,8 +1181,8 @@ async function pageTopology() {
   const graph = await get("/api/topology");
   const nodes = graph.nodes || [], edges = graph.edges || [];
   const pos = graph.positions || {};
-  const colours = { attacker: "#c0392b", victim: "#d98a06", monitor: "#2e6da4",
-    blue_team: "#1e8449", firewall: "#7d3c98" };
+  const colours = { attacker: "#7d1a1a", victim: "#6b5510",
+    monitor: "#2b3742", blue_team: "#205c20", firewall: "#45566a" };
   let svg = '<svg viewBox="0 0 1000 560" class="topology" role="img" ' +
     'aria-label="Network topology diagram">';
   edges.forEach((e) => {
@@ -859,22 +1191,22 @@ async function pageTopology() {
     const observed = e.observed || e.kind === "observed" ||
       e.kind === "configured_and_observed";
     svg += '<line x1="' + esc(a.x) + '" y1="' + esc(a.y) + '" x2="' + esc(b.x) +
-      '" y2="' + esc(b.y) + '" stroke="' + (observed ? "#1e8449" : "#8a97a3") +
-      '" stroke-width="' + (observed ? 3 : 1.5) + '"' +
+      '" y2="' + esc(b.y) + '" stroke="' + (observed ? "#205c20" : "#5c6b7a") +
+      '" stroke-width="' + (observed ? 2.5 : 1.5) + '"' +
       (observed ? "" : ' stroke-dasharray="6 4"') + "><title>" +
       esc((e.kind || "") + " count=" + (e.count || 0)) + "</title></line>";
   });
   nodes.forEach((n) => {
     const p = pos[n.id] || pos[n.node_id] || { x: 500, y: 280 };
-    const colour = colours[n.role] || "#51606e";
+    const colour = colours[n.role] || "#45566a";
     svg += '<g><rect x="' + esc(p.x - 78) + '" y="' + esc(p.y - 24) +
-      '" width="156" height="48" rx="8" fill="#fff" stroke="' + colour +
+      '" width="156" height="48" rx="2" fill="#ffffff" stroke="' + colour +
       '" stroke-width="2.5"><title>' + esc(JSON.stringify(n)) + "</title></rect>" +
       '<text x="' + esc(p.x) + '" y="' + esc(p.y - 2) +
       '" text-anchor="middle" font-size="13" font-weight="bold">' +
       esc(n.label || n.name || n.id) + "</text>" +
       '<text x="' + esc(p.x) + '" y="' + esc(p.y + 15) +
-      '" text-anchor="middle" font-size="11" fill="#51606e">' +
+      '" text-anchor="middle" font-size="11" fill="#45566a">' +
       esc([n.role, n.segment, n.kind].filter(Boolean).join(" · ")) +
       "</text></g>";
   });
@@ -904,7 +1236,8 @@ async function pageSoar() {
     ["playbook_id", "title", "trigger"], null, "No playbooks returned.")) +
     section("Playbook runs", table(runs,
       ["run_id", "playbook_id", "status", "requester", "current_step"],
-      (r) => actionBtn("soar-advance", r.run_id, "Advance") +
+      (r) => actionBtn("soar-approve", r.run_id, "Approve step") +
+             actionBtn("soar-advance", r.run_id, "Advance") +
              actionBtn("soar-cancel", r.run_id, "Cancel"),
       "No playbook runs yet.")));
   document.getElementById("soar-form").addEventListener("submit", async (e) => {
@@ -927,7 +1260,8 @@ async function pageFaculty() {
       get("/api/faculty/assignments").then(items), get("/api/faculty/report")]);
     content(section("My assignments", table(assignments,
       ["assignment_id", "title", "exercise_pack_id", "due_at"], null,
-      "No assignments for you yet.")) +
+      "No assignments for you yet.",
+      { id: "faculty-my-assignments", title: "Assignment" })) +
       section("My results", kvTable(report.summary || report)));
     return;
   }
@@ -963,10 +1297,12 @@ async function pageFaculty() {
     '<button class="btn primary" type="submit">Record result</button></form></div>';
   content(studentForm + assignForm + resultForm +
     section("Students", table(students,
-      ["username", "display_name", "class_group"], null, "No students yet.")) +
+      ["username", "display_name", "class_group"], null, "No students yet.",
+      { id: "faculty-students", title: "Student" })) +
     section("Assignments", table(assignments,
       ["assignment_id", "title", "exercise_pack_id", "class_group", "due_at"], null,
-      "No assignments yet.")) +
+      "No assignments yet.",
+      { id: "faculty-assignments", title: "Assignment" })) +
     section("Class report", '<div class="panel"><pre class="report">' +
       esc(report.markdown || "No results recorded yet.") + "</pre></div>"));
   document.getElementById("student-form").addEventListener("submit", async (e) => {
@@ -998,116 +1334,481 @@ async function pageFaculty() {
    never shown as confirmed. */
 
 function provenanceChip(value) {
-  const colours = { observed: "#1e8449", configured: "#51606e",
-    inferred: "#b9770e", stale: "#ca6f1e", unknown: "#8a97a3",
-    recorded: "#2e6da4", validated: "#1e8449", blind: "#c0392b",
-    telemetry_missing: "#ca6f1e" };
-  const colour = colours[String(value || "unknown").toLowerCase()] || "#51606e";
-  return '<span class="chip" style="border-color:' + colour +
-    ";color:" + colour + '">' + esc(value || "unknown") + "</span>";
+  return chip(value || "unknown");
 }
 
-function twinSvg(nodes, edges) {
-  const segments = ["attacker", "exercise", "boundary", "management", "other"];
-  const bySegment = {};
+const TWIN_NODE_CAP = 500;
+const TWIN_SEGMENT_ORDER = ["attacker", "exercise", "boundary",
+  "management", "other"];
+
+function twinNodeType(node) {
+  const raw = String(node.type || node.kind || "").toLowerCase();
+  const role = String(node.role || "").toLowerCase();
+  const text = (raw + " " + role + " " +
+    String(node.label || node.name || "")).toLowerCase();
+  if (raw === "segment" || text.indexOf("segment") !== -1) return "segment";
+  if (text.indexOf("firewall") !== -1) return "firewall";
+  if (text.indexOf("switch") !== -1) return "switch";
+  if (raw === "vm" || text.indexOf("virtual") !== -1) return "vm";
+  if (text.indexOf("agent") !== -1) return "agent";
+  if (text.indexOf("service") !== -1) return "service";
+  if (role === "monitor" || text.indexOf("server") !== -1) return "server";
+  return "endpoint";
+}
+/* Inline infrastructure symbols, one shape per node type. */
+function nodeSymbol(type, x, y) {
+  const s = 'fill="#ffffff" stroke="#2b3742" stroke-width="1.6"';
+  const shapes = {
+    server: '<rect x="' + (x - 13) + '" y="' + (y - 15) +
+      '" width="26" height="30" rx="2" ' + s + "/>" +
+      '<line x1="' + (x - 13) + '" y1="' + (y - 5) + '" x2="' + (x + 13) +
+      '" y2="' + (y - 5) + '" stroke="#2b3742"/>' +
+      '<line x1="' + (x - 13) + '" y1="' + (y + 5) + '" x2="' + (x + 13) +
+      '" y2="' + (y + 5) + '" stroke="#2b3742"/>',
+    endpoint: '<rect x="' + (x - 15) + '" y="' + (y - 13) +
+      '" width="30" height="20" rx="2" ' + s + "/>" +
+      '<line x1="' + x + '" y1="' + (y + 7) + '" x2="' + x + '" y2="' +
+      (y + 14) + '" stroke="#2b3742"/>' +
+      '<line x1="' + (x - 9) + '" y1="' + (y + 14) + '" x2="' + (x + 9) +
+      '" y2="' + (y + 14) + '" stroke="#2b3742"/>',
+    vm: '<rect x="' + (x - 14) + '" y="' + (y - 12) +
+      '" width="28" height="24" rx="2" fill="#f2f4f6" ' +
+      'stroke="#2b3742" stroke-width="1.6" stroke-dasharray="4 3"/>' +
+      '<rect x="' + (x - 8) + '" y="' + (y - 6) +
+      '" width="16" height="12" rx="2" ' + s + "/>",
+    switch: '<rect x="' + (x - 17) + '" y="' + (y - 8) +
+      '" width="34" height="16" rx="2" ' + s + "/>" +
+      [-11, -4, 3, 10].map((dx) =>
+        '<circle cx="' + (x + dx) + '" cy="' + y + '" r="2" fill="#2b3742"/>'
+      ).join(""),
+    firewall: '<rect x="' + (x - 16) + '" y="' + (y - 13) +
+      '" width="32" height="26" rx="2" ' + s + "/>" +
+      '<line x1="' + (x - 16) + '" y1="' + (y - 4) + '" x2="' + (x + 16) +
+      '" y2="' + (y - 4) + '" stroke="#2b3742"/>' +
+      '<line x1="' + (x - 16) + '" y1="' + (y + 5) + '" x2="' + (x + 16) +
+      '" y2="' + (y + 5) + '" stroke="#2b3742"/>' +
+      '<line x1="' + x + '" y1="' + (y - 13) + '" x2="' + x + '" y2="' +
+      (y - 4) + '" stroke="#2b3742"/>' +
+      '<line x1="' + (x - 8) + '" y1="' + (y - 4) + '" x2="' + (x - 8) +
+      '" y2="' + (y + 5) + '" stroke="#2b3742"/>' +
+      '<line x1="' + (x + 8) + '" y1="' + (y - 4) + '" x2="' + (x + 8) +
+      '" y2="' + (y + 5) + '" stroke="#2b3742"/>',
+    segment: '<rect x="' + (x - 17) + '" y="' + (y - 12) +
+      '" width="34" height="24" rx="2" ' + s + "/>" +
+      '<rect x="' + (x - 12) + '" y="' + (y - 7) +
+      '" width="24" height="14" rx="2" fill="none" stroke="#5c6b7a"/>',
+    agent: '<rect x="' + (x - 13) + '" y="' + (y - 13) +
+      '" width="26" height="26" rx="2" ' + s + "/>" +
+      '<circle cx="' + x + '" cy="' + y + '" r="6" fill="none" ' +
+      'stroke="#2b3742" stroke-width="1.6"/>' +
+      '<circle cx="' + x + '" cy="' + y + '" r="2" fill="#2b3742"/>',
+    service: '<circle cx="' + x + '" cy="' + y + '" r="13" ' + s + "/>" +
+      '<circle cx="' + x + '" cy="' + y + '" r="5" fill="none" ' +
+      'stroke="#2b3742" stroke-width="1.6"/>',
+  };
+  return shapes[type] || shapes.endpoint;
+}
+function twinEdgeClass(edge) {
+  const prov = String(edge.provenance ||
+    (edge.observed ? "observed" : "configured")).toLowerCase();
+  if (prov === "incident" || edge.incident === true ||
+      Number(edge.alert_count || 0) > 0) return "edge-incident";
+  if (prov === "observed") return "edge-observed";
+  if (prov === "inferred") return "edge-inferred";
+  if (prov === "stale") return "edge-stale";
+  if (prov === "configured") return "edge-configured";
+  return "edge-unknown";
+}
+function twinGroupKey(node, groupBy, view) {
+  if (view === "logical" || groupBy === "type") return twinNodeType(node);
+  if (groupBy === "provenance") return node.provenance || "unknown";
+  if (groupBy === "role") return node.role || "unknown";
+  return TWIN_SEGMENT_ORDER.includes(node.segment)
+    ? node.segment : (node.segment || "other");
+}
+/* Deterministic layout: groups in a fixed order, nodes sorted by
+   label then id inside each column. No randomness, stable between
+   refreshes for the same data. */
+function twinLayout(nodes, groupBy, view) {
+  const groups = {};
   nodes.forEach((n) => {
-    const seg = segments.includes(n.segment) ? n.segment : "other";
-    (bySegment[seg] = bySegment[seg] || []).push(n);
+    const key = twinGroupKey(n, groupBy, view);
+    (groups[key] = groups[key] || []).push(n);
+  });
+  const order = Object.keys(groups).sort((a, b) => {
+    const ai = TWIN_SEGMENT_ORDER.indexOf(a);
+    const bi = TWIN_SEGMENT_ORDER.indexOf(b);
+    if (ai !== -1 || bi !== -1)
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    return a.localeCompare(b);
   });
   const pos = {};
-  segments.forEach((seg, col) => {
-    (bySegment[seg] || []).forEach((n, row) => {
-      pos[n.id] = { x: 110 + col * 195, y: 70 + row * 92 };
-    });
+  order.forEach((key, col) => {
+    groups[key].slice().sort((a, b) =>
+      String(a.label || a.id).localeCompare(String(b.label || b.id)) ||
+      String(a.id).localeCompare(String(b.id)))
+      .forEach((n, row) => {
+        pos[n.id] = { x: 118 + col * 216, y: 84 + row * 92, group: key };
+      });
   });
-  const height = Math.max(240,
-    70 + Math.max.apply(null, segments.map(
-      (s) => (bySegment[s] || []).length).concat([1])) * 92);
-  const stroke = { observed: "#1e8449", configured: "#8a97a3",
-    inferred: "#b9770e", stale: "#ca6f1e", unknown: "#c9d2da" };
-  let svg = '<svg viewBox="0 0 1000 ' + esc(height) +
-    '" class="topology" role="img" aria-label="Cyber digital twin diagram">';
-  segments.forEach((seg, col) => {
-    svg += '<text x="' + esc(110 + col * 195) + '" y="28" ' +
-      'text-anchor="middle" font-size="12" fill="#51606e">' +
-      esc(seg) + "</text>";
+  const maxRows = Math.max.apply(null,
+    order.map((k) => groups[k].length).concat([1]));
+  return { pos: pos, groups: order,
+           width: Math.max(640, 118 + order.length * 216),
+           height: Math.max(300, 84 + maxRows * 92) };
+}
+function twinFilteredNodes(nodes) {
+  const st = appState.twin;
+  return nodes.filter((n) => {
+    const prov = String(n.provenance || "unknown").toLowerCase();
+    if (st.provenance[prov] === false) return false;
+    if (st.type && twinNodeType(n) !== st.type) return false;
+    return true;
+  });
+}
+function renderTwinGraph(twin, viewState) {
+  const st = appState.twin;
+  const all = twin.nodes || [];
+  const filtered = twinFilteredNodes(all);
+  const capped = filtered.length > TWIN_NODE_CAP;
+  const nodes = filtered.slice(0, TWIN_NODE_CAP);
+  const rendered = {};
+  nodes.forEach((n) => { rendered[n.id] = true; });
+  const edges = (twin.edges || []).filter(
+    (e) => rendered[e.source] && rendered[e.target]);
+  const layout = twinLayout(nodes, st.groupBy, st.view);
+  const query = String(st.search || "").toLowerCase();
+  let svg = '<svg id="twin-canvas" class="twin-canvas" viewBox="0 0 ' +
+    esc(layout.width) + " " + esc(layout.height) + '" role="img" ' +
+    'aria-label="Digital twin topology. Drag to pan, mouse wheel to zoom.">' +
+    '<g id="twin-viewport" transform="translate(' + esc(viewState.panX) +
+    " " + esc(viewState.panY) + ") scale(" + esc(viewState.zoom) + ')">';
+  layout.groups.forEach((key, col) => {
+    const x = 118 + col * 216;
+    svg += '<rect x="' + esc(x - 96) + '" y="36" width="192" height="' +
+      esc(layout.height - 52) + '" rx="2" fill="#fbfcfc" ' +
+      'stroke="#c3ccd4" stroke-dasharray="5 4"/>' +
+      '<text x="' + esc(x) + '" y="26" text-anchor="middle" ' +
+      'font-size="12" font-weight="bold" fill="#45566a">' +
+      esc(label(key)) + "</text>";
   });
   edges.forEach((e) => {
-    const a = pos[e.source], b = pos[e.target];
+    const a = layout.pos[e.source], b = layout.pos[e.target];
     if (!a || !b) return;
     const prov = e.provenance || (e.observed ? "observed" : "configured");
-    svg += '<line x1="' + esc(a.x) + '" y1="' + esc(a.y) + '" x2="' +
-      esc(b.x) + '" y2="' + esc(b.y) + '" stroke="' +
-      (stroke[prov] || "#8a97a3") + '" stroke-width="' +
-      (prov === "observed" ? 3 : 1.8) + '"' +
-      (prov === "observed" ? "" : ' stroke-dasharray="6 4"') +
-      "><title>" + esc(prov + " " + (e.label || e.id || "") +
+    svg += '<line class="' + twinEdgeClass(e) + '" x1="' + esc(a.x) +
+      '" y1="' + esc(a.y) + '" x2="' + esc(b.x) + '" y2="' + esc(b.y) +
+      '"><title>' + esc(prov + " " + (e.label || e.id || "") +
         (e.basis ? " — basis: " + e.basis : "")) + "</title></line>";
   });
   nodes.forEach((n) => {
-    const p = pos[n.id] || { x: 500, y: 120 };
-    const prov = n.provenance || "unknown";
-    svg += '<g><rect x="' + esc(p.x - 82) + '" y="' + esc(p.y - 30) +
-      '" width="164" height="60" rx="8" fill="#fff" stroke="' +
-      (stroke[prov] || "#51606e") + '" stroke-width="2.5"><title>' +
-      esc(JSON.stringify(n)) + "</title></rect>" +
-      '<text x="' + esc(p.x) + '" y="' + esc(p.y - 10) +
-      '" text-anchor="middle" font-size="13" font-weight="bold">' +
-      esc(n.label || n.name || n.id) + "</text>" +
-      '<text x="' + esc(p.x) + '" y="' + esc(p.y + 7) +
-      '" text-anchor="middle" font-size="11" fill="#51606e">' +
-      esc([n.role, n.operating_system || "OS unknown"].join(" · ")) +
+    const p = layout.pos[n.id];
+    const prov = String(n.provenance || "unknown").toLowerCase();
+    const type = twinNodeType(n);
+    const hay = JSON.stringify(n).toLowerCase();
+    const hit = query && hay.indexOf(query) !== -1;
+    const dimmed = query && !hit;
+    const frameStroke = prov === "observed" ? "#205c20"
+      : prov === "inferred" ? "#6b5510" : "#5c6b7a";
+    svg += '<g class="twin-node' + (dimmed ? " dimmed" : "") +
+      (hit ? " search-hit" : "") +
+      (st.selectedNodeId === n.id ? " selected" : "") +
+      '" data-twin-node="' + esc(n.id) + '" tabindex="0" role="button" ' +
+      'aria-label="Inspect ' + esc(n.label || n.id) + '">' +
+      '<rect class="node-frame" x="' + esc(p.x - 88) + '" y="' +
+      esc(p.y - 34) + '" width="176" height="68" rx="2" fill="#ffffff" ' +
+      'stroke="' + frameStroke + '" stroke-width="2"><title>' +
+      esc((n.label || n.id) + " · " + type + " · " + prov) +
+      "</title></rect>" +
+      nodeSymbol(type, p.x - 58, p.y) +
+      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y - 14) +
+      '" text-anchor="middle" font-size="12" font-weight="bold" ' +
+      'fill="#1c2733">' + esc(n.label || n.name || n.id) + "</text>" +
+      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y + 2) +
+      '" text-anchor="middle" font-size="11" fill="#45566a">' +
+      esc([type, n.role, n.segment].filter(Boolean).join(" · ")) +
       "</text>" +
-      '<text x="' + esc(p.x) + '" y="' + esc(p.y + 23) +
-      '" text-anchor="middle" font-size="11" fill="' +
-      (stroke[prov] || "#51606e") + '">' +
-      esc(prov + (n.last_seen ? " · " + n.last_seen : " · never seen")) +
-      "</text></g>";
+      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y + 18) +
+      '" text-anchor="middle" font-size="11" fill="' + frameStroke +
+      '">' + esc(prov + (n.last_seen
+        ? " · " + n.last_seen : " · never seen")) + "</text></g>";
   });
-  return svg + "</svg>";
+  if (!nodes.length)
+    svg += '<text x="320" y="120" text-anchor="middle" font-size="13" ' +
+      'fill="#5c6b7a">No twin nodes match. Register assets, import logs, ' +
+      "or clear the filters.</text>";
+  svg += "</g></svg>";
+  return { svg: svg, capped: capped, shown: nodes.length,
+           total: filtered.length, all: all.length };
 }
-
+function twinHierarchyHtml(twin) {
+  const nodes = twinFilteredNodes(twin.nodes || []);
+  const bySegment = {};
+  nodes.forEach((n) => {
+    const seg = n.segment || "other";
+    (bySegment[seg] = bySegment[seg] || []).push(n);
+  });
+  const order = Object.keys(bySegment).sort((a, b) => {
+    const ai = TWIN_SEGMENT_ORDER.indexOf(a);
+    const bi = TWIN_SEGMENT_ORDER.indexOf(b);
+    if (ai !== -1 || bi !== -1)
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    return a.localeCompare(b);
+  });
+  if (!order.length)
+    return stateBox("empty",
+      "No nodes in the hierarchy. Register assets or clear filters.");
+  let shown = 0, html = "";
+  order.forEach((seg) => {
+    html += '<div class="hierarchy-segment">' + esc(label(seg)) +
+      " (" + bySegment[seg].length + ")</div>";
+    bySegment[seg].slice().sort((a, b) =>
+      String(a.label || a.id).localeCompare(String(b.label || b.id)))
+      .forEach((n) => {
+        if (shown >= TWIN_NODE_CAP) return;
+        shown += 1;
+        html += '<button type="button" class="hierarchy-node' +
+          (appState.twin.selectedNodeId === n.id ? " selected" : "") +
+          '" data-twin-node="' + esc(n.id) + '">' +
+          esc(n.label || n.id) + " " + provenanceChip(n.provenance) +
+          "</button>";
+      });
+  });
+  if (nodes.length > shown)
+    html += '<p class="disabled-reason">Hierarchy capped at ' +
+      TWIN_NODE_CAP + " nodes; filter to narrow the list.</p>";
+  return html;
+}
+function selectTwinNode(twin, nodeId) {
+  const node = (twin.nodes || []).find((n) => n.id === nodeId);
+  if (!node) return;
+  appState.twin.selectedNodeId = node.id;
+  appState.selectedAssetId = String(node.asset_id || node.id);
+  appState.selectedRecord = node;
+  document.querySelectorAll("[data-twin-node]").forEach((el) => {
+    el.classList.toggle("selected", el.dataset.twinNode === node.id);
+  });
+  const edges = twin.edges || [];
+  const deps = edges.filter(
+    (e) => e.source === node.id || e.target === node.id);
+  const depRows = deps.map((e) => ({
+    direction: e.source === node.id ? "outgoing" : "incoming",
+    peer: e.source === node.id ? e.target : e.source,
+    provenance: e.provenance, label: e.label, count: e.count,
+    last_seen: e.last_seen, basis: e.basis,
+  }));
+  const health = isObj(node.health) ? node.health : {};
+  openInspector("Twin node — " + (node.label || node.id),
+    sourceLine("/api/twin", twin.generated_at) +
+    "<p>Status " + chip(node.status || "unknown") + " Provenance " +
+    provenanceChip(node.provenance) + " Type " +
+    chip(twinNodeType(node)) + "</p>" +
+    section("Properties", kvTable({
+      id: node.id, asset_id: node.asset_id, label: node.label,
+      kind: node.kind, role: node.role, segment: node.segment,
+      address: node.address, host: node.host,
+      operating_system: node.operating_system,
+      os_provenance: node.os_provenance, source: node.source,
+      first_seen: node.first_seen, last_seen: node.last_seen,
+      confidence: node.confidence,
+      health: health.status || node.health,
+      event_counts: JSON.stringify(node.event_counts || {}),
+      event_sources: (node.event_sources || []).join(", "),
+    })) +
+    section("Dependencies", table(depRows,
+      ["direction", "peer", "provenance", "label", "count", "last_seen"],
+      null, "No dependencies recorded for this node.")) +
+    section("Services, agents and controls", table(
+      (node.services || []).concat(node.agents || [],
+        node.controls || []),
+      ["name", "type", "status", "provenance", "last_seen"],
+      null, "No services, agents or controls matched to this node.")) +
+    section("Unknown fields", table(node.unknown_fields || [],
+      ["field", "reason", "provenance"], null,
+      "No unknown fields recorded.")) +
+    "<h3>Evidence</h3>" +
+    '<p class="row-actions">' +
+    '<button type="button" class="btn small" data-goto="events">Events</button>' +
+    '<button type="button" class="btn small" data-goto="alerts">Alerts</button>' +
+    '<button type="button" class="btn small" data-goto="reconstruction">Reconstruction</button>' +
+    '<button type="button" class="btn small" data-goto="coverage">Coverage</button>' +
+    '<button type="button" class="btn small" data-goto="reports">Evidence records</button></p>' +
+    note("Evidence links keep this asset selected as context on the " +
+      "Reconstruction and Coverage pages."));
+}
+function twinTimelineHtml(itemsList) {
+  if (!itemsList.length)
+    return stateBox("empty",
+      "No events or alerts yet. Import logs or run an exercise; " +
+      "the timeline fills from stored records.");
+  return '<div class="timeline-strip">' + itemsList.map((item, i) =>
+    '<button type="button" class="timeline-item" data-timeline-index="' +
+    esc(i) + '"><span class="ts">' +
+    esc(item.timestamp || item.created_at || "no timestamp") +
+    "</span><br>" + chip(item.severity || item.kind || "event") + " " +
+    esc(item.summary || item.title || item.kind || "record") +
+    "</button>").join("") + "</div>";
+}
 async function pageTwin() {
-  const [twin, snapshots] = await Promise.all([
-    get("/api/twin"), get("/api/twin/snapshots").then(items).catch(() => [])]);
+  const [twin, snapshots, events, alerts] = await Promise.all([
+    get("/api/twin"),
+    get("/api/twin/snapshots").then(items).catch(() => []),
+    get("/api/events?limit=50&offset=0").then(items).catch(() => []),
+    get("/api/alerts").then(items).catch(() => [])]);
   const nodes = twin.nodes || [], edges = twin.edges || [];
   const summary = twin.summary || {};
+  const st = appState.twin;
+  const timelineItems = events.concat(alerts).sort((a, b) =>
+    String(b.timestamp || b.created_at || "")
+      .localeCompare(String(a.timestamp || a.created_at || "")))
+    .slice(0, 50);
+  const types = [];
+  nodes.forEach((n) => {
+    const t = twinNodeType(n);
+    if (!types.includes(t)) types.push(t);
+  });
+  types.sort();
+  const provenances = ["observed", "configured", "inferred", "stale",
+    "unknown"];
+  const staleAge = twin.generated_at
+    ? (Date.now() - Date.parse(twin.generated_at)) / 1000 : null;
+  const isStale = staleAge !== null && twin.stale_after_seconds &&
+    staleAge > twin.stale_after_seconds;
+  const workspace =
+    '<div class="twin-workspace" id="twin-workspace">' +
+    '<div class="twin-toolbar" id="twin-toolbar">' +
+    '<label>Search nodes <input type="search" id="twin-search" value="' +
+    esc(st.search) + '" placeholder="label, role, address"></label>' +
+    '<span class="toolbar-group" role="group" aria-label="Twin view">' +
+    '<button type="button" class="btn small" data-twin-view="physical" ' +
+    'aria-pressed="' + (st.view === "physical") + '">Physical</button>' +
+    '<button type="button" class="btn small" data-twin-view="logical" ' +
+    'aria-pressed="' + (st.view === "logical") + '">Logical</button></span>' +
+    '<label>Group by <select id="twin-group">' +
+    options(["segment", "type", "role", "provenance"], null, null,
+      st.groupBy) + "</select></label>" +
+    '<label>Snapshot <select id="twin-snapshot-select">' +
+    '<option value="">current state</option>' +
+    options(snapshots, "snapshot_id", "created_at") + "</select></label>" +
+    '<span class="toolbar-group" role="group" aria-label="Zoom">' +
+    '<button type="button" class="btn small" data-twin-zoom="in">Zoom in</button>' +
+    '<button type="button" class="btn small" data-twin-zoom="out">Zoom out</button>' +
+    '<button type="button" class="btn small" data-twin-zoom="reset">Reset view</button></span>' +
+    '<button type="button" class="btn small" id="twin-left-toggle" ' +
+    'aria-expanded="true">Hierarchy panel</button>' +
+    '<button type="button" class="btn small" id="twin-timeline-toggle" ' +
+    'aria-expanded="true">Timeline</button>' +
+    '<span class="twin-sync" id="twin-sync-status">Sync: generated ' +
+    esc(twin.generated_at || "unknown") + " · mode " +
+    esc(twin.mode || "unknown") + " · source /api/twin " +
+    (twin.demo_data ? chip("synthetic") + " " : "") +
+    (isStale ? chip("stale") : chip("observed")) + "</span></div>" +
+    '<div class="graph-guard" id="twin-graph-guard" hidden></div>' +
+    '<div class="twin-body">' +
+    '<div class="twin-left" id="twin-left-panel">' +
+    "<h3>Filters</h3>" +
+    '<div class="filter-checks" id="twin-provenance-filters">' +
+    provenances.map((p) =>
+      '<label><input type="checkbox" data-twin-provenance="' + esc(p) +
+      '"' + (st.provenance[p] === false ? "" : " checked") + "> " +
+      esc(p) + "</label>").join("") + "</div>" +
+    '<label style="margin-top:8px">Node type <select id="twin-type-filter">' +
+    '<option value="">all types</option>' +
+    options(types, null, null, st.type) + "</select></label>" +
+    "<h3>Hierarchy by segment</h3>" +
+    '<div id="twin-hierarchy"></div></div>' +
+    '<div class="twin-centre">' +
+    '<div class="twin-canvas-wrap" id="twin-canvas-wrap"></div>' +
+    '<details class="twin-legend" id="twin-legend" open>' +
+    "<summary>Legend</summary>" +
+    '<span><span class="legend-line"></span>observed</span>' +
+    '<span><span class="legend-line configured"></span>configured</span>' +
+    '<span><span class="legend-line inferred"></span>inferred</span>' +
+    '<span><span class="legend-line stale"></span>stale</span>' +
+    '<span><span class="legend-line incident"></span>incident</span>' +
+    "<span>Symbols: server, endpoint, VM (dashed), switch, firewall, " +
+    "segment, agent, service. Inferred is never confirmed.</span>" +
+    "</details></div></div>" +
+    '<div class="twin-timeline" id="twin-timeline">' +
+    "<h3>Timeline — recent events and alerts</h3>" +
+    '<div id="twin-timeline-body">' + twinTimelineHtml(timelineItems) +
+    "</div></div></div>";
+  const whatif =
+    '<div class="panel" id="twin-whatif"><h3>What-if comparison ' +
+    chip("prediction") + "</h3>" +
+    note("Build a list of hypothetical changes and request a predicted " +
+      "delta. A prediction is not observed state and changes nothing " +
+      "in the twin or the lab.") +
+    '<form class="inline" id="twin-whatif-form">' +
+    '<label>Change <select id="twin-whatif-action">' +
+    options(["isolate_vm", "disable_service", "remove_connection",
+      "firewall_policy", "add_monitoring", "add_rule"]) +
+    "</select></label>" +
+    '<label>Target <select id="twin-whatif-target">' +
+    (nodes.length
+      ? options(nodes, "id", "label")
+      : '<option value="">(no nodes)</option>') + "</select></label>" +
+    '<label>Second target / value <input id="twin-whatif-value" ' +
+    'placeholder="peer node, segment, service or technique"></label>' +
+    '<button class="btn" type="button" id="twin-whatif-add">Add change</button>' +
+    '<button class="btn primary" type="submit" id="twin-whatif-run" ' +
+    'disabled title="Add at least one change first">Run prediction</button>' +
+    '<span class="disabled-reason" id="twin-whatif-reason">' +
+    "Add at least one change to enable prediction.</span></form>" +
+    '<div class="whatif-changes" id="twin-whatif-changes">' +
+    stateBox("empty", "No changes added yet.") + "</div>" +
+    '<div id="twin-whatif-result"></div></div>';
   const form = '<div class="panel"><h3>Twin snapshots (historical states)</h3>' +
     '<form class="inline" id="twin-snapshot-form">' +
     '<button class="btn primary" type="submit">Save snapshot now</button></form>' +
     '<form class="inline" id="twin-diff-form">' +
-    '<label>From <select name="a">' +
+    '<label>From <select name="a" id="twin-diff-a">' +
     options(snapshots, "snapshot_id", "created_at") + "</select></label>" +
-    '<label>To <select name="b">' +
+    '<label>To <select name="b" id="twin-diff-b">' +
     options(snapshots, "snapshot_id", "created_at") + "</select></label>" +
-    '<button class="btn" type="submit">Compare (before / after)</button></form>' +
-    '<div id="twin-diff-result"></div></div>';
+    '<button class="btn" type="submit" id="twin-diff-btn"' +
+    (snapshots.length < 2
+      ? ' disabled title="Save at least two snapshots to compare"'
+      : "") + ">Compare (before / after)</button>" +
+    (snapshots.length < 2
+      ? '<span class="disabled-reason">Save at least two snapshots ' +
+        "to compare.</span>" : "") +
+    '</form><div id="twin-diff-result"></div></div>';
   const nodeRows = nodes.map((n) => ({
-    label: n.label || n.id, role: n.role, segment: n.segment,
-    provenance: n.provenance, operating_system: n.operating_system,
+    id: n.id, label: n.label || n.id, role: n.role, segment: n.segment,
+    type: twinNodeType(n), provenance: n.provenance,
+    operating_system: n.operating_system,
     os_provenance: n.os_provenance, last_seen: n.last_seen,
     health: n.health ? n.health.status : null,
     agents: (n.agents || []).map((a) => a.name || a).join(", "),
     unknown: (n.unknown_fields || []).map((u) => u.field || u).join(", "),
   }));
-  content(note("Observed = seen in telemetry. Configured = planned or " +
+  content(contextBar() + note("Observed = seen in telemetry. Configured = planned or " +
       "registered only. Inferred = suggested by a stated basis, never " +
       "confirmed. Stale = not seen within the threshold. Unknown = " +
       "no information; nothing is invented.") +
+    sourceLine("/api/twin", twin.generated_at) +
+    (isStale ? stateBox("stale",
+      "Stale twin state: generated " + twin.generated_at +
+      ", older than the " + twin.stale_after_seconds +
+      "s threshold. Refresh before relying on it.") : "") +
+    workspace + whatif +
     section("Summary", kvTable({
       generated_at: twin.generated_at, mode: twin.mode,
       demo_data: twin.demo_data, nodes: nodes.length, edges: edges.length,
       stale_nodes: JSON.stringify(summary.stale_nodes || []),
       provenance: JSON.stringify(summary.nodes_by_provenance || {}),
-    })) +
-    '<div class="panel">' + twinSvg(nodes, edges) + "</div>" + form +
+    })) + form +
     section("Assets and roles", table(nodeRows,
-      ["label", "role", "segment", "provenance", "operating_system",
+      ["label", "role", "segment", "type", "provenance", "operating_system",
        "os_provenance", "last_seen", "health", "agents", "unknown"],
-      null, "No assets or telemetry yet. Register assets or import logs.")) +
+      null, "No assets or telemetry yet. Register assets or import logs.",
+      { id: "twin-nodes-table", title: "Twin node",
+        selectedValue: appState.selectedAssetId })) +
     section("Connections", table(edges,
       ["source", "target", "provenance", "label", "count", "last_seen",
-       "confidence", "basis"], null, "No connections known yet.")) +
+       "confidence", "basis"], null, "No connections known yet.",
+      { id: "twin-edges-table", title: "Twin connection" })) +
     section("Services and controls", table(
       (twin.services || []).concat(twin.controls || []),
       ["name", "status", "provenance", "last_seen", "detail"], null,
@@ -1117,6 +1818,7 @@ async function pageTwin() {
        "state_hash"], null, "No snapshots saved yet.")) +
     section("Source notes", kvTable({
       notes: (twin.source_notes || []).join("; ") })));
+  wireTwinWorkspace(twin, snapshots, timelineItems);
   document.getElementById("twin-snapshot-form")
     .addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1138,12 +1840,223 @@ async function pageTwin() {
       } catch (err) { flash(err.message, true); }
     });
 }
+function wireTwinWorkspace(twin, snapshots, timelineItems) {
+  const viewState = { zoom: 1, panX: 0, panY: 0 };
+  const wrap = document.getElementById("twin-canvas-wrap");
+  function renderGraph() {
+    const result = renderTwinGraph(twin, viewState);
+    wrap.innerHTML = String(result.svg);
+    const guard = document.getElementById("twin-graph-guard");
+    guard.hidden = !result.capped;
+    if (result.capped)
+      guard.textContent = "Large graph guard: showing " + result.shown +
+        " of " + result.total + " filtered nodes (cap " +
+        TWIN_NODE_CAP + "). Use search or the provenance / type " +
+        "filters to narrow the graph.";
+    document.getElementById("twin-hierarchy").innerHTML =
+      twinHierarchyHtml(twin);
+    const svg = document.getElementById("twin-canvas");
+    if (svg) {
+      svg.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        viewState.zoom = Math.min(3, Math.max(0.3,
+          viewState.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+        applyTransform();
+      }, { passive: false });
+      let drag = null;
+      svg.addEventListener("pointerdown", (e) => {
+        if (e.target.closest("[data-twin-node]")) return;
+        drag = { x: e.clientX, y: e.clientY,
+                 panX: viewState.panX, panY: viewState.panY };
+        svg.setPointerCapture(e.pointerId);
+      });
+      svg.addEventListener("pointermove", (e) => {
+        if (!drag) return;
+        const scale = svg.viewBox.baseVal.width /
+          Math.max(1, svg.clientWidth);
+        viewState.panX = drag.panX + (e.clientX - drag.x) * scale;
+        viewState.panY = drag.panY + (e.clientY - drag.y) * scale;
+        applyTransform();
+      });
+      svg.addEventListener("pointerup", () => { drag = null; });
+    }
+  }
+  function applyTransform() {
+    const g = document.getElementById("twin-viewport");
+    if (g) g.setAttribute("transform", "translate(" + viewState.panX +
+      " " + viewState.panY + ") scale(" + viewState.zoom + ")");
+  }
+  renderGraph();
+  if (appState.twin.selectedNodeId)
+    selectTwinNode(twin, appState.twin.selectedNodeId);
+  document.getElementById("twin-search").addEventListener("input", (e) => {
+    appState.twin.search = e.target.value;
+    renderGraph();
+    const input = document.getElementById("twin-search");
+    if (document.activeElement !== input) input.focus();
+  });
+  document.querySelectorAll("[data-twin-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      appState.twin.view = btn.dataset.twinView;
+      document.querySelectorAll("[data-twin-view]").forEach((b) =>
+        b.setAttribute("aria-pressed",
+          String(b.dataset.twinView === appState.twin.view)));
+      renderGraph();
+    });
+  });
+  document.getElementById("twin-group").addEventListener("change", (e) => {
+    appState.twin.groupBy = e.target.value; renderGraph();
+  });
+  document.getElementById("twin-type-filter")
+    .addEventListener("change", (e) => {
+      appState.twin.type = e.target.value; renderGraph();
+    });
+  document.querySelectorAll("[data-twin-provenance]").forEach((box) => {
+    box.addEventListener("change", () => {
+      appState.twin.provenance[box.dataset.twinProvenance] = box.checked;
+      renderGraph();
+    });
+  });
+  document.querySelectorAll("[data-twin-zoom]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.twinZoom;
+      if (action === "in")
+        viewState.zoom = Math.min(3, viewState.zoom * 1.2);
+      else if (action === "out")
+        viewState.zoom = Math.max(0.3, viewState.zoom / 1.2);
+      else { viewState.zoom = 1; viewState.panX = 0; viewState.panY = 0; }
+      applyTransform();
+    });
+  });
+  document.getElementById("twin-left-toggle")
+    .addEventListener("click", (e) => {
+      const panel = document.getElementById("twin-left-panel");
+      panel.classList.toggle("collapsed");
+      e.target.setAttribute("aria-expanded",
+        String(!panel.classList.contains("collapsed")));
+    });
+  document.getElementById("twin-timeline-toggle")
+    .addEventListener("click", (e) => {
+      const panel = document.getElementById("twin-timeline");
+      panel.classList.toggle("collapsed");
+      e.target.setAttribute("aria-expanded",
+        String(!panel.classList.contains("collapsed")));
+    });
+  document.getElementById("twin-snapshot-select")
+    .addEventListener("change", (e) => {
+      const snap = snapshots.find(
+        (s) => String(s.snapshot_id) === String(e.target.value));
+      if (!snap) { closeInspector(); return; }
+      const to = document.getElementById("twin-diff-b");
+      if (to) to.value = String(snap.snapshot_id);
+      inspectRecord("Twin snapshot", snap, "/api/twin/snapshots");
+    });
+  document.getElementById("twin-workspace")
+    .addEventListener("click", (e) => {
+      const nodeEl = e.target.closest("[data-twin-node]");
+      if (nodeEl) { selectTwinNode(twin, nodeEl.dataset.twinNode); return; }
+      const item = e.target.closest("[data-timeline-index]");
+      if (item) {
+        const record = timelineItems[Number(item.dataset.timelineIndex)];
+        if (record) inspectRecord("Timeline record", record,
+          "events and alerts API");
+      }
+    });
+  document.getElementById("twin-workspace")
+    .addEventListener("keydown", (e) => {
+      const nodeEl = e.target.closest
+        ? e.target.closest("[data-twin-node]") : null;
+      if (nodeEl && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        selectTwinNode(twin, nodeEl.dataset.twinNode);
+      }
+    });
+  wireWhatIf(twin);
+}
+function wireWhatIf(twin) {
+  const changes = [];
+  const listBox = document.getElementById("twin-whatif-changes");
+  const runBtn = document.getElementById("twin-whatif-run");
+  const reason = document.getElementById("twin-whatif-reason");
+  function renderChanges() {
+    runBtn.disabled = !changes.length;
+    runBtn.title = changes.length
+      ? "" : "Add at least one change first";
+    reason.textContent = changes.length
+      ? changes.length + " change(s) ready. Prediction only; " +
+        "nothing is applied."
+      : "Add at least one change to enable prediction.";
+    listBox.innerHTML = changes.length
+      ? table(changes.map((c, i) => ({ change: i + 1, action: c.action,
+          target: c.target, value: c.value || "" })),
+          ["change", "action", "target", "value"], null,
+          "No changes added yet.", { id: "twin-whatif-table" })
+      : stateBox("empty", "No changes added yet.");
+  }
+  document.getElementById("twin-whatif-add")
+    .addEventListener("click", () => {
+      const target = document.getElementById("twin-whatif-target").value;
+      if (!target) { flash("No target node available.", true); return; }
+      const op = document.getElementById("twin-whatif-action").value;
+      const value = document.getElementById("twin-whatif-value")
+        .value.trim();
+      const node = (twin.nodes || []).find((n) => n.id === target);
+      const change = { op: op, action: op, target: target, value: value };
+      if (op === "remove_connection") {
+        change.source_id = target; change.target_id = value;
+      } else if (op === "firewall_policy") {
+        change.source_segment = node ? node.segment : "";
+        change.target_segment = value; change.action = "block";
+      } else if (op === "disable_service") {
+        change.entity_id = target;
+        if (value) change.service = value;
+      } else if (op === "add_rule") {
+        change.technique = value;
+      } else {
+        change.entity_id = target;
+      }
+      changes.push(change);
+      renderChanges();
+    });
+  document.getElementById("twin-whatif-form")
+    .addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = document.getElementById("twin-whatif-result");
+      box.innerHTML = stateBox("loading",
+        "Requesting predicted delta…");
+      try {
+        const r = await post("/api/twin/whatif", { changes: changes });
+        const delta = isObj(r)
+          ? (r.predicted_delta || r.delta || r.prediction || r) : r;
+        box.innerHTML =
+          '<div class="prediction-note">Prediction — predicted delta ' +
+          "only, not observed state. Nothing was changed.</div>" +
+          (Array.isArray(delta)
+            ? table(delta, null, null,
+                "No predicted changes returned.",
+                { id: "twin-whatif-result-table" })
+            : kvTable(isObj(delta) ? delta : { result: delta },
+                "No predicted delta returned."));
+      } catch (err) {
+        box.innerHTML = stateBox("disconnected",
+          "What-if prediction unavailable: " + err.message +
+          ". The prediction endpoint may not be deployed yet; " +
+          "no state was changed and the twin above is unaffected.");
+      }
+    });
+  renderChanges();
+}
+
 
 async function pageReconstruction() {
-  const form = '<div class="panel"><h3>Reconstruct an incident</h3>' +
+  const prior = appState.filters.reconstruction || {};
+  const form = contextBar() +
+    '<div class="panel"><h3>Reconstruct an incident</h3>' +
     '<form class="inline" id="recon-form">' +
-    '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
-    '<label>Incident <input name="incident_id" placeholder="optional"></label>' +
+    '<label>Exercise <input name="exercise_id" placeholder="optional" value="' +
+    esc(prior.exercise_id || "") + '"></label>' +
+    '<label>Incident <input name="incident_id" placeholder="optional" value="' +
+    esc(prior.incident_id || "") + '"></label>' +
     '<button class="btn primary" type="submit">Reconstruct</button></form>' +
     note("Confirmed edges come from direct records. Inferred edges " +
       "are labelled with their basis and are not confirmed activity.") +
@@ -1152,6 +2065,7 @@ async function pageReconstruction() {
     "Choose an exercise or incident, or reconstruct everything stored." +
     "</div></div>");
   async function load(params) {
+    appState.filters.reconstruction = params || {};
     const qs = new URLSearchParams(params || {});
     const report = await get("/api/reconstruction?" + qs.toString());
     const edges = (report.edges || []).map((e) => ({
@@ -1163,7 +2077,9 @@ async function pageReconstruction() {
     document.getElementById("recon-result").innerHTML =
       section("Affected assets", table(report.affected_assets || [],
         ["role", "asset_id", "label", "provenance"], null,
-        "No affected assets identified.")) +
+        "No affected assets identified.",
+        { id: "recon-assets", title: "Affected asset",
+          selectedValue: appState.selectedAssetId })) +
       section("Activity graph (edges)", table(edges,
         ["source", "target", "provenance", "confirmed", "confidence",
          "basis", "evidence"], null, "No relationships found.")) +
@@ -1192,7 +2108,7 @@ async function pageReconstruction() {
       try { await load(formData(e.target)); }
       catch (err) { flash(err.message, true); }
     });
-  try { await load({}); } catch (err) { flash(err.message, true); }
+  try { await load(prior); } catch (err) { flash(err.message, true); }
 }
 
 async function pageCoverage() {
@@ -1216,7 +2132,7 @@ async function pageCoverage() {
       "coverage means labelled tests or observed alerts proved it. " +
       "Synthetic validation runs in an isolated store.") +
     '<div id="validate-result"></div></div>';
-  content(form + section("Coverage summary", kvTable({
+  content(contextBar() + form + section("Coverage summary", kvTable({
       total_techniques: summary.total,
       validated: summary.validated,
       configured: summary.configured,
@@ -1235,7 +2151,9 @@ async function pageCoverage() {
     section("Endpoint monitoring coverage",
       table(coverage.endpoint_coverage || [],
         ["asset_id", "role", "agent_status", "provenance", "last_seen"],
-        null, "No endpoint coverage data.")) +
+        null, "No endpoint coverage data.",
+        { id: "coverage-endpoints", title: "Endpoint coverage",
+          selectedValue: appState.selectedAssetId })) +
     section("Network monitoring coverage",
       table(coverage.network_coverage || [],
         ["segment", "sensor_status", "provenance", "last_seen"], null,
@@ -1503,7 +2421,8 @@ async function pageValidation() {
      "created_by"],
     (r) => actionBtn("campaign-run", r.id, "Run") +
            actionBtn("campaign-history", r.id, "History"),
-    "No campaigns yet. Create one above."));
+    "No campaigns yet. Create one above.",
+    { id: "validation-campaigns", title: "Campaign" }));
   const controlRows = (controls.checks || []).map((c) => ({
     check_id: c.check_id, category: c.category, status: c.status,
     expected: c.expected, observed: c.observed,
@@ -1520,17 +2439,20 @@ async function pageValidation() {
       table(controlRows,
         ["check_id", "category", "status", "expected", "observed",
          "evidence", "provenance"], null,
-        "No control checks returned.") + "</div>");
+        "No control checks returned.",
+        { id: "validation-controls", title: "Control" }) + "</div>");
   html += section("Detection gaps", table(gaps.gaps || [],
     ["gap_id", "category", "severity", "title", "detail",
      "recommendation"], null,
-    "No gaps from supplied inputs. Absent input is unknown, not healthy."));
+    "No gaps from supplied inputs. Absent input is unknown, not healthy.",
+    { id: "validation-gaps", title: "Gap" }));
   html += section("Benign simulations (isolated, synthetic)",
     table(simulations,
       ["simulation_id", "title", "technique", "exercise_pack_id",
        "expected_rule_ids", "record_count"],
       (r) => actionBtn("simulation-run", r.simulation_id, "Run"),
-      "No simulations in the catalogue.") +
+      "No simulations in the catalogue.",
+      { id: "validation-simulations", title: "Simulation" }) +
     '<div id="simulation-result"></div>');
   html += '<div class="panel"><h3>Before / after comparison</h3>' +
     '<form class="inline" id="compare-form">' +
@@ -1585,7 +2507,9 @@ async function pageValidation() {
       document.getElementById("controls-table").innerHTML = table(rows,
         ["check_id", "category", "status", "expected", "observed",
          "evidence", "provenance"], null,
-        "No controls match the filter.");
+        "No controls match the filter.",
+        { id: "validation-controls", title: "Control" });
+      mountTables(document.getElementById("controls-table"));
     });
   document.getElementById("capture-before-btn").addEventListener("click",
     async () => {
@@ -1779,19 +2703,18 @@ async function runAction(action, id) {
     case "ioc-delete":
       if (!confirm("Delete IOC " + id + "?")) return;
       await del("/api/threat-intel/iocs/" + enc); flash("IOC deleted."); return navigate("intel");
+    case "soar-approve": {
+      // Phase one: a second signed-in person records approval.
+      // The requester and the person performing the step cannot
+      // be the approver; the server enforces this.
+      await post("/api/soar/runs/" + enc + "/approve", {});
+      flash("Step approval recorded."); return navigate("soar");
+    }
     case "soar-advance": {
       const noteText = prompt("Manual confirmation note for this step:");
       if (!noteText) return;
-      // The approver is the signed-in person, never a typed-in name:
-      // approval steps must be advanced by the second person
-      // themselves, signed in with their own account.
-      const needsApproval = confirm(
-        "Does this step need approval? OK = I am the approver " +
-        "(not the requester). Cancel = no approval needed.");
       await post("/api/soar/runs/" + enc + "/advance",
-        { note: noteText,
-          approved_by: needsApproval ? currentUser.username : undefined,
-          approved_by_role: needsApproval ? currentUser.role : undefined });
+        { note: noteText });
       flash("Playbook step recorded."); return navigate("soar");
     }
     case "soar-cancel": {
@@ -1927,6 +2850,73 @@ document.getElementById("logout-btn").addEventListener("click", async () => {
   showLogin();
 });
 document.getElementById("refresh-btn").addEventListener("click", () => navigate(currentPage));
+document.getElementById("inspector-close")
+  .addEventListener("click", closeInspector);
+document.addEventListener("click", (e) => {
+  const gotoBtn = e.target.closest("[data-goto]");
+  if (gotoBtn) { navigate(gotoBtn.dataset.goto); return; }
+  if (e.target.closest("[data-clear-context]")) {
+    appState.selectedAssetId = null;
+    appState.selectedRecord = null;
+    appState.twin.selectedNodeId = null;
+    closeInspector();
+    navigate(currentPage);
+  }
+});
+document.querySelectorAll("[data-nav-group]").forEach((group) => {
+  group.addEventListener("click", () => {
+    const expanded = group.getAttribute("aria-expanded") === "true";
+    group.setAttribute("aria-expanded", String(!expanded));
+    const items = document.querySelector(
+      '[data-nav-items="' + group.dataset.navGroup + '"]');
+    if (items) items.hidden = expanded;
+  });
+});
+const globalSearch = document.getElementById("global-search");
+globalSearch.addEventListener("input", () => {
+  const q = globalSearch.value.toLowerCase();
+  const student = currentUser && currentUser.role === "student";
+  document.querySelectorAll("#main-nav a").forEach((a) => {
+    const allowed = !student || STUDENT_PAGES.includes(a.dataset.page);
+    a.hidden = !allowed ||
+      (q && a.textContent.toLowerCase().indexOf(q) === -1);
+  });
+  document.querySelectorAll("[data-nav-group]").forEach((g) => {
+    const items = document.querySelector(
+      '[data-nav-items="' + g.dataset.navGroup + '"]');
+    const anyVisible = items && Array.from(
+      items.querySelectorAll("a")).some((a) => !a.hidden);
+    g.hidden = !anyVisible;
+    if (items) items.hidden = !anyVisible;
+  });
+});
+globalSearch.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  const first = Array.from(document.querySelectorAll("#main-nav a"))
+    .find((a) => !a.hidden);
+  if (first) { e.preventDefault(); navigate(first.dataset.page); }
+});
+document.addEventListener("keydown", (e) => {
+  const tag = (e.target.tagName || "").toLowerCase();
+  const typing = tag === "input" || tag === "textarea" ||
+    tag === "select" || e.target.isContentEditable;
+  if (e.key === "Escape") {
+    if (!document.getElementById("inspector").hidden) closeInspector();
+    else if (globalSearch.value) {
+      globalSearch.value = "";
+      globalSearch.dispatchEvent(new Event("input"));
+    }
+    return;
+  }
+  if (e.key === "/" && !typing && currentUser) {
+    e.preventDefault();
+    const pageSearch = document.querySelector(
+      "#content [data-dt-search], #twin-search");
+    (pageSearch || globalSearch).focus();
+  }
+});
+new MutationObserver(() => mountTables(document))
+  .observe(document.body, { childList: true, subtree: true });
 window.addEventListener("hashchange", () => {
   if (currentUser) navigate(location.hash.replace("#", "") || "overview");
 });
