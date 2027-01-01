@@ -281,7 +281,7 @@ never fabricate events to pass.
 
 ## Phase 12 — Acceptance and backup
 
-Do: run acceptance checks T01–T17 from `tests/acceptance.md` in
+Do: run acceptance checks T01–T19 from `tests/acceptance.md` in
 the real lab and record evidence privately. Back up the platform
 database and configuration. Repeat the full exercise three times
 before claiming the pilot works.
@@ -305,13 +305,26 @@ Expected: signed acceptance record and a tested restore.
 - [ ] Agents active, ingestion sources ok, dedupe verified
 - [ ] Console shows LABORATORY MODE, no mock/demo labels
 - [ ] First exercise pack approved by instructor
-- [ ] Acceptance T01–T17 recorded with private evidence
+- [ ] Acceptance T01–T19 recorded with private evidence
 - [ ] Database backup taken and restore tested
 - [ ] Digital twin checked against the real range: every node/edge
       label (observed/configured/inferred/stale/unknown) matches
       reality; snapshot saved before first exercise; coverage
       matrix reviewed (configured is not validated); replay of the
       first exercise checked frame by frame
+- [ ] Continuous validation checked in the lab: run one validation
+      campaign and review controls/gaps against reality (unknown
+      is not a pass); confirm phrase-based detection rules match
+      genuine Wazuh/Suricata/Sysmon wording; T1497 stays blind
+      until telemetry exists
+- [ ] Approval-gated autonomous validation instructor step: only
+      registered victim assets and approved exercise packs;
+      analyst requests the exact tests/victim/exercise/window, a
+      different admin approves, isolation attestation is fresh,
+      instructor runs pack steps by hand on the victim (the
+      orchestrator executes nothing there), evidence collection
+      window and hashes reviewed, emergency stop tested once
+      before the first real run
 
 ## Measured software performance (development machine)
 

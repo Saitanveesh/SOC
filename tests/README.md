@@ -22,7 +22,7 @@ does not prove the lab works, detects anything or is isolated.
 
 ## Lab acceptance tests (real lab only, all not run)
 
-[acceptance.md](acceptance.md) lists checks T01-T17 for the physical
+[acceptance.md](acceptance.md) lists checks T01-T19 for the physical
 pilot: isolation, capture, endpoint events, alert, investigation,
 response, retest and recovery. Every check is currently **not
 tested**. They need surveyed hardware, faculty approval and recorded

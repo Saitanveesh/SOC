@@ -30,6 +30,8 @@ This file records the proposed shared design for approval by the project lead. O
 
 | D22 | Cyber Digital Twin is a provenance-labelled view over existing records (observed/configured/inferred/stale/unknown), never a source of invented state; inferred activity is never confirmed; configured detection coverage is separate from validated coverage; adaptive recommendations are approval-gated and manual/recorded only; replay is read-only and executes nothing | Agreed development direction |
 
+| D23 | Continuous security validation is record-based and non-destructive: campaigns, control checks, gap analysis and assessments judge stored state (unknown is never a pass); benign simulations run labelled synthetic records in isolated stores only; rule lifecycle gates validation before approval and approval before deployment preparation; approval-gated autonomous validation orchestrates predefined catalogue tests against registered victim assets only, executes nothing on the victim, requires admin approval by a different person plus fresh isolation attestation in laboratory mode, and emergency stop is always available to admin/faculty | Agreed development direction |
+
 ## Open questions
 
 - Exact hardware, RAM, storage, switch models and capture interfaces.

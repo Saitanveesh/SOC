@@ -389,6 +389,85 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_db(faculty)
     faculty.add_argument("--class-group")
     faculty.add_argument("--assignment")
+
+    validation = subparsers.add_parser(
+        "validation",
+        help="continuous security validation campaigns and controls")
+    val_sub = validation.add_subparsers(
+        dest="validation_command", required=True)
+    for name, help_text in (
+            ("campaigns", "list validation campaigns"),
+            ("create-campaign", "create a validation campaign"),
+            ("run-campaign", "run one campaign (incremental)"),
+            ("run-due", "run every due scheduled campaign"),
+            ("history", "campaign run history"),
+            ("controls", "security control validation as JSON"),
+            ("gaps", "detection gap analysis as JSON"),
+            ("assessment", "evidence-backed assessment (Markdown)"),
+            ("simulations", "benign simulation catalogue"),
+            ("simulate", "run one benign simulation in isolation"),
+            ("autonomous-catalogue",
+             "approved autonomous validation test catalogue"),
+            ("autonomous-requests", "list autonomous validation requests"),
+            ("autonomous-request",
+             "request approval-gated autonomous validation"),
+            ("autonomous-approve", "admin-approve a validation request"),
+            ("autonomous-reject", "admin-reject a validation request"),
+            ("autonomous-run", "run an approved validation request"),
+            ("autonomous-stop",
+             "emergency stop (admin/faculty) a validation request"),
+            ("autonomous-report", "autonomous validation report")):
+        sub = val_sub.add_parser(name, help=help_text)
+        _add_db(sub)
+        sub.add_argument("--instance", default="PTI-01")
+        sub.add_argument("--exercise")
+        _add_mode(sub)
+        if name == "create-campaign":
+            sub.add_argument("--name", required=True)
+            sub.add_argument(
+                "--checks", default="",
+                help="comma-separated check IDs")
+            sub.add_argument(
+                "--simulations", default="",
+                help="comma-separated simulation IDs")
+            sub.add_argument("--interval-minutes", type=int)
+            sub.add_argument("--created-by", default="cli")
+        if name in ("run-campaign", "history"):
+            sub.add_argument("--id", type=int, required=True)
+        if name == "run-campaign":
+            sub.add_argument("--force", action="store_true",
+                             help="run even if inputs are unchanged")
+        if name == "assessment":
+            sub.add_argument(
+                "--scope", choices=("asset", "exercise", "range"),
+                default="range")
+            sub.add_argument("--asset")
+        if name == "simulate":
+            sub.add_argument("--id", required=True,
+                             help="simulation ID from the catalogue")
+            sub.add_argument("--seed", type=int, default=42)
+        if name.startswith("autonomous-"):
+            sub.add_argument("--actor", default="cli")
+            sub.add_argument(
+                "--role", default="analyst",
+                choices=("admin", "analyst", "viewer", "faculty",
+                         "student"))
+        if name == "autonomous-request":
+            sub.add_argument("--tests", required=True,
+                             help="comma-separated catalogue test IDs")
+            sub.add_argument("--victim", required=True,
+                             help="registered victim asset ID")
+            sub.add_argument("--window-start", required=True)
+            sub.add_argument("--window-end", required=True)
+            sub.add_argument("--schedule-at")
+        if name in ("autonomous-approve", "autonomous-reject",
+                    "autonomous-run", "autonomous-stop",
+                    "autonomous-report"):
+            sub.add_argument("--id", required=True,
+                             help="autonomous validation request ID")
+        if name == "autonomous-run":
+            sub.add_argument("--remediation-recorded",
+                             action="store_true")
     return parser
 
 
@@ -417,7 +496,9 @@ def _verify_install(db_path: str | None, web_dir: str | None,
         "soc.faculty", "soc.mfa", "soc.tls_config", "soc.twin",
         "soc.posture", "soc.reconstruction", "soc.coverage",
         "soc.rule_validation", "soc.adaptive", "soc.replay",
-        "soc.research_eval",
+        "soc.research_eval", "soc.controls", "soc.gaps",
+        "soc.assessment", "soc.validation_engine", "soc.bas",
+        "soc.rule_lifecycle", "soc.autonomous_validation",
     ):
         try:
             __import__(module_name)
@@ -503,6 +584,188 @@ def _verify_install(db_path: str | None, web_dir: str | None,
             line += f" ({detail})"
         print(line)
     return 0 if all_ok else 1
+
+
+def _validation_context(args, platform, store, lab_config) -> dict:
+    """Gather current state for validation checks (bounded reads)."""
+    from .controls import evaluate_controls
+    from .coverage import analyze_coverage
+    from .detection import DetectionEngine
+    from .gaps import analyze_gaps
+    from .posture import assess_posture
+    from .rule_validation import ValidationStore
+    from .twin import build_twin
+
+    twin = build_twin(platform, store, instance_id=args.instance,
+                      exercise_id=args.exercise)
+    engine = DetectionEngine(args.db)
+    try:
+        engine.seed_builtin_rules()
+        rules = engine.list_rules()
+    finally:
+        engine.close()
+    with ValidationStore(args.db) as validations:
+        runs = validations.list_runs(limit=1)
+    validation_run = runs[0] if runs else None
+    coverage = analyze_coverage(
+        rules=rules, store=store, platform=platform,
+        instance_id=args.instance, exercise_id=args.exercise,
+        validation_run=validation_run, twin=twin)
+    records = store.query(exercise_id=args.exercise,
+                          instance_id=args.instance, limit=1000)
+    controls = evaluate_controls(
+        twin=twin, coverage=coverage, platform=platform, store=store,
+        config=lab_config.to_dict(), mode=lab_config.mode,
+        records=records)
+    gaps = analyze_gaps(coverage=coverage, controls=controls,
+                        twin=twin, records=records,
+                        validation_run=validation_run)
+    posture = assess_posture(
+        twin, coverage=coverage,
+        incidents=store.list_incidents(exercise_id=args.exercise))
+    return {
+        "twin": twin, "coverage": coverage, "controls": controls,
+        "gaps": gaps, "posture": posture, "records": records,
+        "rules": rules, "validation_run": validation_run,
+    }
+
+
+def _validation_command(args, platform, store, lab_config):
+    from .validation_engine import (
+        CampaignStore, create_campaign, due_campaigns, list_campaigns,
+        list_runs, run_campaign,
+    )
+
+    command = args.validation_command
+    if command == "simulations":
+        from .bas import list_simulations
+
+        return {"items": list_simulations(),
+                "note": "labelled synthetic records in an isolated "
+                        "store; not real-world proof"}
+    if command == "simulate":
+        from .bas import run_simulation
+        from .detection import DetectionEngine
+
+        engine = DetectionEngine(args.db)
+        try:
+            engine.seed_builtin_rules()
+            return run_simulation(args.id, engine.list_rules(),
+                                  seed=args.seed)
+        finally:
+            engine.close()
+
+    if command.startswith("autonomous-"):
+        from pathlib import Path
+
+        from .autonomous_validation import AutonomousValidation
+        from .detection import DetectionEngine
+        from .profiles import load_exercise_packs
+
+        victims = [a for a in platform.list_assets()
+                   if a.get("role") == "victim"]
+        try:
+            packs = load_exercise_packs(
+                Path(__file__).resolve().parents[2]
+                / "scenarios" / "packs")
+            approved_packs = [
+                str(pack.get("scenario_id")) for pack in packs
+                if pack.get("scenario_id")] or None
+        except Exception:
+            approved_packs = None
+        with AutonomousValidation(args.db) as service:
+            if command == "autonomous-catalogue":
+                return {"items": service.catalogue(),
+                        "authorized_victims": victims,
+                        "note": "approval-gated autonomous "
+                                "validation of predefined "
+                                "non-destructive tests"}
+            if command == "autonomous-requests":
+                return {"items": service.list_requests()}
+            if command == "autonomous-request":
+                if not args.exercise:
+                    raise ValueError("--exercise is required")
+                return service.create_request(
+                    args.actor, authorized_victims=victims,
+                    approved_packs=approved_packs,
+                    test_ids=[t.strip() for t in args.tests.split(",")
+                              if t.strip()],
+                    victim_asset_id=args.victim,
+                    exercise_id=args.exercise,
+                    instance_id=args.instance,
+                    window_start=args.window_start,
+                    window_end=args.window_end,
+                    schedule_at=args.schedule_at)
+            if command == "autonomous-approve":
+                return service.approve(args.id, args.actor, args.role)
+            if command == "autonomous-reject":
+                return service.reject(args.id, args.actor, args.role)
+            if command == "autonomous-stop":
+                return service.stop(args.id, args.actor, args.role)
+            if command == "autonomous-report":
+                return service.report_markdown(args.id)
+            if command == "autonomous-run":
+                engine = DetectionEngine(args.db)
+                try:
+                    engine.seed_builtin_rules()
+                    rules = engine.list_rules()
+                finally:
+                    engine.close()
+                return service.run(
+                    args.id, actor=args.actor, mode=lab_config,
+                    rules=rules, authorized_victims=victims,
+                    approved_packs=approved_packs, store=store,
+                    platform=platform,
+                    remediation_recorded=args.remediation_recorded)
+    with CampaignStore(args.db) as campaigns:
+        if command == "campaigns":
+            return {"items": list_campaigns(campaigns)}
+        if command == "create-campaign":
+            definition = {
+                "name": args.name,
+                "instance_id": args.instance,
+                "exercise_id": args.exercise,
+                "checks": [c.strip() for c in args.checks.split(",")
+                           if c.strip()],
+                "simulations": [s.strip()
+                                for s in args.simulations.split(",")
+                                if s.strip()],
+                "schedule_interval_minutes": args.interval_minutes,
+            }
+            return create_campaign(campaigns, definition,
+                                   args.created_by)
+        if command == "history":
+            return {"items": list_runs(campaigns, args.id)}
+        context = _validation_context(args, platform, store, lab_config)
+        if command == "controls":
+            return context["controls"]
+        if command == "gaps":
+            return context["gaps"]
+        if command == "assessment":
+            from .assessment import assessment_markdown, build_assessment
+            from .rule_validation import ValidationStore
+
+            with ValidationStore(args.db) as validations:
+                history = validations.list_runs(limit=20)
+            report = build_assessment(
+                args.scope, asset_id=args.asset,
+                exercise_id=args.exercise, instance_id=args.instance,
+                coverage=context["coverage"],
+                controls=context["controls"],
+                posture=context["posture"], gaps=context["gaps"],
+                twin=context["twin"], validation_history=history,
+                evidence=platform.list_evidence(),
+                mode=lab_config.mode)
+            return assessment_markdown(report)
+        if command == "run-campaign":
+            return run_campaign(campaigns, args.id, context,
+                                force=args.force)
+        if command == "run-due":
+            due = due_campaigns(campaigns)
+            return {"due": len(due), "runs": [
+                run_campaign(campaigns, campaign["id"], context)
+                for campaign in due]}
+    raise ValueError(f"unknown validation command {command!r}")
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -1175,6 +1438,33 @@ def _main(argv: list[str] | None = None) -> int:
         finally:
             platform.close()
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "validation":
+        from .mode import resolve_config
+        from .platform import Platform
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config)
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        platform = Platform(args.db)
+        try:
+            with EventStore(args.db) as store:
+                result = _validation_command(
+                    args, platform, store, lab_config)
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            platform.close()
+        if isinstance(result, str):
+            print(result)
+        else:
+            print(json.dumps(result, indent=2, sort_keys=True,
+                             default=str))
         return 0
 
     if args.command == "research-eval":

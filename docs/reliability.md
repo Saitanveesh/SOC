@@ -174,4 +174,4 @@ and is a manual operator step for now.
   idle. Stop the services first, every time.
 - Kill/restart behaviour is proven by tests on temporary
   databases, not on the physical lab machines. The lab acceptance
-  tests (T01–T17) remain the proof for real hardware.
+  tests (T01–T19) remain the proof for real hardware.

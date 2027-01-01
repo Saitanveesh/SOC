@@ -500,6 +500,370 @@ BUILTIN_RULES: list[dict] = [
         "kinds": ["network_event"],
         "sources": [],
     },
+    {
+        "rule_id": "DET-VALID-001",
+        "title": "Unusual or dormant account logon",
+        "description": (
+            "A valid account logging on in an unusual way, for example "
+            "a dormant account. Summary phrases match the Wazuh rule "
+            "description text carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1078",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "dormant account"},
+            {"field": "summary", "operator": "contains",
+             "value": "unusual logon"},
+            {"field": "summary", "operator": "contains",
+             "value": "logon outside usual hours"},
+            {"field": "event_type", "operator": "contains",
+             "value": "dormant"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-PS-001",
+        "title": "PowerShell encoded command",
+        "description": (
+            "PowerShell started with an encoded command, not plain "
+            "PowerShell use. Summary phrases match the Wazuh rule "
+            "description or Sysmon summary text carried in summary."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1059.001",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "powershell encoded command"},
+            {"field": "summary", "operator": "contains",
+             "value": "encoded powershell command"},
+            {"field": "summary", "operator": "contains",
+             "value": "-encodedcommand"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-CMD-001",
+        "title": "Windows command shell process",
+        "description": (
+            "The Windows command shell (cmd.exe) seen in process "
+            "activity. The summary phrase matches the Wazuh rule "
+            "description or Sysmon summary text carried in summary."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1059.003",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "process_name", "operator": "contains",
+             "value": "cmd.exe"},
+            {"field": "summary", "operator": "contains",
+             "value": "windows command shell"},
+            {"field": "summary", "operator": "contains",
+             "value": "command shell started"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-TRANSFER-001",
+        "title": "Downloaded executable or tool transfer",
+        "description": (
+            "An executable or tool arriving from outside. Summary "
+            "phrases match the Wazuh rule description or Suricata "
+            "signature text carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1105",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "downloaded executable"},
+            {"field": "summary", "operator": "contains",
+             "value": "executable downloaded"},
+            {"field": "summary", "operator": "contains",
+             "value": "tool transfer detected"},
+            {"field": "summary", "operator": "contains",
+             "value": "ingress tool transfer"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event", "network_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-WEB-001",
+        "title": "Repeated HTTP requests in a short time",
+        "description": (
+            "Many HTTP requests from one role; check where they went. "
+            "Summary phrases match the summary text the Suricata "
+            "parser writes ('HTTP request to ...') and the Zeek "
+            "parser writes ('Zeek HTTP ...')."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1071.001",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "http request"},
+            {"field": "summary", "operator": "contains",
+             "value": "zeek http"},
+        ],
+        "threshold": {"count": 10, "window_minutes": 10,
+                      "group_by": "source_role"},
+        "kinds": ["network_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-EXFIL-001",
+        "title": "Large outbound data transfer",
+        "description": (
+            "A large transfer leaving over an alternative protocol. "
+            "Summary phrases match the Suricata signature or Zeek "
+            "summary text carried in the summary field."
+        ),
+        "severity": "high",
+        "mitre_technique": "T1048",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "large outbound transfer"},
+            {"field": "summary", "operator": "contains",
+             "value": "large data transfer to external"},
+            {"field": "summary", "operator": "contains",
+             "value": "bulk outbound upload"},
+            {"field": "summary", "operator": "contains",
+             "value": "exfiltration over alternative protocol"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["network_event", "endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-DISCOVERY-001",
+        "title": "File and directory enumeration",
+        "description": (
+            "Systematic listing of files or directories. Summary "
+            "phrases match the Wazuh rule description or Sysmon "
+            "summary text carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1083",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "directory enumeration"},
+            {"field": "summary", "operator": "contains",
+             "value": "enumerated directories"},
+            {"field": "summary", "operator": "contains",
+             "value": "file and directory discovery"},
+            {"field": "event_type", "operator": "contains",
+             "value": "directory_enumeration"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-COLLECT-001",
+        "title": "Bulk sensitive local file access",
+        "description": (
+            "Many sensitive local files being accessed or collected. "
+            "Summary phrases match the Wazuh rule description or "
+            "Sysmon summary text carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1005",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "bulk sensitive file access"},
+            {"field": "summary", "operator": "contains",
+             "value": "sensitive files collected"},
+            {"field": "summary", "operator": "contains",
+             "value": "local documents collected"},
+            {"field": "summary", "operator": "contains",
+             "value": "bulk file access"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-PERSIST-001",
+        "title": "New service or scheduled task created",
+        "description": (
+            "A new system service installed or scheduled task "
+            "created, which can keep access after a restart. "
+            "Summary phrases match the Wazuh rule description text "
+            "carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1543",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "new service installed"},
+            {"field": "summary", "operator": "contains",
+             "value": "service installed"},
+            {"field": "summary", "operator": "contains",
+             "value": "scheduled task created"},
+            {"field": "summary", "operator": "contains",
+             "value": "new scheduled task"},
+            {"field": "event_type", "operator": "contains",
+             "value": "service_installed"},
+            {"field": "event_type", "operator": "contains",
+             "value": "scheduled_task_created"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-REMOTE-001",
+        "title": "Remote service connection",
+        "description": (
+            "A connection to a remote-service port (SSH, SMB or RDP) "
+            "described as remote in the summary. The port comes from "
+            "the normalized destination_port field; the summary "
+            "phrase matches Suricata/Zeek summary text, and both "
+            "must agree so the port alone does not alert."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1021",
+        "enabled": True,
+        "match": "all",
+        "conditions": [
+            {"field": "destination_port", "operator": "in",
+             "value": [22, 445, 3389]},
+            {"field": "summary", "operator": "contains", "value": "remote"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["network_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-SCAN-001",
+        "title": "Repeated connection attempts to closed ports",
+        "description": (
+            "Many connection attempts to closed ports from one role, "
+            "as in network service discovery. Summary phrases match "
+            "the Suricata signature or Zeek summary text carried in "
+            "the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1046",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "port scan"},
+            {"field": "summary", "operator": "contains",
+             "value": "connection attempts to closed ports"},
+            {"field": "summary", "operator": "contains",
+             "value": "network service discovery"},
+            {"field": "summary", "operator": "contains",
+             "value": "scanning closed ports"},
+        ],
+        "threshold": {"count": 10, "window_minutes": 10,
+                      "group_by": "source_role"},
+        "kinds": ["network_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-WEBEXPLOIT-001",
+        "title": "Web exploit attempt signature",
+        "description": (
+            "A signature for an exploit attempt against a "
+            "public-facing web application. Summary phrases match "
+            "the Suricata signature text carried in the summary "
+            "field."
+        ),
+        "severity": "high",
+        "mitre_technique": "T1190",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "web exploit attempt"},
+            {"field": "summary", "operator": "contains",
+             "value": "exploit attempt against web"},
+            {"field": "summary", "operator": "contains",
+             "value": "public-facing application exploit"},
+            {"field": "summary", "operator": "contains",
+             "value": "web application attack signature"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["network_event", "endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-USEREXEC-001",
+        "title": "User opened attachment or downloaded file",
+        "description": (
+            "A user opening an attachment or a downloaded file. "
+            "Summary phrases match the Wazuh rule description or "
+            "Sysmon summary text carried in the summary field."
+        ),
+        "severity": "medium",
+        "mitre_technique": "T1204",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "user opened attachment"},
+            {"field": "summary", "operator": "contains",
+             "value": "opened downloaded file"},
+            {"field": "summary", "operator": "contains",
+             "value": "user executed downloaded"},
+            {"field": "summary", "operator": "contains",
+             "value": "attachment opened by user"},
+        ],
+        "threshold": {"count": 1, "window_minutes": 60, "group_by": None},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
+    {
+        "rule_id": "DET-IMPACT-001",
+        "title": "Many files encrypted or renamed",
+        "description": (
+            "Several files encrypted or renamed for one account in "
+            "a short time. Summary phrases match the Wazuh rule "
+            "description or Sysmon summary text carried in the "
+            "summary field."
+        ),
+        "severity": "high",
+        "mitre_technique": "T1486",
+        "enabled": True,
+        "match": "any",
+        "conditions": [
+            {"field": "summary", "operator": "contains",
+             "value": "files encrypted"},
+            {"field": "summary", "operator": "contains",
+             "value": "files renamed with new extension"},
+            {"field": "summary", "operator": "contains",
+             "value": "file encryption burst"},
+            {"field": "summary", "operator": "contains",
+             "value": "mass file rename"},
+        ],
+        "threshold": {"count": 5, "window_minutes": 10, "group_by": "user"},
+        "kinds": ["endpoint_event"],
+        "sources": [],
+    },
 ]
 
 

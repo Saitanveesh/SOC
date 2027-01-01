@@ -55,7 +55,7 @@ flowchart LR
   persistence, rotation handling and duplicate detection. Offline
   import of exported files still works for development.
 
-## The twenty-six console pages
+## The twenty-seven console pages
 
 | Page | What it does |
 | --- | --- |
@@ -72,7 +72,7 @@ flowchart LR
 | AI Analysis | Read-only analysis, synthetic evaluation, approved simulations |
 | Reports | Markdown exercise report (view + download), evidence notes |
 | System Health | Backend and per-service health, mock labels |
-| Detection | Defensive rules, MITRE ATT&CK mapping, rule evaluation |
+| Detection | Defensive rules, MITRE ATT&CK mapping, rule evaluation, rule lifecycle |
 | Forensics | Merged timeline, investigation report, evidence integrity |
 | Threat Intel | Offline IOC list, add/match indicators |
 | Topology | Configured vs observed network diagram (SVG) |
@@ -85,6 +85,7 @@ flowchart LR
 | Posture | Explainable score, confidence and range per asset/network/range |
 | Adaptive Defense | Evidence-backed recommendations, approval, remediation evaluation |
 | Replay | Read-only frame playback, faculty annotations, student own-exercise only |
+| Validation | Campaigns, control effectiveness, gaps, benign simulations, before/after comparison, assessment reports, approval-gated autonomous validation |
 
 ## Module map
 

@@ -41,7 +41,9 @@ class DatasetTests(unittest.TestCase):
             self.assertTrue(case["record"]["synthetic"])
             self.assertIn(case["label"], ("positive", "negative"))
             if case["label"] == "positive":
-                self.assertEqual(len(case["expected_rule_ids"]), 1)
+                # At least its own rule; the encoded PowerShell and
+                # cmd.exe positives also expect DET-PROC-001.
+                self.assertTrue(case["expected_rule_ids"])
             else:
                 self.assertEqual(case["expected_rule_ids"], [])
         case_ids = [case["case_id"] for case in dataset]
@@ -55,12 +57,23 @@ class DatasetTests(unittest.TestCase):
                 positives[case["technique"]] = (
                     positives.get(case["technique"], 0) + 1
                 )
-        # Built-in thresholds: 5 login failures, 10 DNS queries.
+        # Built-in thresholds: 5 login failures, 10 DNS queries,
+        # 10 HTTP requests, 10 closed-port attempts, 5 encrypted
+        # files.
         self.assertGreaterEqual(positives["T1110"], 5)
         self.assertGreaterEqual(positives["T1071.004"], 10)
+        self.assertGreaterEqual(positives["T1071.001"], 10)
+        self.assertGreaterEqual(positives["T1046"], 10)
+        self.assertGreaterEqual(positives["T1486"], 5)
+        # Every bundled technique except blind T1497.
         self.assertEqual(
             set(positives),
-            {"T1110", "T1136", "T1562", "T1071.004", "T1059", "T1071"},
+            {
+                "T1110", "T1078", "T1059", "T1059.001", "T1059.003",
+                "T1105", "T1071", "T1071.001", "T1071.004", "T1048",
+                "T1083", "T1005", "T1136", "T1543", "T1562", "T1021",
+                "T1046", "T1190", "T1204", "T1486",
+            },
         )
 
     def test_bad_arguments_rejected(self):
@@ -73,9 +86,26 @@ class DatasetTests(unittest.TestCase):
 class ValidateRulesTests(unittest.TestCase):
     def test_builtin_rules_score_perfectly_on_synthetic_dataset(self):
         run = validate_rules(copy.deepcopy(BUILTIN_RULES))
-        self.assertEqual(run["dataset_size"], 35)
+        self.assertEqual(run["dataset_size"], 110)
+        self.assertEqual(run["dataset_positives"], 70)
+        self.assertEqual(run["dataset_negatives"], 40)
+        # TP exceeds the 70 positives by 4: the PowerShell-encoded
+        # and cmd.exe positives also fire DET-PROC-001, as labelled.
+        self.assertEqual(run["totals"]["tp"], 74)
+        self.assertEqual(run["totals"]["tn"], 2126)
         self.assertEqual(run["totals"]["fp"], 0)
         self.assertEqual(run["totals"]["fn"], 0)
+        self.assertEqual(len(run["dataset_hash"]), 64)
+        int(run["dataset_hash"], 16)  # hex digest
+        self.assertEqual(len(run["per_technique"]), 20)
+        self.assertEqual(run["per_technique"]["T1059"]["tp"], 6)
+        self.assertEqual(
+            sum(m["tp"] for m in run["per_technique"].values()),
+            run["totals"]["tp"],
+        )
+        for technique, metrics in run["per_technique"].items():
+            self.assertEqual(metrics["f1"], 1.0, technique)
+            self.assertTrue(metrics["rule_ids"], technique)
         self.assertEqual(run["totals"]["precision"], 1.0)
         self.assertEqual(run["totals"]["recall"], 1.0)
         self.assertTrue(run["synthetic"])

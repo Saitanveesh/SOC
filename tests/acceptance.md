@@ -27,6 +27,8 @@ check below as passed. See [README.md](README.md).
 | T15 | Victim realism | Approved apps, synthetic users and files present |
 | T16 | Guest isolation | Host and management access restricted |
 | T17 | Image and licensing | Official media and approved license recorded |
+| T18 | Continuous validation | One validation campaign run in the lab; controls/gaps reviewed against reality; phrase-based rules checked against genuine tool wording; blind techniques recorded honestly |
+| T19 | Approval-gated autonomous validation | Registered victim + approved pack only; different-admin approval of exact scope; fresh isolation attestation; instructor runs pack steps by hand; evidence hashes reviewed; emergency stop tested before first real run |
 
 Initial targets: alert visible within 10 seconds under pilot load; restore within 5 minutes if feasible. These are unverified engineering targets.
 

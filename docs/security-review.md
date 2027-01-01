@@ -72,7 +72,7 @@ targeted tests for each finding, full automated suite.
   it. It has no path to privileged controls.
 - Physical isolation, mirror capture and snapshot restore cannot
   be proven by software; they are attested and acceptance-tested
-  in the lab (T01–T17).
+  in the lab (T01–T19).
 
 ## Independent review pass (performance/reliability cycle)
 
@@ -134,3 +134,37 @@ for authorization and execution paths:
   frames depend on audit text naming the exercise/instance, and
   100k-frame replay memory (~0.8 GB peak in benchmark) — replay by
   exercise window in the lab.
+
+## Continuous validation cycle review (2027-01-01)
+
+New endpoints (`/api/validation/*`, `/api/detection/lifecycle*`,
+`/api/autonomous/*`) were reviewed for authorization and
+execution paths:
+
+- Viewer rank or above for validation/autonomous/lifecycle
+  reads; analyst for campaigns, simulations, comparison, rule
+  registration/lifecycle actions and autonomous requests/runs;
+  admin only for autonomous approve/reject; admin or faculty
+  for emergency stop; students get 403 on all of these,
+  anonymous 401 (tested in tests/test_csv_api.py).
+- No new execution path: campaigns, controls, gaps and
+  assessments judge stored records with bounded reads;
+  simulations and rule validation run labelled synthetic
+  records in isolated temporary stores and write nothing into
+  the genuine event store in either mode.
+- Approval-gated autonomous validation refuses non-catalogue
+  tests, non-victim assets, unapproved packs, unknown
+  parameters, self-approval, expired windows and changed scope
+  (scope hash); laboratory mode refuses without a fresh
+  isolation attestation. The orchestrator executes nothing on
+  the victim; laboratory collection is read-only over genuine
+  records. Interrupted runs are marked interrupted on restart
+  and never auto-resumed. Every transition is audit-recorded.
+- Rule lifecycle: draft rules are forced disabled, approval
+  needs a clean attached validation run and an approver who is
+  neither author nor last editor, deployment preparation only
+  enables the rule and exports a hashed bundle.
+- Remaining: phrase-based rules must be re-checked against
+  genuine tool wording in the lab; control passes judge
+  recorded state, not physical controls; autonomous laboratory
+  collection has never run against genuine records.

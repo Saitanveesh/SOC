@@ -108,7 +108,7 @@ class MitreAndValidationTests(unittest.TestCase):
 
     def test_valid_rule_and_builtins_validate(self):
         self.assertEqual(validate_rule(rule()), [])
-        self.assertGreaterEqual(len(BUILTIN_RULES), 6)
+        self.assertEqual(len(BUILTIN_RULES), 20)
         for builtin in BUILTIN_RULES:
             self.assertEqual(validate_rule(builtin), [], builtin["rule_id"])
 
@@ -194,9 +194,9 @@ class RuleCrudTests(DetectionTestCase):
         techniques = {
             r["mitre_technique"] for r in self.engine.list_rules()
         }
-        self.assertTrue(
-            {"T1110", "T1136", "T1562", "T1071.004", "T1059"} <= techniques
-        )
+        # Every bundled technique except T1497, which stays blind:
+        # no normalized telemetry plausibly reports it.
+        self.assertEqual(techniques, set(MITRE_TECHNIQUES) - {"T1497"})
 
     def test_export_import_round_trip_and_replace(self):
         self.engine.seed_builtin_rules()

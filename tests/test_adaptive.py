@@ -303,7 +303,7 @@ class EvaluateRemediationTests(unittest.TestCase):
         self.assertEqual(
             result["posture"]["components"]["telemetry"]["delta"], 35.0
         )
-        self.assertEqual(len(result["coverage"]["gained"]), 6)
+        self.assertEqual(len(result["coverage"]["gained"]), 20)
         self.assertEqual(result["coverage"]["lost"], [])
 
     def test_unknown_when_no_comparable_data(self):

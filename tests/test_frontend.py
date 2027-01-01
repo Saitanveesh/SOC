@@ -1,7 +1,7 @@
 """Static checks for the web console. No backend imports, no network.
 
 These tests read web/index.html, web/app.js and web/styles.css as text and
-pin the contract: twenty-six pages, API routes referenced, XSS escaping,
+pin the contract: twenty-seven pages, API routes referenced, XSS escaping,
 no external assets, no gradient/decorative CSS, demo/mock labelling.
 """
 
@@ -18,7 +18,7 @@ NAV_PAGES = [
     "AI Analysis", "Reports", "System Health", "Settings",
     "Detection", "Forensics", "Threat Intel", "Topology", "SOAR",
     "Faculty", "Digital Twin", "Reconstruction", "Coverage",
-    "Posture", "Adaptive Defense", "Replay",
+    "Posture", "Adaptive Defense", "Replay", "Validation",
 ]
 
 API_ROUTES = [
@@ -40,6 +40,10 @@ API_ROUTES = [
     "/api/coverage", "/api/detection/validate",
     "/api/detection/validation-runs", "/api/posture",
     "/api/adaptive/recommendations", "/api/replay",
+    "/api/validation/campaigns", "/api/validation/controls",
+    "/api/validation/gaps", "/api/validation/simulations",
+    "/api/validation/assessment", "/api/detection/lifecycle",
+    "/api/autonomous/catalogue", "/api/autonomous/requests",
     "/api/replay/annotations",
     # action sub-routes (some built as "/" + verb in runAction)
     '"/" + verb', '"vm-start"', '"vm-stop"', '"vm-snapshot"', '"vm-restore"',
@@ -62,10 +66,10 @@ class FrontendFilesTest(unittest.TestCase):
         self.assertIn('href="styles.css"', self.html)
         self.assertIn('src="app.js"', self.html)
 
-    def test_twentysix_nav_pages(self):
+    def test_twentyseven_nav_pages(self):
         nav = re.findall(r'data-page="([a-z]+)"', self.html)
-        self.assertEqual(len(nav), 26, nav)
-        self.assertEqual(len(set(nav)), 26)
+        self.assertEqual(len(nav), 27, nav)
+        self.assertEqual(len(set(nav)), 27)
         for title in NAV_PAGES:
             self.assertIn(title, self.html)
             self.assertIn(title, self.js)  # PAGES map keeps titles in sync

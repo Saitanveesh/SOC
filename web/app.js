@@ -13,6 +13,7 @@ const PAGES = {
   twin: "Digital Twin", reconstruction: "Reconstruction",
   coverage: "Coverage", posture: "Posture",
   adaptive: "Adaptive Defense", replay: "Replay",
+  validation: "Validation",
   faculty: "Faculty", ai: "AI Analysis", reports: "Reports",
   health: "System Health", settings: "Settings",
 };
@@ -162,6 +163,14 @@ function showApp() {
   const student = currentUser && currentUser.role === "student";
   document.querySelectorAll("#main-nav a").forEach((a) => {
     a.hidden = student && !STUDENT_PAGES.includes(a.dataset.page);
+  });
+  document.querySelectorAll("#main-nav .nav-group").forEach((g) => {
+    let el = g.nextElementSibling, anyVisible = false;
+    while (el && !el.classList.contains("nav-group")) {
+      if (el.tagName === "A" && !el.hidden) anyVisible = true;
+      el = el.nextElementSibling;
+    }
+    g.hidden = !anyVisible;
   });
   document.getElementById("user-box").innerHTML =
     "<div>" + esc(currentUser.username) + '</div><div class="role">' + esc(currentUser.role || "") + "</div>";
@@ -717,8 +726,9 @@ async function pageSettings() {
 
 
 async function pageDetection() {
-  const [rules, mitre] = await Promise.all([
-    get("/api/detection/rules").then(items), get("/api/detection/mitre").then(items)]);
+  const [rules, mitre, lifecycle] = await Promise.all([
+    get("/api/detection/rules").then(items), get("/api/detection/mitre").then(items),
+    get("/api/detection/lifecycle").then(items).catch(() => [])]);
   const form = '<div class="panel"><h3>Evaluate rules over stored events</h3>' +
     '<form class="inline" id="detect-eval-form">' +
     '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
@@ -737,6 +747,19 @@ async function pageDetection() {
     ["rule_id", "title", "severity", "mitre_technique", "enabled", "version"],
     (r) => actionBtn("rule-delete", r.rule_id, "Delete"),
     "No detection rules yet.")) +
+    section("Rule lifecycle", table(lifecycle,
+      ["rule_id", "state", "author", "approved_by", "version",
+       "deployed_version", "enabled"],
+      (r) => actionBtn("lifecycle-validate", r.rule_id, "Validate") +
+             actionBtn("lifecycle-approve", r.rule_id, "Approve") +
+             actionBtn("lifecycle-prepare", r.rule_id, "Deploy") +
+             actionBtn("lifecycle-rollback", r.rule_id, "Rollback") +
+             actionBtn("lifecycle-retire", r.rule_id, "Retire"),
+      "No lifecycle records yet.")) +
+    note("Draft rules are disabled. Validation needs a clean " +
+      "labelled run; approval needs a different person than the " +
+      "author; deployment preparation enables the rule and " +
+      "produces an offline bundle.") +
     section("MITRE ATT&CK mapping (bundled subset)", table(mitre,
       ["technique_id", "tactic", "name"], null, "No mapping returned.")));
   document.getElementById("detect-eval-form").addEventListener("submit", async (e) => {
@@ -1183,6 +1206,7 @@ async function pageCoverage() {
     rules: (row.configured_rules || []).join(", "),
     validated_by: row.validated_by,
     missing: (row.missing_telemetry || []).join(", "),
+    gap_reason: row.gap_reason,
   }));
   const form = '<div class="panel"><h3>Detection rule validation</h3>' +
     '<form class="inline" id="validate-form">' +
@@ -1206,7 +1230,8 @@ async function pageCoverage() {
     })) +
     section("MITRE ATT&CK coverage matrix", table(matrix,
       ["technique", "tactic", "name", "status", "rules",
-       "validated_by", "missing"], null, "No coverage data.")) +
+       "validated_by", "missing", "gap_reason"], null,
+      "No coverage data.")) +
     section("Endpoint monitoring coverage",
       table(coverage.endpoint_coverage || [],
         ["asset_id", "role", "agent_status", "provenance", "last_seen"],
@@ -1439,6 +1464,231 @@ async function pageReplay() {
 }
 
 
+let validationBeforeState = null;
+async function pageValidation() {
+  const [campaignData, controls, gaps, simulations] = await Promise.all([
+    get("/api/validation/campaigns"),
+    get("/api/validation/controls"),
+    get("/api/validation/gaps"),
+    get("/api/validation/simulations").then(items)]);
+  const campaigns = items(campaignData);
+  const checkIds = Object.keys(campaignData.checks || {});
+  const csum = controls.summary || {}, gsum = gaps.summary || {};
+  let html = note("Continuous security validation. Campaigns and " +
+    "simulations use labelled synthetic records in isolated stores; " +
+    "a pass is not real-world proof. Controls and gaps judge stored " +
+    "state only; unknown is never counted as a pass. Source: " +
+    fmtVal(controls.generated_at) + " · mode " + fmtVal(controls.mode));
+  html += section("Control effectiveness", kvTable({
+    pass: csum.pass, fail: csum.fail, unknown: csum.unknown,
+    total: csum.total, effectiveness_percent: csum.effectiveness_percent,
+    gaps_total: gsum.total,
+    gaps_by_severity: JSON.stringify(gsum.by_severity || {}),
+  }));
+  const campaignForm = '<div class="panel"><h3>Create campaign</h3>' +
+    '<form class="inline" id="campaign-form">' +
+    '<label>Name <input name="name" required></label>' +
+    '<label>Checks (comma-separated) <input name="checks" size="42" value="' +
+    esc(checkIds.join(",")) + '"></label>' +
+    '<label>Simulations (comma-separated) <input name="simulations" size="30" ' +
+    'placeholder="BAS-T1110,BAS-T1136"></label>' +
+    '<label>Interval minutes <input name="schedule_interval_minutes" ' +
+    'type="number" min="1" placeholder="manual"></label>' +
+    '<button class="btn primary" type="submit">Create campaign</button>' +
+    '<button class="btn" type="button" id="run-due-btn">Run due campaigns</button>' +
+    '</form><div id="campaign-result"></div></div>';
+  html += campaignForm + section("Validation campaigns", table(campaigns,
+    ["id", "name", "instance_id", "exercise_id",
+     "schedule_interval_minutes", "next_run_at", "last_run_at",
+     "created_by"],
+    (r) => actionBtn("campaign-run", r.id, "Run") +
+           actionBtn("campaign-history", r.id, "History"),
+    "No campaigns yet. Create one above."));
+  const controlRows = (controls.checks || []).map((c) => ({
+    check_id: c.check_id, category: c.category, status: c.status,
+    expected: c.expected, observed: c.observed,
+    evidence: (c.evidence || []).join("; "),
+    provenance: c.provenance,
+  }));
+  html += '<div class="panel"><h3>Filter controls</h3>' +
+    '<form class="inline" id="controls-filter">' +
+    '<label>Search <input name="q" placeholder="check, category, evidence"></label>' +
+    '<label>Status <select name="status">' +
+    options(["", "pass", "fail", "unknown"]) + "</select></label>" +
+    '<button class="btn" type="submit">Filter</button></form></div>' +
+    section("Security controls", '<div id="controls-table">' +
+      table(controlRows,
+        ["check_id", "category", "status", "expected", "observed",
+         "evidence", "provenance"], null,
+        "No control checks returned.") + "</div>");
+  html += section("Detection gaps", table(gaps.gaps || [],
+    ["gap_id", "category", "severity", "title", "detail",
+     "recommendation"], null,
+    "No gaps from supplied inputs. Absent input is unknown, not healthy."));
+  html += section("Benign simulations (isolated, synthetic)",
+    table(simulations,
+      ["simulation_id", "title", "technique", "exercise_pack_id",
+       "expected_rule_ids", "record_count"],
+      (r) => actionBtn("simulation-run", r.simulation_id, "Run"),
+      "No simulations in the catalogue.") +
+    '<div id="simulation-result"></div>');
+  html += '<div class="panel"><h3>Before / after comparison</h3>' +
+    '<form class="inline" id="compare-form">' +
+    '<button class="btn" type="button" id="capture-before-btn">' +
+    "Capture current state as before</button>" +
+    '<button class="btn primary" type="submit">Compare with current state</button>' +
+    '</form><div id="compare-result"></div></div>';
+  html += '<div class="panel"><h3>Assessment report</h3>' +
+    '<form class="inline" id="assessment-form">' +
+    '<label>Scope <select name="scope">' +
+    options(["range", "exercise", "asset"]) + "</select></label>" +
+    '<label>Asset ID <input name="asset_id"></label>' +
+    '<label>Exercise ID <input name="exercise_id"></label>' +
+    '<button class="btn primary" type="submit">Generate assessment</button>' +
+    '</form><div id="assessment-result"></div></div>';
+  html += '<div id="autonomous-section"></div>';
+  content(html);
+  renderAutonomousSection();
+  document.getElementById("campaign-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      const body = formData(e.target);
+      body.checks = String(body.checks || "").split(",")
+        .map((s) => s.trim()).filter(Boolean);
+      body.simulations = String(body.simulations || "").split(",")
+        .map((s) => s.trim()).filter(Boolean);
+      if (body.schedule_interval_minutes)
+        body.schedule_interval_minutes =
+          Number(body.schedule_interval_minutes);
+      try {
+        await post("/api/validation/campaigns", body);
+        flash("Campaign created."); navigate("validation");
+      } catch (err) { flash(err.message, true); }
+    });
+  document.getElementById("run-due-btn").addEventListener("click",
+    async () => {
+      try {
+        const r = await post("/api/validation/campaigns/run-due", {});
+        document.getElementById("campaign-result").innerHTML =
+          kvTable({ due: r.due, runs: (r.runs || []).length });
+        flash("Due campaigns run.");
+      } catch (err) { flash(err.message, true); }
+    });
+  document.getElementById("controls-filter").addEventListener("submit",
+    (e) => {
+      e.preventDefault();
+      const body = formData(e.target);
+      const q = String(body.q || "").toLowerCase();
+      const rows = controlRows.filter((r) =>
+        (!body.status || r.status === body.status) &&
+        (!q || JSON.stringify(r).toLowerCase().includes(q)));
+      document.getElementById("controls-table").innerHTML = table(rows,
+        ["check_id", "category", "status", "expected", "observed",
+         "evidence", "provenance"], null,
+        "No controls match the filter.");
+    });
+  document.getElementById("capture-before-btn").addEventListener("click",
+    async () => {
+      try {
+        validationBeforeState = await get("/api/validation/state");
+        flash("Before state captured.");
+      } catch (err) { flash(err.message, true); }
+    });
+  document.getElementById("compare-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      if (!validationBeforeState) {
+        flash("Capture the before state first.", true); return;
+      }
+      try {
+        const after = await get("/api/validation/state");
+        const r = await post("/api/validation/compare",
+          { before: validationBeforeState, after: after });
+        document.getElementById("compare-result").innerHTML =
+          '<div class="panel"><pre class="report">' +
+          esc(JSON.stringify(r, null, 1)) + "</pre></div>";
+      } catch (err) { flash(err.message, true); }
+    });
+  document.getElementById("assessment-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      const body = formData(e.target);
+      const params = new URLSearchParams(body).toString();
+      try {
+        const r = await get("/api/validation/assessment?" + params);
+        const blob = new Blob([r.markdown || ""],
+          { type: "text/markdown" });
+        const url = URL.createObjectURL(blob);
+        document.getElementById("assessment-result").innerHTML =
+          '<p><a class="btn" href="' + esc(url) +
+          '" download="assessment.md">Download Markdown</a></p>' +
+          '<div class="panel"><pre class="report">' +
+          esc(r.markdown || JSON.stringify(r, null, 1)) +
+          "</pre></div>";
+      } catch (err) { flash(err.message, true); }
+    });
+}
+
+async function renderAutonomousSection() {
+  const box = document.getElementById("autonomous-section");
+  if (!box) return;
+  let catalogue, requests;
+  try {
+    [catalogue, requests] = await Promise.all([
+      get("/api/autonomous/catalogue").then(items),
+      get("/api/autonomous/requests").then(items)]);
+  } catch (e) {
+    box.innerHTML = section("Approval-gated autonomous validation",
+      '<div class="empty">Unavailable: ' + esc(e.message) + "</div>");
+    return;
+  }
+  const form = '<div class="panel"><h3>Request validation run</h3>' +
+    '<form class="inline" id="autonomous-form">' +
+    '<label>Test IDs (comma-separated) <input name="test_ids" size="34" ' +
+    'required placeholder="BAS-T1110"></label>' +
+    '<label>Victim asset ID <input name="victim_asset_id" required></label>' +
+    '<label>Exercise ID <input name="exercise_id" required></label>' +
+    '<label>Window start <input name="window_start" required ' +
+    'placeholder="2027-01-02T09:00:00+00:00"></label>' +
+    '<label>Window end <input name="window_end" required ' +
+    'placeholder="2027-01-02T11:00:00+00:00"></label>' +
+    '<button class="btn primary" type="submit">Submit request</button>' +
+    "</form>" +
+    note("Approval-gated autonomous validation of predefined " +
+      "non-destructive tests. An administrator who is not the " +
+      "requester must approve the exact tests, victim, exercise " +
+      "and window. The orchestrator executes nothing on the " +
+      "victim; in the lab the instructor runs pack steps and the " +
+      "orchestrator collects and analyses genuine records.") +
+    '<div id="autonomous-result"></div></div>';
+  box.innerHTML = section("Approval-gated autonomous validation", form) +
+    section("Approved test catalogue", table(catalogue,
+      ["test_id", "title", "technique", "exercise_pack_id",
+       "expected_rule_ids", "timeout_seconds", "max_events"],
+      null, "No approved tests in the catalogue.")) +
+    section("Validation requests", table(requests,
+      ["id", "status", "requested_by", "victim_asset_id",
+       "exercise_id", "window_start", "window_end"],
+      (r) => actionBtn("autonomous-approve", r.id, "Approve") +
+             actionBtn("autonomous-reject", r.id, "Reject") +
+             actionBtn("autonomous-run", r.id, "Run") +
+             actionBtn("autonomous-stop", r.id, "Emergency stop") +
+             actionBtn("autonomous-report", r.id, "Report"),
+      "No validation requests yet."));
+  document.getElementById("autonomous-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      const body = formData(e.target);
+      body.test_ids = String(body.test_ids || "").split(",")
+        .map((s) => s.trim()).filter(Boolean);
+      try {
+        await post("/api/autonomous/requests", body);
+        flash("Validation request submitted for approval.");
+        navigate("validation");
+      } catch (err) { flash(err.message, true); }
+    });
+}
+
 const RENDER = {
   overview: pageOverview, assets: pageAssets, vms: pageVms, network: pageNetwork,
   events: pageEvents, alerts: pageAlerts, incidents: pageIncidents,
@@ -1449,6 +1699,7 @@ const RENDER = {
   twin: pageTwin, reconstruction: pageReconstruction,
   coverage: pageCoverage, posture: pagePosture,
   adaptive: pageAdaptive, replay: pageReplay,
+  validation: pageValidation,
 };
 
 /* ---------- row actions (event delegation) ---------- */
@@ -1571,6 +1822,78 @@ async function runAction(action, id) {
         {});
       flash("Post-remediation evaluation recorded.");
       return navigate("adaptive");
+    case "campaign-run": {
+      const r = await post("/api/validation/campaigns/" + enc + "/run",
+        {});
+      const box = document.getElementById("campaign-result");
+      if (box) box.innerHTML = kvTable({
+        run_id: r.id, status: r.status, cached: r.cached,
+        outcome: r.outcome || (r.result && r.result.outcome),
+        failures: JSON.stringify(
+          (r.result && r.result.failures) || []) });
+      flash("Campaign run recorded."); return;
+    }
+    case "campaign-history": {
+      const runs = items(await get(
+        "/api/validation/campaigns/" + enc + "/runs"));
+      const box = document.getElementById("campaign-result");
+      if (box) box.innerHTML = section("Run history", table(runs,
+        ["id", "status", "outcome", "started_at", "finished_at",
+         "cached"], null, "No runs yet for this campaign."));
+      return;
+    }
+    case "simulation-run": {
+      const r = await post("/api/validation/simulations/run",
+        { simulation_id: id });
+      const box = document.getElementById("simulation-result");
+      if (box) box.innerHTML = kvTable({
+        simulation_id: r.simulation_id, status: r.status,
+        expected: JSON.stringify(r.expected_rule_ids || r.expected || []),
+        generated: JSON.stringify(
+          r.generated_rule_ids || r.generated_alerts || []),
+        missed: JSON.stringify(r.missed || []),
+        latency_ms: r.latency_ms, synthetic: r.synthetic });
+      flash("Simulation complete (isolated, synthetic)."); return;
+    }
+    case "autonomous-approve": case "autonomous-reject": {
+      const verb = action.slice("autonomous-".length);
+      await post("/api/autonomous/requests/" + enc + "/" + verb, {});
+      flash("Request " + verb + " recorded.");
+      return navigate("validation");
+    }
+    case "autonomous-run": {
+      const r = await post("/api/autonomous/requests/" + enc + "/run",
+        {});
+      const box = document.getElementById("autonomous-result");
+      if (box) box.innerHTML = kvTable({
+        status: r.status, outcome: r.outcome,
+        detail: JSON.stringify(r).slice(0, 800) });
+      flash("Autonomous validation run recorded."); return;
+    }
+    case "autonomous-stop": {
+      if (!confirm("Emergency stop validation request " + id + "?"))
+        return;
+      await post("/api/autonomous/requests/" + enc + "/stop", {});
+      flash("Emergency stop recorded.");
+      return navigate("validation");
+    }
+    case "autonomous-report": {
+      const r = await get("/api/autonomous/requests/" + enc +
+        "/report");
+      const box = document.getElementById("autonomous-result");
+      if (box) box.innerHTML = '<div class="panel"><pre class="report">' +
+        esc(r.markdown || JSON.stringify(r, null, 1)) + "</pre></div>";
+      return;
+    }
+    case "lifecycle-validate": case "lifecycle-approve":
+    case "lifecycle-prepare": case "lifecycle-rollback":
+    case "lifecycle-retire": {
+      const verb = action === "lifecycle-prepare"
+        ? "prepare-deployment" : action.slice("lifecycle-".length);
+      await post("/api/detection/lifecycle/" + enc + "/" + verb, {});
+      flash("Rule lifecycle " + verb + " recorded.");
+      return navigate("detection");
+    }
     default: flash("Unknown action: " + action, true);
   }
 }
