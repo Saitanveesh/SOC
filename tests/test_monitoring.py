@@ -96,6 +96,20 @@ class RecordValidationTests(unittest.TestCase):
         errors = validate_record(alert)
         self.assertTrue(any("evidence_event_ids" in e for e in errors))
 
+    def test_wrong_field_types(self):
+        event = endpoint_event(event_id=123, summary=["wrong"], synthetic="true")
+        errors = validate_record(event)
+        for field in ("event_id", "summary", "synthetic"):
+            self.assertTrue(any(e.startswith(field + ":") for e in errors))
+
+    def test_timestamp_requires_time_zone(self):
+        self.assertTrue(validate_record(endpoint_event(timestamp="2026-01-01T10:00:00")))
+
+    def test_non_text_field_name(self):
+        event = endpoint_event()
+        event[4] = "wrong"
+        self.assertTrue(validate_record(event))
+
     def test_non_object_record(self):
         self.assertTrue(validate_record("not a record"))
 
@@ -119,6 +133,18 @@ class MockAdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.submit(endpoint_event(severity="scary"))
         self.assertEqual(adapter.records(), [])
+
+    def test_nested_evidence_is_not_mutable_through_copies(self):
+        adapter = InMemoryMonitorAdapter()
+        alert = next(
+            record for record in load_synthetic_samples(SAMPLES)
+            if record["kind"] == "security_alert"
+        )
+        original = list(alert["evidence_event_ids"])
+        adapter.submit(alert)
+        alert["evidence_event_ids"].clear()
+        adapter.records()[0]["evidence_event_ids"].append("fake")
+        self.assertEqual(adapter.records()[0]["evidence_event_ids"], original)
 
     def test_returned_records_are_copies(self):
         adapter = InMemoryMonitorAdapter()
