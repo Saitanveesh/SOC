@@ -51,8 +51,8 @@ targeted tests for each finding, full automated suite.
   required when security.mfa_required_roles is configured, and a
   confirmed enrolment always requires a code. TOTP secrets live in
   the local database, protected by file permissions (0600) and host
-  security. A code can be replayed inside its short validity
-  window; this is accepted for the isolated lab and recorded here.
+  security. Replay inside the validity window is now refused:
+  each accepted TOTP counter is recorded and cannot be reused.
 - Sessions have idle (30 min) and absolute (12 h) timeouts,
   revocation and listing; the cookie gains Secure under TLS.
 - Authorization matrix tests cover admin/analyst/viewer/faculty/
@@ -73,3 +73,32 @@ targeted tests for each finding, full automated suite.
 - Physical isolation, mirror capture and snapshot restore cannot
   be proven by software; they are attested and acceptance-tested
   in the lab (T01–T17).
+
+## Independent review pass (performance/reliability cycle)
+
+Separate review of authentication, authorization, APIs and the
+Proxmox/Wazuh adapters, with probe tests
+(`tests/test_security_review_perf.py`). Fixed:
+
+- TOTP replay inside the validity window (recorded counters).
+- SOAR approval could be forged by typing an approver name into
+  the request body; the approver is now the signed-in caller.
+- Adapter SSRF guard accepted documentation/reserved address
+  space; only explicit lab ranges are allowed now.
+- Security headers added (CSP, nosniff, referrer policy);
+  404 responses no longer reflect the requested path.
+- Configured session idle/absolute timeouts are now honoured.
+- Deleting a user also deletes their MFA enrolment, so a
+  recreated username cannot inherit the old secret.
+- TLS preflight actually loads the certificate/key pair.
+- Deployment verify script no longer uses `eval` or sources env
+  files; checksum manifest verification rejects unsafe paths and
+  malformed lines; backup uses the WAL-safe snapshot path.
+
+Remaining, accepted or lab-owned: PBKDF2 iteration count below
+current OWASP guidance (raise with a password rehash migration),
+login throttle is per-username and in-process, faculty rank equals
+analyst rank (confirm intended), TOTP secret storage relies on
+host/file permissions, backups are unencrypted (store offline,
+access-controlled), and all adapter behaviour still needs real
+lab verification.

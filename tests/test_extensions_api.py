@@ -181,15 +181,16 @@ class ExtensionsApiTests(unittest.TestCase):
                 break
             step = current.get("current_step") or {}
             if step.get("approval_required"):
-                status, body = analyst.call(
-                    "POST", f"/api/soar/runs/{run_id}/advance",
-                    {"note": "done by hand", "approved_by": "analyst",
-                     "approved_by_role": "admin"})
-                self.assertEqual(status, 400, body)
+                # Approver is the signed-in caller: the requester
+                # cannot approve, even by naming someone else.
                 status, body = analyst.call(
                     "POST", f"/api/soar/runs/{run_id}/advance",
                     {"note": "done by hand", "approved_by": "admin",
                      "approved_by_role": "admin"})
+                self.assertEqual(status, 400, body)
+                status, body = self.clients["admin"].call(
+                    "POST", f"/api/soar/runs/{run_id}/advance",
+                    {"note": "approved and done by hand"})
             else:
                 status, body = analyst.call(
                     "POST", f"/api/soar/runs/{run_id}/advance",

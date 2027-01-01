@@ -15,14 +15,48 @@ evidence event IDs, so running correlation again over the same
 records produces the same alerts and the event store counts them
 as duplicates instead of storing them twice. Correlation alerts
 themselves are never used as evidence for further correlation.
+
+Performance: timestamps are parsed once per record, records are
+grouped by (instance, exercise[, user]) and each group is sorted
+once; window membership is then a bisect over the group's parsed
+times instead of a pairwise scan with per-pair parsing. The sort
+key and evidence selection are exactly the historical ones
+(timestamp text, then record ID; first three/five in that order),
+so alert identities are unchanged. When a group's timestamp text
+order disagrees with parsed-time order (mixed UTC offsets), the
+group falls back to the original scan over cached parsed times,
+which preserves the historical semantics bit for bit.
+
+One deliberate semantics change: an ingest "alert companion" pair
+(a network_event plus the security_alert the parser raised for the
+same occurrence, e.g. a Suricata alert) used to correlate twice --
+once per record -- and count twice toward escalation. When the
+security_alert's evidence points at the network_event and both
+share source, source_event_id, severity, timestamp, instance and
+exercise, only the security_alert is used as correlation evidence.
+Sharing a source_event_id alone (a Suricata signature ID repeats
+across distinct alerts) never dedupes anything.
+
+Incremental runs (``run_correlation_incremental``) process only
+records imported after a stored rowid watermark, plus a lookback
+overlap (15 minutes by default, wider than every rule window) so a
+new record can complete a window with slightly older ones. The
+watermark advances only after the alerts are stored. Two honest
+limits: the auth rule's greedy window consumption can in principle
+depend on failures older than the lookback (a chain of consumed
+windows), and a backfilled record timestamped far in the past
+widens the overlap fetch. ``run_correlation`` remains the explicit
+full reprocess that reconciles either case; alert dedupe makes it
+safe to run at any time.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from .monitoring import validate_record
 
@@ -39,6 +73,7 @@ _AUTH_FAILURE_MARKERS = (
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _AUTH_WINDOW = timedelta(minutes=10)
 _NETWORK_WINDOW = timedelta(minutes=5)
+DEFAULT_LOOKBACK_MINUTES = 15
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -84,6 +119,79 @@ def _is_network_alert(record: dict) -> bool:
     ) in ("suricata", "zeek")
 
 
+class _Prepared(NamedTuple):
+    """A usable record with its timestamp parsed exactly once."""
+
+    record: dict
+    moment: datetime
+    record_id: str
+
+    @property
+    def sort_key(self) -> tuple:
+        # Historical ordering: timestamp text, then record ID.
+        return (self.record["timestamp"], self.record_id)
+
+
+def _drop_companions(prepared: list[_Prepared]) -> list[_Prepared]:
+    """Drop the network_event half of an alert-companion pair.
+
+    See the module docstring: the security_alert must point at the
+    event through evidence_event_ids and agree on source,
+    source_event_id, severity, timestamp, instance and exercise.
+    """
+    by_id: dict[str, _Prepared] = {}
+    for item in prepared:
+        by_id.setdefault(item.record_id, item)
+    dropped: set[int] = set()
+    for item in prepared:
+        record = item.record
+        if record.get("kind") != "security_alert":
+            continue
+        if not _is_network_alert(record):
+            continue
+        evidence = record.get("evidence_event_ids")
+        if not isinstance(evidence, list):
+            continue
+        for evidence_id in evidence:
+            target = by_id.get(str(evidence_id))
+            if target is None or target is item:
+                continue
+            other = target.record
+            if (
+                other.get("kind") == "network_event"
+                and _is_network_alert(other)
+                and other.get("instance_id") == record.get("instance_id")
+                and other.get("exercise_id") == record.get("exercise_id")
+                and other.get("source") == record.get("source")
+                and record.get("source_event_id")
+                and other.get("source_event_id")
+                == record.get("source_event_id")
+                and other.get("severity") == record.get("severity")
+                and target.moment == item.moment
+            ):
+                dropped.add(id(target))
+    if not dropped:
+        return prepared
+    return [item for item in prepared if id(item) not in dropped]
+
+
+def _prepare(records: list[dict]) -> list[_Prepared]:
+    usable: list[_Prepared] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        record_id = _record_id(record)
+        if not record_id:
+            continue
+        if not record.get("instance_id") or not record.get("exercise_id"):
+            continue
+        moment = _parse_time(record.get("timestamp"))
+        if moment is None or _is_correlation_alert(record):
+            continue
+        usable.append(_Prepared(record, moment, record_id))
+    return _drop_companions(usable)
+
+
 def _make_alert(
     *,
     rule: str,
@@ -125,37 +233,52 @@ def _make_alert(
     return alert
 
 
-def _auth_failure_alerts(records: list[dict]) -> list[dict]:
-    groups: dict[tuple, list[dict]] = {}
-    for record in records:
+def _sorted_group(items: list[_Prepared]) -> tuple[list[_Prepared], list, bool]:
+    ordered = sorted(items, key=lambda item: item.sort_key)
+    times = [item.moment for item in ordered]
+    monotonic = all(
+        times[index] <= times[index + 1] for index in range(len(times) - 1)
+    )
+    return ordered, times, monotonic
+
+
+def _auth_failure_alerts(prepared: list[_Prepared]) -> list[dict]:
+    groups: dict[tuple, list[_Prepared]] = {}
+    for item in prepared:
+        record = item.record
         if not _is_auth_failure(record):
             continue
         user = str(record.get("user") or "").strip() or (
             f"role:{record.get('role') or 'unknown'}"
         )
         key = (record.get("instance_id"), record.get("exercise_id"), user)
-        groups.setdefault(key, []).append(record)
+        groups.setdefault(key, []).append(item)
     alerts = []
     for (instance_id, exercise_id, user), failures in sorted(
         groups.items(), key=lambda item: str(item[0])
     ):
-        ordered = sorted(
-            failures, key=lambda r: (r["timestamp"], _record_id(r))
-        )
+        ordered, times, monotonic = _sorted_group(failures)
         index = 0
         while index < len(ordered):
-            start = _parse_time(ordered[index]["timestamp"])
-            window = [
-                record
-                for record in ordered[index:]
-                if start is not None
-                and _parse_time(record["timestamp"]) is not None
-                and _parse_time(record["timestamp"]) - start <= _AUTH_WINDOW
-            ]
+            start = times[index]
+            if monotonic:
+                end = bisect_right(times, start + _AUTH_WINDOW, lo=index)
+                window = ordered[index:end]
+                consumed = end - index
+            else:
+                # Timestamp text order != time order (mixed offsets):
+                # reproduce the historical scan exactly, over the
+                # cached parsed times.
+                window = [
+                    item
+                    for item in ordered[index:]
+                    if item.moment - start <= _AUTH_WINDOW
+                ]
+                consumed = len(window)
             if len(window) >= 3:
                 # Evidence is the first three failures: stable if a
                 # fourth failure is imported into the same window.
-                evidence = window[:3]
+                evidence = [item.record for item in window[:3]]
                 display_user = (
                     user if not user.startswith("role:")
                     else "an unnamed account"
@@ -171,43 +294,61 @@ def _auth_failure_alerts(records: list[dict]) -> list[dict]:
                         evidence=evidence,
                     )
                 )
-                index += len(window)
+                index += consumed
             else:
                 index += 1
     return alerts
 
 
-def _network_endpoint_alerts(records: list[dict]) -> list[dict]:
-    endpoints = [
-        record for record in records if record.get("kind") == "endpoint_event"
-    ]
+def _network_endpoint_alerts(prepared: list[_Prepared]) -> list[dict]:
+    endpoint_groups: dict[tuple, tuple[list[_Prepared], list, bool]] = {}
+    grouped: dict[tuple, list[_Prepared]] = {}
+    for item in prepared:
+        if item.record.get("kind") == "endpoint_event":
+            key = (
+                item.record.get("instance_id"),
+                item.record.get("exercise_id"),
+            )
+            grouped.setdefault(key, []).append(item)
+    for key, items in grouped.items():
+        endpoint_groups[key] = _sorted_group(items)
     alerts = []
     network_alerts = sorted(
-        (r for r in records if _is_network_alert(r)),
-        key=lambda r: (r["timestamp"], _record_id(r)),
+        (item for item in prepared if _is_network_alert(item.record)),
+        key=lambda item: item.sort_key,
     )
     for network in network_alerts:
-        network_time = _parse_time(network["timestamp"])
-        if network_time is None:
+        key = (
+            network.record.get("instance_id"),
+            network.record.get("exercise_id"),
+        )
+        group = endpoint_groups.get(key)
+        if group is None:
             continue
-        matches = []
-        for endpoint in endpoints:
+        ordered, times, monotonic = group
+        match: _Prepared | None = None
+        if monotonic:
+            # First endpoint in historical (timestamp text, ID)
+            # order inside the +/-5 minute window.
+            position = bisect_left(
+                times, network.moment - _NETWORK_WINDOW
+            )
             if (
-                endpoint.get("instance_id") != network.get("instance_id")
-                or endpoint.get("exercise_id") != network.get("exercise_id")
+                position < len(ordered)
+                and times[position] <= network.moment + _NETWORK_WINDOW
             ):
-                continue
-            endpoint_time = _parse_time(endpoint["timestamp"])
-            if endpoint_time is None:
-                continue
-            if abs(endpoint_time - network_time) <= _NETWORK_WINDOW:
-                matches.append(endpoint)
-        if not matches:
+                match = ordered[position]
+        else:
+            for endpoint in ordered:
+                if abs(endpoint.moment - network.moment) <= _NETWORK_WINDOW:
+                    match = endpoint
+                    break
+        if match is None:
             continue
-        matches.sort(key=lambda r: (r["timestamp"], _record_id(r)))
+        severity_value = network.record["severity"]
         severity = (
-            network["severity"]
-            if _SEVERITY_RANK.get(network["severity"], 0) >= 3
+            severity_value
+            if _SEVERITY_RANK.get(severity_value, 0) >= 3
             else "medium"
         )
         alerts.append(
@@ -218,25 +359,26 @@ def _network_endpoint_alerts(records: list[dict]) -> list[dict]:
                     "in the same exercise (within 5 minutes)"
                 ),
                 severity=severity,
-                evidence=[network, matches[0]],
+                evidence=[network.record, match.record],
             )
         )
     return alerts
 
 
-def _escalation_alerts(records: list[dict]) -> list[dict]:
-    groups: dict[tuple, list[dict]] = {}
-    for record in records:
-        if _SEVERITY_RANK.get(str(record.get("severity")), 0) >= 3:
-            key = (record.get("instance_id"), record.get("exercise_id"))
-            groups.setdefault(key, []).append(record)
+def _escalation_alerts(prepared: list[_Prepared]) -> list[dict]:
+    groups: dict[tuple, list[_Prepared]] = {}
+    for item in prepared:
+        if _SEVERITY_RANK.get(str(item.record.get("severity")), 0) >= 3:
+            key = (
+                item.record.get("instance_id"),
+                item.record.get("exercise_id"),
+            )
+            groups.setdefault(key, []).append(item)
     alerts = []
     for key, serious in sorted(groups.items(), key=lambda item: str(item[0])):
         if len(serious) < 5:
             continue
-        ordered = sorted(
-            serious, key=lambda r: (r["timestamp"], _record_id(r))
-        )
+        ordered = sorted(serious, key=lambda item: item.sort_key)
         alerts.append(
             _make_alert(
                 rule="escalation",
@@ -247,10 +389,26 @@ def _escalation_alerts(records: list[dict]) -> list[dict]:
                 severity="critical",
                 # First five only, so later imports do not change
                 # this alert's identity.
-                evidence=ordered[:5],
+                evidence=[item.record for item in ordered[:5]],
             )
         )
     return alerts
+
+
+def _correlate_prepared(
+    prepared: list[_Prepared],
+    escalation_prepared: list[_Prepared] | None = None,
+) -> list[dict]:
+    alerts = (
+        _auth_failure_alerts(prepared)
+        + _network_endpoint_alerts(prepared)
+        + _escalation_alerts(
+            prepared if escalation_prepared is None else escalation_prepared
+        )
+    )
+    valid = [alert for alert in alerts if not validate_record(alert)]
+    valid.sort(key=lambda a: (a["timestamp"], a["alert_id"]))
+    return valid
 
 
 def correlate(records: list[dict]) -> list[dict]:
@@ -260,32 +418,20 @@ def correlate(records: list[dict]) -> list[dict]:
     ignored. The result is deterministic for a given input and
     every alert passes ``monitoring.validate_record``.
     """
-    usable = [
-        record
-        for record in records
-        if isinstance(record, dict)
-        and _record_id(record)
-        and record.get("instance_id")
-        and record.get("exercise_id")
-        and _parse_time(record.get("timestamp")) is not None
-        and not _is_correlation_alert(record)
-    ]
-    alerts = (
-        _auth_failure_alerts(usable)
-        + _network_endpoint_alerts(usable)
-        + _escalation_alerts(usable)
-    )
-    valid = [alert for alert in alerts if not validate_record(alert)]
-    valid.sort(key=lambda a: (a["timestamp"], a["alert_id"]))
-    return valid
+    return _correlate_prepared(_prepare(records))
 
 
-def run_correlation(store: Any, instance_id: str, exercise_id: str) -> dict:
-    """Correlate one exercise in the store and save the new alerts.
-
-    Re-running is safe: identical alerts are counted as duplicates
-    by the store, not stored again.
-    """
+def _fetch_all(
+    store: Any, instance_id: str | None, exercise_id: str | None
+) -> list[dict]:
+    records_after = getattr(store, "records_after", None)
+    if callable(records_after):
+        return [
+            record
+            for _rowid, record in records_after(
+                0, instance_id=instance_id, exercise_id=exercise_id
+            )
+        ]
     records: list[dict] = []
     offset = 0
     while True:
@@ -297,8 +443,18 @@ def run_correlation(store: Any, instance_id: str, exercise_id: str) -> dict:
         )
         records.extend(page)
         if len(page) < 1000:
-            break
+            return records
         offset += 1000
+
+
+def run_correlation(store: Any, instance_id: str, exercise_id: str) -> dict:
+    """Correlate one exercise in the store and save the new alerts.
+
+    This is the explicit full reprocess: every record of the
+    exercise is examined. Re-running is safe: identical alerts are
+    counted as duplicates by the store, not stored again.
+    """
+    records = _fetch_all(store, instance_id, exercise_id)
     alerts = correlate(records)
     outcome = store.insert_many(alerts)
     return {
@@ -308,4 +464,173 @@ def run_correlation(store: Any, instance_id: str, exercise_id: str) -> dict:
         "rejected": outcome["rejected"],
         "instance_id": instance_id,
         "exercise_id": exercise_id,
+        "records_examined": len(records),
+        "incremental": False,
     }
+
+
+def _pipeline_name(
+    instance_id: str | None, exercise_id: str | None
+) -> str:
+    if instance_id is None and exercise_id is None:
+        return "correlation"
+    return f"correlation:{instance_id or '*'}:{exercise_id or '*'}"
+
+
+def _escalation_supplement(
+    store: Any,
+    prepared: list[_Prepared],
+    new_records: list[dict],
+) -> tuple[list[_Prepared], int]:
+    """Earliest high/critical records for scopes a new record touched.
+
+    Escalation has no time window ("first five in the exercise"),
+    so a lookback alone would miss it when the first four serious
+    records are older than the lookback. Fetching the earliest
+    serious records per touched scope (indexed query, small pages)
+    keeps that rule exact without scanning the exercise. The
+    supplement feeds only the escalation rule.
+    """
+    scopes = {
+        (record.get("instance_id"), record.get("exercise_id"))
+        for record in new_records
+        if _SEVERITY_RANK.get(str(record.get("severity")), 0) >= 3
+        and record.get("instance_id")
+        and record.get("exercise_id")
+    }
+    if not scopes or not callable(getattr(store, "query", None)):
+        return prepared, 0
+    known_ids = {item.record_id for item in prepared}
+    supplement: list[dict] = []
+    for instance_id, exercise_id in sorted(scopes, key=str):
+        offset = 0
+        collected: list[dict] = []
+        for page_size in (20, 100, 1000, 1000, 1000):
+            page = store.query(
+                instance_id=instance_id,
+                exercise_id=exercise_id,
+                min_severity="high",
+                limit=page_size,
+                offset=offset,
+            )
+            collected.extend(page)
+            offset += len(page)
+            # Stop once five distinct occurrences are in hand
+            # (companion pairs count once), or the scope is drained.
+            distinct = _prepare(collected)
+            in_scope = [
+                item
+                for item in distinct
+                if _SEVERITY_RANK.get(
+                    str(item.record.get("severity")), 0
+                )
+                >= 3
+            ]
+            if len(in_scope) >= 5 or len(page) < page_size:
+                break
+        supplement.extend(
+            record
+            for record in collected
+            if _record_id(record) not in known_ids
+        )
+    if not supplement:
+        return prepared, 0
+    combined = _drop_companions(prepared + _prepare(supplement))
+    return combined, len(supplement)
+
+
+def run_correlation_incremental(
+    store: Any,
+    instance_id: str | None = None,
+    exercise_id: str | None = None,
+    *,
+    lookback_minutes: float = DEFAULT_LOOKBACK_MINUTES,
+    pipeline: str | None = None,
+) -> dict:
+    """Correlate only records imported since the stored watermark.
+
+    The fetch is the new records (rowid above the watermark, capped
+    at a snapshot taken up front) plus older records inside
+    ``lookback_minutes`` before the earliest new record, so windows
+    that straddle the watermark still fire. Alerts dedupe by
+    fingerprint, so overlap reprocessing is idempotent. The
+    watermark advances to the snapshot only after the alerts are
+    stored without rejection; on failure it stays put and the next
+    run retries the same batch. Alerts written by this run get
+    rowids above the snapshot and are examined (and ignored as
+    evidence) by the next run, which is also how records imported
+    concurrently with this run are picked up.
+
+    Scoped runs keep a per-scope watermark
+    (``correlation:<instance>:<exercise>``) so processing one
+    exercise never skips another; an unscoped run uses
+    ``correlation``. Requires a store with the watermark API
+    (``soc.storage.EventStore``).
+    """
+    for method in ("records_after", "max_rowid", "get_watermark",
+                   "set_watermark"):
+        if not callable(getattr(store, method, None)):
+            raise TypeError(
+                "run_correlation_incremental needs a store with "
+                f"{method}() (soc.storage.EventStore); use "
+                "run_correlation for a full reprocess"
+            )
+    if lookback_minutes < 0:
+        raise ValueError("lookback_minutes must be 0 or more")
+    name = pipeline or _pipeline_name(instance_id, exercise_id)
+    watermark_before = int(store.get_watermark(name))
+    snapshot = int(store.max_rowid())
+    result: dict[str, Any] = {
+        "alerts_created": 0,
+        "duplicates": 0,
+        "alerts": [],
+        "rejected": [],
+        "instance_id": instance_id,
+        "exercise_id": exercise_id,
+        "records_examined": 0,
+        "new_records": 0,
+        "lookback_records": 0,
+        "escalation_supplement_records": 0,
+        "watermark_before": watermark_before,
+        "watermark_after": watermark_before,
+        "pipeline": name,
+        "incremental": True,
+    }
+    if snapshot <= watermark_before:
+        return result
+    rows = store.records_after(
+        watermark_before,
+        lookback_seconds=float(lookback_minutes) * 60.0,
+        instance_id=instance_id,
+        exercise_id=exercise_id,
+        until_rowid=snapshot,
+        # Correlation alerts are never evidence; do not let their
+        # (possibly old) timestamps anchor a lookback fetch.
+        lookback_anchor_filter=lambda record: not _is_correlation_alert(
+            record
+        ),
+    )
+    new_records = [
+        record for rowid, record in rows if rowid > watermark_before
+    ]
+    records = [record for _rowid, record in rows]
+    prepared = _prepare(records)
+    escalation_prepared, supplement_count = _escalation_supplement(
+        store, prepared, new_records
+    )
+    alerts = _correlate_prepared(prepared, escalation_prepared)
+    outcome = store.insert_many(alerts)
+    result.update(
+        alerts_created=outcome["imported"],
+        duplicates=outcome["duplicates"],
+        alerts=alerts,
+        rejected=outcome["rejected"],
+        records_examined=len(records),
+        new_records=len(new_records),
+        lookback_records=len(records) - len(new_records),
+        escalation_supplement_records=supplement_count,
+    )
+    if not outcome["rejected"]:
+        store.set_watermark(name, snapshot)
+        result["watermark_after"] = snapshot
+    return result

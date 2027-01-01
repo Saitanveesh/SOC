@@ -19,6 +19,7 @@ import json
 import re
 import sqlite3
 import threading
+from bisect import bisect_right
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -311,6 +312,19 @@ def _field_value(event: dict, field: str) -> Any:
     return event.get(field)
 
 
+_REGEX_CACHE: dict[str, re.Pattern] = {}
+
+
+def _compiled_regex(pattern: str) -> re.Pattern:
+    compiled = _REGEX_CACHE.get(pattern)
+    if compiled is None:
+        if len(_REGEX_CACHE) >= 256:
+            _REGEX_CACHE.clear()
+        compiled = re.compile(pattern, re.IGNORECASE)
+        _REGEX_CACHE[pattern] = compiled
+    return compiled
+
+
 def _condition_matches(condition: dict, event: dict) -> bool:
     actual = _field_value(event, condition["field"])
     if actual is None:
@@ -338,7 +352,7 @@ def _condition_matches(condition: dict, event: dict) -> bool:
     if operator == "startswith":
         return text.lower().startswith(str(value).lower())
     if operator == "regex":
-        return re.search(str(value), text, re.IGNORECASE) is not None
+        return _compiled_regex(str(value)).search(text) is not None
     return False
 
 
@@ -500,6 +514,10 @@ class DetectionEngine:
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA busy_timeout = 5000")
+        # Same WAL settings as EventStore (usually the same file):
+        # readers do not block the ingestion writer.
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
         with self._lock:
             self._db.executescript(_SCHEMA)
             self._db.commit()
@@ -713,6 +731,18 @@ class DetectionEngine:
     def _all_events(
         store: Any, exercise_id: str | None, instance_id: str | None
     ) -> list[dict]:
+        # One indexed rowid scan instead of limit/offset paging
+        # (offset paging re-walks earlier rows on every page).
+        # Cluster ordering is by (timestamp, event_id), so the
+        # rowid fetch order does not change any alert.
+        records_after = getattr(store, "records_after", None)
+        if callable(records_after):
+            return [
+                record
+                for _rowid, record in records_after(
+                    0, instance_id=instance_id, exercise_id=exercise_id
+                )
+            ]
         events: list[dict] = []
         offset = 0
         while True:
@@ -755,21 +785,37 @@ class DetectionEngine:
                 groups[key],
                 key=lambda e: (e.get("timestamp", ""), e.get("event_id", "")),
             )
+            # Parse each timestamp once. When text order is also
+            # time order (the normal stored shape) the greedy
+            # window end is a bisect; otherwise fall back to the
+            # original scan over the cached times, preserving the
+            # historical semantics exactly (including unparseable
+            # timestamps, which never break a cluster).
+            times = [_parse_time(e.get("timestamp")) for e in events]
+            monotonic = all(moment is not None for moment in times) and all(
+                times[i] <= times[i + 1] for i in range(len(times) - 1)
+            )
             index = 0
             while index < len(events):
-                anchor = _parse_time(events[index].get("timestamp"))
-                cluster = [events[index]]
-                following = index + 1
-                while following < len(events):
-                    moment = _parse_time(events[following].get("timestamp"))
-                    if (
-                        anchor is not None
-                        and moment is not None
-                        and moment - anchor > window
-                    ):
-                        break
-                    cluster.append(events[following])
-                    following += 1
+                if monotonic:
+                    following = bisect_right(
+                        times, times[index] + window, lo=index + 1
+                    )
+                    cluster = events[index:following]
+                else:
+                    anchor = times[index]
+                    cluster = [events[index]]
+                    following = index + 1
+                    while following < len(events):
+                        moment = times[following]
+                        if (
+                            anchor is not None
+                            and moment is not None
+                            and moment - anchor > window
+                        ):
+                            break
+                        cluster.append(events[following])
+                        following += 1
                 if len(cluster) >= threshold["count"]:
                     clusters.append(cluster)
                     index = following
@@ -820,24 +866,35 @@ class DetectionEngine:
             "synthetic": synthetic,
         }
 
-    def evaluate(
-        self,
-        store: Any,
-        exercise_id: str | None = None,
-        instance_id: str | None = None,
+    def _run_rules(
+        self, store: Any, rules: list[dict], events: list[dict]
     ) -> dict:
-        """Run enabled rules over stored events and store new alerts.
-
-        Returns counts plus the alert records that were offered to
-        the store; ``alerts_created`` is how many were new and
-        ``duplicates`` how many a previous run had already created.
-        """
-        rules = self.list_rules(enabled_only=True)
-        events = self._all_events(store, exercise_id, instance_id)
+        # Pre-group by kind so a rule only condition-tests events it
+        # could match. Matched counts and alert order are unchanged:
+        # clusters sort their evidence, rules run in list order.
+        by_kind: dict[Any, list[dict]] = {}
+        for event in events:
+            by_kind.setdefault(event.get("kind"), []).append(event)
         alerts: list[dict] = []
         matched_events = 0
         for rule in rules:
-            matched = [event for event in events if rule_matches_event(rule, event)]
+            kinds = rule.get("kinds") or []
+            if kinds:
+                candidates = [
+                    event
+                    for kind in dict.fromkeys(kinds)
+                    for event in by_kind.get(kind, [])
+                ]
+            else:
+                candidates = [
+                    event
+                    for kind, group in by_kind.items()
+                    if kind != "security_alert"
+                    for event in group
+                ]
+            matched = [
+                event for event in candidates if rule_matches_event(rule, event)
+            ]
             matched_events += len(matched)
             for cluster in self._clusters(rule, matched):
                 alerts.append(self._alert_for(rule, cluster))
@@ -856,3 +913,139 @@ class DetectionEngine:
             "duplicates": outcome["duplicates"],
             "rejected": outcome["rejected"],
         }
+
+    def evaluate(
+        self,
+        store: Any,
+        exercise_id: str | None = None,
+        instance_id: str | None = None,
+    ) -> dict:
+        """Run enabled rules over stored events and store new alerts.
+
+        This is the explicit full reprocess. Returns counts plus the
+        alert records that were offered to the store;
+        ``alerts_created`` is how many were new and ``duplicates``
+        how many a previous run had already created.
+        """
+        rules = self.list_rules(enabled_only=True)
+        events = self._all_events(store, exercise_id, instance_id)
+        result = self._run_rules(store, rules, events)
+        result["incremental"] = False
+        return result
+
+    def evaluate_incremental(
+        self,
+        store: Any,
+        exercise_id: str | None = None,
+        instance_id: str | None = None,
+    ) -> dict:
+        """Evaluate enabled rules over records since the watermark.
+
+        Fetches records imported after the stored rowid watermark
+        (capped at a snapshot taken up front) plus a lookback overlap
+        of the widest enabled rule window before the earliest new
+        record, so threshold clusters straddling the watermark still
+        fire. Alert fingerprints dedupe overlap reprocessing. The
+        watermark (``detection``, or ``detection:<instance>:<exercise>``
+        for a scoped run, so one exercise never skips another)
+        advances only after alerts are stored without rejection.
+
+        Honest limits, shared with incremental correlation: the
+        greedy cluster consumption can in principle depend on events
+        older than the lookback, and a rule created or edited after
+        the watermark passed old records will not see them. After a
+        rule change, run the full ``evaluate`` once (or reset the
+        watermark with ``store.set_watermark(pipeline, 0)``); dedupe
+        makes the full run safe. Requires a store with the watermark
+        API (``soc.storage.EventStore``).
+        """
+        for method in ("records_after", "max_rowid", "get_watermark",
+                       "set_watermark"):
+            if not callable(getattr(store, method, None)):
+                raise TypeError(
+                    "evaluate_incremental needs a store with "
+                    f"{method}() (soc.storage.EventStore); use "
+                    "evaluate for a full reprocess"
+                )
+        rules = self.list_rules(enabled_only=True)
+        lookback_minutes = max(
+            (
+                float((rule.get("threshold") or {}).get(
+                    "window_minutes", 60))
+                for rule in rules
+            ),
+            default=60.0,
+        )
+        if instance_id is None and exercise_id is None:
+            pipeline = "detection"
+        else:
+            pipeline = (
+                f"detection:{instance_id or '*'}:{exercise_id or '*'}"
+            )
+        watermark_before = int(store.get_watermark(pipeline))
+        snapshot = int(store.max_rowid())
+        result: dict[str, Any] = {
+            "rules_evaluated": len(rules),
+            "events_examined": 0,
+            "new_events": 0,
+            "lookback_events": 0,
+            "matched_events": 0,
+            "alerts": [],
+            "alerts_created": 0,
+            "imported": 0,
+            "duplicates": 0,
+            "rejected": [],
+            "watermark_before": watermark_before,
+            "watermark_after": watermark_before,
+            "pipeline": pipeline,
+            "lookback_minutes": lookback_minutes,
+            "incremental": True,
+        }
+        if snapshot <= watermark_before:
+            return result
+        # Only records some enabled rule could match anchor the
+        # lookback; in particular correlation/detection alerts
+        # (excluded unless a rule asks for security_alert) do not
+        # drag in a neighbourhood around their evidence timestamps.
+        anchor_kinds: set = set()
+        open_kinds = False
+        for rule in rules:
+            kinds = rule.get("kinds") or []
+            if kinds:
+                anchor_kinds.update(kinds)
+            else:
+                open_kinds = True
+
+        def _anchors(record: dict) -> bool:
+            kind = record.get("kind")
+            return kind in anchor_kinds or (
+                open_kinds and kind != "security_alert"
+            )
+
+        rows = store.records_after(
+            watermark_before,
+            lookback_seconds=lookback_minutes * 60.0,
+            instance_id=instance_id,
+            exercise_id=exercise_id,
+            until_rowid=snapshot,
+            lookback_anchor_filter=_anchors,
+        )
+        events = [record for _rowid, record in rows]
+        new_events = sum(
+            1 for rowid, _record in rows if rowid > watermark_before
+        )
+        outcome = self._run_rules(store, rules, events)
+        result.update(outcome)
+        result.update(
+            new_events=new_events,
+            lookback_events=len(events) - new_events,
+            watermark_before=watermark_before,
+            watermark_after=watermark_before,
+            pipeline=pipeline,
+            lookback_minutes=lookback_minutes,
+            incremental=True,
+        )
+        if not outcome["rejected"]:
+            store.set_watermark(pipeline, snapshot)
+            result["watermark_after"] = snapshot
+        return result

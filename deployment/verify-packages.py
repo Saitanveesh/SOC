@@ -59,20 +59,37 @@ def verify(root: Path, manifest: Path) -> int:
         return 2
     failures = 0
     checked = 0
+    listed = set()
     for line in manifest.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        expected, _, rel = line.partition("  ")
-        target = root / rel.strip()
+        expected, sep, rel = line.partition("  ")
+        rel = rel.strip()
         checked += 1
+        if not sep or len(expected.strip()) != 64 or not rel:
+            print(f"MALFORMED {line!r}")
+            failures += 1
+            continue
+        target = (root / rel).resolve()
+        if root.resolve() not in target.parents:
+            print(f"UNSAFE PATH {rel}")
+            failures += 1
+            continue
+        listed.add(rel)
         if not target.is_file():
             print(f"MISSING  {rel}")
             failures += 1
         elif digest(target) != expected.strip():
             print(f"MISMATCH {rel}")
             failures += 1
-    print(f"Checked {checked} files, {failures} failure(s).")
+    extra = [p.relative_to(root).as_posix()
+             for p in iter_files(root, manifest)
+             if p.relative_to(root).as_posix() not in listed]
+    for rel in extra:
+        print(f"EXTRA    {rel} (not in manifest)")
+    print(f"Checked {checked} files, {failures} failure(s), "
+          f"{len(extra)} extra file(s).")
     return 1 if failures else 0
 
 

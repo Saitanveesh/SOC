@@ -18,6 +18,18 @@ Guarantees:
 - Incident records follow the shared monitoring shape, with a small
   status lifecycle (open -> investigating -> resolved -> closed;
   closed is final). Resolving needs a resolution note.
+- The fingerprint column is UNIQUE (that constraint is also its
+  index); composite indexes cover instance/exercise/time, kind/time
+  and severity/time query shapes.
+- Thread safety: one connection opened with
+  ``check_same_thread=False`` and every public operation held under
+  a re-entrant lock, so a single EventStore may be shared between
+  the API and ingestion threads. Separate EventStore objects on the
+  same file are also safe: WAL mode plus a busy timeout let SQLite
+  serialise writers across connections/processes.
+- Incremental pipelines (correlation, detection) keep a rowid
+  watermark per pipeline name in ``processing_watermarks`` and fetch
+  only newer rows plus a time lookback via ``records_after``.
 - All SQL uses bound parameters. Log text that looks like SQL is
   stored as inert text, exactly like any other summary.
 """
@@ -27,10 +39,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from copy import deepcopy
-from datetime import datetime, timezone
+from functools import wraps
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .monitoring import SEVERITIES, validate_record
 
@@ -58,11 +72,28 @@ CREATE TABLE IF NOT EXISTS events (
     summary TEXT NOT NULL,
     record_json TEXT NOT NULL
 );
+-- Composite indexes only: each also serves its leftmost column, so
+-- separate single-column indexes on kind/severity/exercise/instance
+-- would just slow inserts. (Databases created by older versions
+-- keep their single-column indexes; they are harmless.)
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_kind ON events (kind);
-CREATE INDEX IF NOT EXISTS idx_events_severity ON events (severity_rank);
-CREATE INDEX IF NOT EXISTS idx_events_exercise ON events (exercise_id);
-CREATE INDEX IF NOT EXISTS idx_events_source ON events (source);
+CREATE INDEX IF NOT EXISTS idx_events_source_ts
+    ON events (source, timestamp, event_id);
+CREATE INDEX IF NOT EXISTS idx_events_instance_exercise_ts
+    ON events (instance_id, exercise_id, timestamp, event_id);
+CREATE INDEX IF NOT EXISTS idx_events_exercise_ts
+    ON events (exercise_id, timestamp, event_id);
+CREATE INDEX IF NOT EXISTS idx_events_kind_ts
+    ON events (kind, timestamp, event_id);
+CREATE INDEX IF NOT EXISTS idx_events_severity_ts
+    ON events (severity_rank, timestamp, event_id);
+CREATE INDEX IF NOT EXISTS idx_events_exercise_kind_sev_ts
+    ON events (exercise_id, kind, severity_rank, timestamp, event_id);
+CREATE TABLE IF NOT EXISTS processing_watermarks (
+    pipeline TEXT PRIMARY KEY,
+    last_rowid INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS incidents (
     incident_id TEXT PRIMARY KEY,
     exercise_id TEXT NOT NULL,
@@ -96,6 +127,17 @@ def _fingerprint_for(record: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _locked(method):
+    """Hold the store lock for one public operation (re-entrant)."""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -107,13 +149,24 @@ class EventStore:
         self.path = Path(path)
         if self.path.parent != Path("") and not self.path.parent.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path)
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._db.executescript(_SCHEMA)
-        self._db.commit()
+        # WAL lets readers proceed while one writer appends (the
+        # ingestion thread); synchronous=NORMAL is the standard WAL
+        # durability/performance trade-off (a power loss can lose
+        # the last transactions, never corrupt the file). For an
+        # in-memory database journal_mode stays "memory".
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
+        with self._lock:
+            self._db.executescript(_SCHEMA)
+            self._db.commit()
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
     def __enter__(self) -> EventStore:
         return self
@@ -130,6 +183,10 @@ class EventStore:
         ID) is already stored. Duplicates are counted, not stored
         again and not treated as errors.
         """
+        with self._lock:
+            return self._insert_many(records)
+
+    def _insert_many(self, records: list[dict]) -> dict:
         rejected: list[str] = []
         rows = []
         for record in records:
@@ -177,6 +234,7 @@ class EventStore:
             "rejected": rejected,
         }
 
+    @_locked
     def query(
         self,
         *,
@@ -248,12 +306,14 @@ class EventStore:
         ).fetchall()
         return [json.loads(row["record_json"]) for row in rows]
 
+    @_locked
     def get_event(self, event_id: str) -> dict | None:
         row = self._db.execute(
             "SELECT record_json FROM events WHERE event_id = ?", (event_id,)
         ).fetchone()
         return json.loads(row["record_json"]) if row else None
 
+    @_locked
     def stats(self) -> dict:
         """Counts by kind, severity and source, plus incident status."""
 
@@ -276,8 +336,247 @@ class EventStore:
             "incidents_by_status": {row["name"]: row["n"] for row in incident_rows},
         }
 
+    # -- incremental pipeline helpers ------------------------------
+
+    @_locked
+    def max_rowid(self) -> int:
+        """Largest events rowid, or 0 when the store is empty.
+
+        Rowids increase with insertion order (not event time), which
+        is what makes them a sound processing watermark: every record
+        imported later gets a larger rowid, whatever its timestamp.
+        """
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(rowid), 0) AS n FROM events"
+        ).fetchone()
+        return int(row["n"])
+
+    @_locked
+    def count_events(
+        self,
+        *,
+        instance_id: str | None = None,
+        exercise_id: str | None = None,
+        kind: str | None = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("instance_id", instance_id),
+            ("exercise_id", exercise_id),
+            ("kind", kind),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        row = self._db.execute(
+            f"SELECT COUNT(*) AS n FROM events {where}", params
+        ).fetchone()
+        return int(row["n"])
+
+    @_locked
+    def records_after(
+        self,
+        watermark: int = 0,
+        *,
+        lookback_seconds: float = 0,
+        instance_id: str | None = None,
+        exercise_id: str | None = None,
+        until_rowid: int | None = None,
+        lookback_anchor_filter: Callable[[dict], bool] | None = None,
+    ) -> list[tuple[int, dict]]:
+        """``(rowid, record)`` pairs newer than ``watermark``.
+
+        With ``lookback_seconds`` > 0, older records (rowid at or
+        below the watermark) whose timestamp is within that many
+        seconds of any new record's timestamp are included as
+        overlap (merged time intervals, so one old backfilled record
+        does not refetch everything since its timestamp), so a
+        time-window rule can still see the records a new record
+        completes a window with, on either side of it (the
+        network/endpoint rule is +/-5 minutes). Timestamps are
+        compared as ISO text, the same
+        convention as ``query(since=..., until=...)``; stored records
+        are normalised to UTC by the parsers.
+
+        ``lookback_anchor_filter`` optionally restricts which new
+        records anchor lookback intervals (all new records are still
+        returned). Pipelines pass it so records they ignore as
+        evidence -- their own alerts, whose timestamps can be old --
+        do not drag in a lookback neighbourhood.
+        ``until_rowid`` caps the new records at a snapshot taken
+        before processing, so records imported concurrently are left
+        for the next run instead of being skipped by the watermark.
+        Results are ordered by rowid.
+        """
+        if (
+            not isinstance(watermark, int)
+            or isinstance(watermark, bool)
+            or watermark < 0
+        ):
+            raise ValueError("watermark must be a whole number, 0 or more")
+        if lookback_seconds < 0:
+            raise ValueError("lookback_seconds must be 0 or more")
+        scope: list[str] = []
+        params: list[Any] = []
+        if instance_id is not None:
+            scope.append("instance_id = ?")
+            params.append(instance_id)
+        if exercise_id is not None:
+            scope.append("exercise_id = ?")
+            params.append(exercise_id)
+        scope_sql = (" AND " + " AND ".join(scope)) if scope else ""
+        upper = ""
+        upper_params: list[Any] = []
+        if until_rowid is not None:
+            upper = " AND rowid <= ?"
+            upper_params.append(int(until_rowid))
+        rows = self._db.execute(
+            "SELECT rowid, timestamp, record_json FROM events "
+            f"WHERE rowid > ?{upper}{scope_sql} ORDER BY rowid",
+            (watermark, *upper_params, *params),
+        ).fetchall()
+        result = [
+            (int(row["rowid"]), json.loads(row["record_json"]))
+            for row in rows
+        ]
+        if lookback_seconds and rows and watermark > 0:
+            # Overlap = older records within lookback of *any* new
+            # record's timestamp, as merged time intervals. A single
+            # earliest-timestamp cutoff would explode when one new
+            # record is old (a backfill, or an alert whose timestamp
+            # is its earliest evidence): it would refetch everything
+            # since then. Intervals keep each old record's
+            # neighbourhood bounded, and the +lookback side covers
+            # symmetric windows and windows anchored at a new record.
+            span = timedelta(seconds=float(lookback_seconds))
+            intervals: list[tuple[datetime, datetime]] = []
+            anchor_rows = rows
+            if lookback_anchor_filter is not None:
+                anchor_rows = [
+                    row
+                    for row, (_rowid, record) in zip(rows, result)
+                    if lookback_anchor_filter(record)
+                ]
+            for row in anchor_rows:
+                try:
+                    moment = datetime.fromisoformat(
+                        row["timestamp"].replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    continue
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=timezone.utc)
+                intervals.append((moment - span, moment + span))
+            intervals.sort()
+            merged: list[list[datetime]] = []
+            for start, end in intervals:
+                if merged and start <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            seen = {rowid for rowid, _record in result}
+            overlap: list[tuple[int, dict]] = []
+            for start, end in merged:
+                older = self._db.execute(
+                    "SELECT rowid, record_json FROM events "
+                    "WHERE rowid <= ? AND timestamp >= ? "
+                    "AND timestamp <= ?"
+                    f"{scope_sql} ORDER BY rowid",
+                    (
+                        watermark,
+                        start.isoformat(),
+                        end.isoformat(),
+                        *params,
+                    ),
+                ).fetchall()
+                for row in older:
+                    rowid = int(row["rowid"])
+                    if rowid not in seen:
+                        seen.add(rowid)
+                        overlap.append(
+                            (rowid, json.loads(row["record_json"]))
+                        )
+            result = overlap + result
+            result.sort(key=lambda pair: pair[0])
+        return result
+
+    @_locked
+    def get_watermark(self, pipeline: str) -> int:
+        """Last processed rowid for ``pipeline`` (0 = nothing yet)."""
+        record = self.get_watermark_record(pipeline)
+        return int(record["last_rowid"]) if record else 0
+
+    @_locked
+    def get_watermark_record(self, pipeline: str) -> dict | None:
+        if not isinstance(pipeline, str) or not pipeline.strip():
+            raise ValueError("pipeline must be non-empty text")
+        row = self._db.execute(
+            "SELECT pipeline, last_rowid, updated_at FROM "
+            "processing_watermarks WHERE pipeline = ?",
+            (pipeline,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "pipeline": row["pipeline"],
+            "last_rowid": int(row["last_rowid"]),
+            "updated_at": row["updated_at"],
+        }
+
+    @_locked
+    def set_watermark(self, pipeline: str, last_rowid: int) -> dict:
+        """Record ``pipeline`` as processed up to ``last_rowid``.
+
+        Setting a smaller value is allowed on purpose: it is how a
+        pipeline is reset for a full reprocess after a rule change.
+        Reset it too after any purge that deletes the newest events:
+        SQLite may reuse a deleted maximum rowid, and a watermark
+        above the reused rowid would skip that record.
+        """
+        if not isinstance(pipeline, str) or not pipeline.strip():
+            raise ValueError("pipeline must be non-empty text")
+        if (
+            not isinstance(last_rowid, int)
+            or isinstance(last_rowid, bool)
+            or last_rowid < 0
+        ):
+            raise ValueError("last_rowid must be a whole number, 0 or more")
+        now = _now()
+        with self._db:
+            self._db.execute(
+                "INSERT INTO processing_watermarks "
+                "(pipeline, last_rowid, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(pipeline) DO UPDATE SET "
+                "last_rowid = excluded.last_rowid, "
+                "updated_at = excluded.updated_at",
+                (pipeline, last_rowid, now),
+            )
+        return {
+            "pipeline": pipeline,
+            "last_rowid": last_rowid,
+            "updated_at": now,
+        }
+
+    @_locked
+    def watermarks(self) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT pipeline, last_rowid, updated_at FROM "
+            "processing_watermarks ORDER BY pipeline"
+        ).fetchall()
+        return [
+            {
+                "pipeline": row["pipeline"],
+                "last_rowid": int(row["last_rowid"]),
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
     # -- incidents -------------------------------------------------
 
+    @_locked
     def create_incident(
         self,
         *,
@@ -337,12 +636,14 @@ class EventStore:
             ) from None
         return self.get_incident(incident_id)
 
+    @_locked
     def get_incident(self, incident_id: str) -> dict | None:
         row = self._db.execute(
             "SELECT * FROM incidents WHERE incident_id = ?", (incident_id,)
         ).fetchone()
         return self._incident_record(row) if row else None
 
+    @_locked
     def list_incidents(
         self, *, status: str | None = None, exercise_id: str | None = None
     ) -> list[dict]:
@@ -366,6 +667,7 @@ class EventStore:
         ).fetchall()
         return [self._incident_record(row) for row in rows]
 
+    @_locked
     def update_incident(
         self,
         incident_id: str,

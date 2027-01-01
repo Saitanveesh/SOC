@@ -17,7 +17,7 @@ from soc.wazuh import (
     WazuhValidationError,
 )
 
-BASE = "https://192.0.2.30:55000"
+BASE = "https://192.168.50.30:55000"
 ROLE_MAP = {
     "fictional-windows-victim": "victim",
     "192.0.2.10": "attacker",

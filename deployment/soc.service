@@ -7,6 +7,10 @@
 [Unit]
 Description=SOC Platform (cybersecurity training range console)
 After=network.target
+# Give up after 5 failed starts in 5 minutes instead of
+# crash-looping forever; a human then checks the journal.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -18,6 +22,10 @@ EnvironmentFile=-{{SOC_DATA_DIR}}/soc.env
 ExecStart=/usr/bin/python3 -m soc serve --db {{SOC_DATA_DIR}}/soc.db --host 127.0.0.1 --port 8765 --mode laboratory --config {{SOC_DATA_DIR}}/lab-config.json
 Restart=on-failure
 RestartSec=5
+# No WatchdogSec: the app does not send sd_notify pings, so
+# a watchdog would kill a healthy service. Restart on
+# failure plus the start limit above is the safety net.
+TimeoutStopSec=30
 # Hardening: the service needs only its data directory.
 NoNewPrivileges=true
 PrivateTmp=true

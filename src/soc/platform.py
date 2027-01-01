@@ -541,6 +541,17 @@ class Platform:
                 "DELETE FROM platform_sessions WHERE username = ?",
                 (username,),
             )
+            # Remove MFA enrolment too: a recreated username must
+            # never inherit the old TOTP secret or recovery codes.
+            for table in ("mfa_enrolments", "mfa_recovery_codes",
+                          "mfa_used_counters"):
+                exists = self._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name = ?", (table,)).fetchone()
+                if exists:
+                    self._db.execute(
+                        f"DELETE FROM {table} WHERE username = ?",
+                        (username,))
             cursor = self._db.execute(
                 "DELETE FROM platform_users WHERE username = ?", (username,)
             )

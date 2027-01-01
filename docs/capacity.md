@@ -29,12 +29,11 @@ Reading the table honestly:
   10-minute simulated window, before real log verbosity is known.
 - Correlation time above is for a deterministic sample of at most
   2,000 records per scale (insert/query/stats cover all records).
-  Uncapped correlation is currently quadratic: the network/endpoint
-  rule compares pairs with per-pair timestamp parsing, and full
-  correlation of the 10,000-record scale alone took about 57
-  seconds in the worker run. An index/sort fix for correlation is
-  recommended before real 50-workstation ingestion; this is a
-  Python algorithm fix, not by itself a reason for Rust.
+  The quadratic correlation noted in an earlier version of this
+  page is fixed: indexed time-window correlation plus incremental
+  watermark processing. Full correlation of 10,000 records now
+  takes about 0.23 seconds. See docs/performance.md for 10k/100k/1M
+  simulated scale results.
 
 ## Rust decision
 

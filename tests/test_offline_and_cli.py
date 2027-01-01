@@ -41,11 +41,16 @@ BANNED_CALLS = {"system", "popen", "eval", "exec"}
 
 
 ALLOWED_URLLIB_PARSE = {"mfa.py", "threat_intel.py"}
+# doctor.py may bind-and-close a local port to check availability;
+# it never connects out.
+ALLOWED_SOCKET = {"doctor.py"}
 
 
 def _import_problems(path, module_name):
     top = module_name.split(".")[0]
     if module_name == "urllib.parse" and path.name in ALLOWED_URLLIB_PARSE:
+        return []
+    if module_name == "socket" and path.name in ALLOWED_SOCKET:
         return []
     if top in BANNED_MODULES:
         return [f"{path.name}: imports {module_name}"]

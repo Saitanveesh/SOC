@@ -336,9 +336,10 @@ class IngestionService:
         if correlation is None or correlation is False:
             return None
         if correlation is True:
-            from .correlation import run_correlation
+            from .correlation import run_correlation_incremental
 
-            return run_correlation(self._store(), instance_id, exercise_id)
+            return run_correlation_incremental(
+                self._store(), instance_id, exercise_id)
         runner = getattr(correlation, "run_correlation", None)
         if callable(runner):
             return runner(self._store(), instance_id, exercise_id)

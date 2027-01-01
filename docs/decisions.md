@@ -26,6 +26,7 @@ This file records the proposed shared design for approval by the project lead. O
 
 | D19 | Detection rules, IOC matching and SOAR playbooks are defensive and record-based: they read stored events and create alerts or guided manual steps with human approval; no automatic infrastructure execution and no Sigma dependency | Agreed development direction |
 | D20 | Console security: TLS required for non-loopback laboratory access (loopback-only exception documented), TOTP MFA with recovery codes, idle/absolute session timeouts; faculty/student roles added without weakening admin/analyst/viewer | Agreed development direction |
+| D21 | Incremental watermark processing for correlation/detection with lookback overlap; full reprocess only on explicit request; retention archives before deleting and never auto-deletes evidence/audit/incidents; backups carry a verified manifest | Agreed development direction |
 
 ## Open questions
 

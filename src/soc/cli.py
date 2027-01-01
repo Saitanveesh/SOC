@@ -269,6 +269,8 @@ def _build_parser() -> argparse.ArgumentParser:
         if name == "evaluate":
             sub.add_argument("--exercise")
             sub.add_argument("--instance")
+            sub.add_argument("--full", action="store_true",
+                             help="explicit full reprocess")
 
     ioc = subparsers.add_parser("ioc", help="offline threat intelligence")
     ioc_sub = ioc.add_subparsers(dest="ioc_command", required=True)
@@ -305,6 +307,39 @@ def _build_parser() -> argparse.ArgumentParser:
         sub.add_argument("--username", required=True)
         if name == "confirm":
             sub.add_argument("--code", required=True)
+
+    verify_backup = subparsers.add_parser(
+        "verify-backup", help="verify a backup file and its manifest")
+    verify_backup.add_argument("path")
+    verify_backup.add_argument("--require-manifest", action="store_true")
+
+    doctor = subparsers.add_parser(
+        "doctor", help="offline deployment preflight checks")
+    _add_db(doctor)
+    doctor.add_argument("--config")
+    doctor.add_argument("--host", default="127.0.0.1")
+    doctor.add_argument("--port", type=int, default=8765)
+    doctor.add_argument("--json", action="store_true")
+
+    retention = subparsers.add_parser(
+        "retention", help="storage statistics and archival")
+    ret_sub = retention.add_subparsers(dest="retention_command",
+                                       required=True)
+    ret_stats = ret_sub.add_parser("stats", help="storage statistics JSON")
+    _add_db(ret_stats)
+    ret_archive = ret_sub.add_parser(
+        "archive", help="archive old events (dry-run unless --apply)")
+    _add_db(ret_archive)
+    ret_archive.add_argument("--archive-dir", default="archives")
+    ret_archive.add_argument("--apply", action="store_true")
+
+    correlate = subparsers.add_parser(
+        "correlate", help="run event correlation (incremental default)")
+    _add_db(correlate)
+    correlate.add_argument("--exercise")
+    correlate.add_argument("--instance")
+    correlate.add_argument("--full", action="store_true",
+                           help="explicit full reprocess of all records")
 
     faculty = subparsers.add_parser(
         "faculty-report", help="class performance report (Markdown)")
@@ -424,7 +459,7 @@ def _verify_install(db_path: str | None, web_dir: str | None,
     return 0 if all_ok else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
     if args.command == "validate-config":
@@ -666,14 +701,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "backup":
-        from .server import load_domain
+        from .backup import create_backup
 
         try:
-            result = load_domain(args.db).platform.backup(args.out)
+            result = create_backup(args.db, args.out, overwrite=True)
         except Exception as exc:
             print(f"backup failed: {exc}")
             return 1
-        print(json.dumps(result or {"backup": args.out}, sort_keys=True))
+        print(json.dumps(result, sort_keys=True, default=str))
         return 0
 
     if args.command == "restore":
@@ -682,13 +717,14 @@ def main(argv: list[str] | None = None) -> int:
         if not Path(args.source).is_file():
             print(f"backup file not found: {args.source}")
             return 2
+        from .backup import restore_backup
+
         try:
-            result = load_domain(args.db).platform.restore(args.source)
+            result = restore_backup(args.source, args.db, overwrite=True)
         except Exception as exc:
             print(f"restore failed: {exc}")
             return 1
-        print(json.dumps(result or {"restored_from": args.source},
-                         sort_keys=True))
+        print(json.dumps(result, sort_keys=True, default=str))
         return 0
 
     if args.command == "verify-install":
@@ -797,7 +833,9 @@ def main(argv: list[str] | None = None) -> int:
                 result = {"items": engine.list_rules()}
             else:
                 with EventStore(args.db) as store:
-                    result = engine.evaluate(
+                    run = (engine.evaluate if args.full
+                           else engine.evaluate_incremental)
+                    result = run(
                         store, exercise_id=args.exercise,
                         instance_id=args.instance)
         finally:
@@ -895,7 +933,68 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
 
+    if args.command == "verify-backup":
+        from .backup import verify_backup
+
+        result = verify_backup(
+            args.path, require_manifest=args.require_manifest)
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "doctor":
+        from .doctor import format_report, run_doctor
+
+        result = run_doctor(config_path=args.config, db_path=args.db,
+                            host=args.host, port=args.port)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True,
+                             default=str))
+        else:
+            print(format_report(result))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "retention":
+        from .retention import archive_old_events, storage_stats
+
+        try:
+            if args.retention_command == "stats":
+                result = storage_stats(args.db)
+            else:
+                result = archive_old_events(
+                    args.db, archive_dir=args.archive_dir,
+                    dry_run=not args.apply)
+        except Exception as exc:
+            print(f"retention failed: {exc}")
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "correlate":
+        from .correlation import run_correlation, run_correlation_incremental
+
+        if args.full and not (args.instance and args.exercise):
+            print("correlate --full needs --instance and --exercise")
+            return 2
+        run = run_correlation if args.full else run_correlation_incremental
+        with EventStore(args.db) as store:
+            result = run(store, args.instance, args.exercise)
+        result = {k: v for k, v in result.items() if k != "alerts"}
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
     return 2  # pragma: no cover - argparse enforces the choices
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point; database errors are plain, never tracebacks."""
+    import sqlite3
+
+    try:
+        return _main(argv)
+    except sqlite3.DatabaseError as exc:
+        print(f"database error: {exc}. Check the --db path; the file "
+              "may be missing, corrupted, or not a SOC database.")
+        return 1
 
 
 if __name__ == "__main__":

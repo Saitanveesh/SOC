@@ -18,7 +18,7 @@ from soc.proxmox import (
 )
 
 TOKEN = "root@pam!soc=supersecretvalue"
-BASE = "https://192.0.2.10:8006"
+BASE = "https://192.168.50.10:8006"
 
 
 class FakeTransport:
