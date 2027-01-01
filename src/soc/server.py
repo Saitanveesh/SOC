@@ -720,7 +720,7 @@ def load_domain(
     correlation_module = _try_import("correlation")
     correlation = None
     if correlation_module is not None:
-        correlation = correlation_module.run_correlation
+        correlation = correlation_module.run_correlation_incremental
     else:
         mocks.append("correlation")
 
@@ -893,7 +893,10 @@ class SOCApplication:
     @staticmethod
     def _json(status: int, payload: Any, extra_headers: dict | None = None):
         data = json.dumps(payload, sort_keys=True, default=str).encode()
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json",
+                   "X-Content-Type-Options": "nosniff",
+                   "Referrer-Policy": "no-referrer",
+                   "Content-Security-Policy": "default-src 'self'"}
         if extra_headers:
             headers.update(extra_headers)
         return status, headers, data
@@ -931,7 +934,19 @@ class SOCApplication:
         token = self._session_token(headers)
         user = None
         if token:
-            user = self.domain.platform.user_for_token(token)
+            config = getattr(self.domain, "lab_config", None)
+            security = getattr(config, "security", None)
+            idle = getattr(security, "session_idle_minutes", None)
+            absolute = getattr(security, "session_absolute_hours", None)
+            kwargs = {}
+            if idle:
+                kwargs["idle_minutes"] = idle
+            if absolute:
+                kwargs["absolute_hours"] = absolute
+            try:
+                user = self.domain.platform.user_for_token(token, **kwargs)
+            except TypeError:
+                user = self.domain.platform.user_for_token(token)
         ctx = _Context(user=user, params={}, query=query, body=payload, token=token)
 
         for route_method, pattern, min_role, handler, allowed in self._routes:
@@ -959,7 +974,7 @@ class SOCApplication:
             if isinstance(result, bytes):
                 return status, extra, result
             return self._json(status, result, extra)
-        raise ApiError(404, f"no route for {method} {path}")
+        raise ApiError(404, "no such route")
 
     @staticmethod
     def _session_token(headers: dict) -> str:
@@ -975,7 +990,13 @@ class SOCApplication:
         target = (self.web_dir / filename).resolve()
         if self.web_dir.resolve() not in target.parents or not target.is_file():
             raise ApiError(404, "web interface files are not installed")
-        return 200, {"Content-Type": content_type}, target.read_bytes()
+        return 200, {"Content-Type": content_type,
+                     "X-Content-Type-Options": "nosniff",
+                     "Referrer-Policy": "no-referrer",
+                     "Content-Security-Policy":
+                         "default-src 'self'; script-src 'self'; "
+                         "style-src 'self'; img-src 'self' data:"}, \
+            target.read_bytes()
 
     def _audit(self, ctx: _Context, action: str, target: str, result: str,
                detail: str = "") -> None:
@@ -1354,8 +1375,10 @@ class SOCApplication:
                 ctx.params["id"], actor=ctx.actor,
                 note=str(ctx.body.get("note") or ""),
                 actor_role=ctx.user.get("role", ""),
-                approved_by=ctx.body.get("approved_by") or None,
-                approved_by_role=str(ctx.body.get("approved_by_role") or "")))
+                # Approver is the signed-in caller, never a name
+                # typed into the request body (forgery fix).
+                approved_by=ctx.actor,
+                approved_by_role=ctx.user.get("role", "")))
         return 200, run, None
 
     def _soar_cancel(self, ctx: _Context):
@@ -1602,6 +1625,9 @@ class SOCApplication:
         add("GET", r"/api/me", None, lambda ctx: (200, ctx.user, None), allowed=ALL_ROLES)
         add("GET", r"/api/overview", "viewer", self._overview)
         add("GET", r"/api/health", "viewer", self._health)
+        add("GET", r"/api/storage", "viewer", self._storage)
+        add("POST", r"/api/retention/archive", "admin",
+            self._retention_archive)
         add("GET", r"/api/assets", "viewer", self._list_assets)
         add("POST", r"/api/assets", "analyst", self._create_asset)
         add("POST", r"/api/assets/assign-roles", "analyst", self._assign_roles)
@@ -1754,6 +1780,15 @@ class SOCApplication:
             if now - t < 300
         ]
         self._login_failures[str(username)] = failures
+        if len(self._login_failures) > 1000:
+            # Bound memory under username spraying: drop stale keys.
+            stale = [k for k, v in self._login_failures.items()
+                     if not v or now - max(v) >= 300]
+            for key in stale:
+                self._login_failures.pop(key, None)
+            while len(self._login_failures) > 1000:
+                self._login_failures.pop(
+                    next(iter(self._login_failures)), None)
         if len(failures) >= 10:
             raise ApiError(
                 429, "too many failed logins; wait five minutes"
@@ -1871,9 +1906,43 @@ class SOCApplication:
             "health": health,
             "integrity": integrity,
             "stats": self.domain.store.stats(),
+            "storage": self._storage_summary(),
             "demo_data": self._demo_data(),
             "mock_services": self._mock_services(),
         }, None
+
+    def _storage_summary(self) -> dict:
+        try:
+            from .retention import storage_stats
+
+            stats = storage_stats(self.db_path)
+            return {"level": stats["level"],
+                    "reasons": stats["reasons"],
+                    "db_bytes": stats["db_bytes"],
+                    "disk_free_percent": stats["disk_free_percent"]}
+        except Exception as exc:
+            return {"level": "unknown", "reasons": [str(exc)]}
+
+    def _storage(self, ctx: _Context):
+        from .retention import storage_stats
+
+        return 200, storage_stats(self.db_path), None
+
+    def _retention_archive(self, ctx: _Context):
+        from .retention import archive_old_events
+
+        apply = bool(ctx.body.get("apply"))
+        if apply and self.laboratory and not ctx.body.get("confirm"):
+            raise ApiError(
+                400, "laboratory archival needs confirm=true after "
+                "reviewing the dry-run report")
+        archive_dir = str(Path(self.db_path).resolve().parent / "archives")
+        result = self._mutate(
+            ctx, "retention_archive", archive_dir,
+            lambda: archive_old_events(
+                self.db_path, archive_dir=archive_dir,
+                dry_run=not apply))
+        return 200, result, None
 
     # -- assets --------------------------------------------------------
 
@@ -2475,9 +2544,12 @@ class SOCApplication:
         if not dest:
             raise ApiError(400, "backup needs a destination path")
         dest = self._safe_backup_path(dest)
+        from .backup import create_backup
+
         result = self._mutate(
             ctx, "backup", str(dest),
-            lambda: self.domain.platform.backup(str(dest)),
+            lambda: create_backup(self.db_path, str(dest),
+                                  overwrite=True),
         )
         return 200, result or {"backup": dest}, None
 
@@ -2486,6 +2558,13 @@ class SOCApplication:
         if not src:
             raise ApiError(400, "restore needs a source path")
         src = self._safe_backup_path(src)
+        from .backup import verify_backup
+
+        report = verify_backup(src)
+        if not report.get("ok"):
+            raise ApiError(
+                400, "backup verification failed: "
+                + "; ".join(report.get("problems") or ["unknown"]))
         result = self._mutate(
             ctx, "restore", str(src),
             lambda: self.domain.platform.restore(str(src)),

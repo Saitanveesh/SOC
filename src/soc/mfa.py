@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
 );
 CREATE INDEX IF NOT EXISTS idx_mfa_recovery_user
     ON mfa_recovery_codes (username, used_at);
+CREATE TABLE IF NOT EXISTS mfa_used_counters (
+    username TEXT PRIMARY KEY,
+    last_counter INTEGER NOT NULL,
+    used_at TEXT NOT NULL
+);
 """
 
 
@@ -163,6 +168,21 @@ def verify_totp(
     next 30-second codes, which covers small clock differences.
     Comparison is constant-time for every candidate.
     """
+    return _matched_counter(
+        secret, code, at_time, window=window, digits=digits, period=period
+    ) is not None
+
+
+def _matched_counter(
+    secret: str,
+    code: Any,
+    at_time: Any = None,
+    *,
+    window: int = 1,
+    digits: int = DEFAULT_DIGITS,
+    period: int = DEFAULT_PERIOD,
+) -> int | None:
+    """The time counter ``code`` matches, or None (constant-time)."""
     if (
         not isinstance(window, int)
         or isinstance(window, bool)
@@ -170,19 +190,19 @@ def verify_totp(
     ):
         raise ValueError("window must be a whole number from 0 to 5")
     if not isinstance(code, str):
-        return False
+        return None
     candidate = re.sub(r"\s", "", code)
     if len(candidate) != digits or not candidate.isdigit():
-        return False
+        return None
     moment = _epoch(at_time)
-    matched = False
+    matched: int | None = None
     for step in range(-window, window + 1):
         expected = totp(
             secret, moment + step * period, digits=digits, period=period
         )
         # Compare every candidate; do not stop early on a match.
         if hmac.compare_digest(candidate, expected):
-            matched = True
+            matched = int(moment + step * period) // period
     return matched
 
 
@@ -318,6 +338,8 @@ class MfaStore:
         session cannot silently swap the second factor.
         """
         username = _check_username(username)
+        if not isinstance(issuer, str) or not issuer.strip():
+            raise ValueError("issuer must not be empty")
         with self._lock:
             row = self._row(username)
             if row is not None and row["confirmed"]:
@@ -331,6 +353,10 @@ class MfaStore:
             with self._db:
                 self._db.execute(
                     "DELETE FROM mfa_recovery_codes WHERE username = ?",
+                    (username,),
+                )
+                self._db.execute(
+                    "DELETE FROM mfa_used_counters WHERE username = ?",
                     (username,),
                 )
                 self._db.execute(
@@ -445,6 +471,12 @@ class MfaStore:
         """Check a TOTP code or a recovery code for a confirmed user.
 
         A recovery code is consumed on use and cannot work twice.
+        A TOTP code is likewise single-use: the matched time counter
+        is recorded per user (``mfa_used_counters``) and any code
+        from that counter or an earlier one is refused as a replay,
+        even inside the +/-1 step clock-skew window. (Confirming an
+        enrolment does not consume its code, so the same code may
+        still be used for the first login; that login consumes it.)
         Unconfirmed or missing enrolments never verify.
         """
         username = _check_username(username)
@@ -458,9 +490,30 @@ class MfaStore:
                 return self._outcome(
                     username, "mfa_verify", False, "not_confirmed"
                 )
-            if verify_totp(row["secret"], code_or_recovery, at_time):
+            counter = _matched_counter(
+                row["secret"], code_or_recovery, at_time
+            )
+            if counter is not None:
+                with self._db:
+                    cursor = self._db.execute(
+                        "INSERT INTO mfa_used_counters "
+                        "(username, last_counter, used_at) "
+                        "VALUES (?, ?, ?) "
+                        "ON CONFLICT(username) DO UPDATE SET "
+                        "last_counter = excluded.last_counter, "
+                        "used_at = excluded.used_at "
+                        "WHERE excluded.last_counter > "
+                        "mfa_used_counters.last_counter",
+                        (username, counter, _now_text()),
+                    )
+                if cursor.rowcount > 0:
+                    return self._outcome(
+                        username, "mfa_verify", True,
+                        "totp_accepted", "totp",
+                    )
                 return self._outcome(
-                    username, "mfa_verify", True, "totp_accepted", "totp"
+                    username, "mfa_verify", False, "replayed_code",
+                    "totp",
                 )
             normalised = _normalise_recovery(code_or_recovery)
             if normalised:
@@ -487,6 +540,10 @@ class MfaStore:
             with self._db:
                 self._db.execute(
                     "DELETE FROM mfa_recovery_codes WHERE username = ?",
+                    (username,),
+                )
+                self._db.execute(
+                    "DELETE FROM mfa_used_counters WHERE username = ?",
                     (username,),
                 )
                 cursor = self._db.execute(

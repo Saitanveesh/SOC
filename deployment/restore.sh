@@ -17,6 +17,10 @@ fi
 if [ -f "$DATA_DIR/soc.pid" ] && kill -0 "$(cat "$DATA_DIR/soc.pid")" 2>/dev/null; then
   echo "ERROR: server is running. Run deployment/stop.sh first." >&2; exit 1
 fi
+if tar -tzf "$ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+  echo "ERROR: archive contains unsafe paths; refusing to restore." >&2
+  exit 1
+fi
 mkdir -p "$DATA_DIR"
 tar -xzf "$ARCHIVE" -C "$DATA_DIR"
 echo "Restored into $DATA_DIR. Verify with deployment/verify-install.sh, then start."

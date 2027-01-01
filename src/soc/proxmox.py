@@ -96,11 +96,18 @@ def sanitize_secret_text(text: Any, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         if secret:
             cleaned = cleaned.replace(secret, "[redacted]")
+            # A server may echo the secret percent-encoded.
+            encoded = _quote(secret)
+            if encoded != secret:
+                cleaned = cleaned.replace(encoded, "[redacted]")
             # Also the secret half of "user@realm!id=secret".
             if "=" in secret:
                 tail = secret.rsplit("=", 1)[-1]
                 if len(tail) >= 4:
                     cleaned = cleaned.replace(tail, "[redacted]")
+                    cleaned = cleaned.replace(
+                        _quote(tail), "[redacted]"
+                    )
     cleaned = "".join(
         char if char >= " " or char in "\n\t" else " " for char in cleaned
     ).strip()
@@ -122,7 +129,22 @@ def _host_allowed(host: str, allowlist: tuple[str, ...]) -> bool:
         return False
     if address.is_unspecified or address.is_multicast or address.is_link_local:
         return False
-    return bool(address.is_loopback or address.is_private)
+    # Explicit lab ranges only. ipaddress.is_private also covers
+    # documentation/reserved/CGNAT space (192.0.2.0/24, 240.0.0.0/4,
+    # 100.64.0.0/10, ...), which is not a lab LAN and must not pass
+    # the SSRF guard just for being non-global.
+    lab_networks = (
+        ipaddress.ip_network("127.0.0.0/8"),
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("::1/128"),
+        ipaddress.ip_network("fc00::/7"),
+    )
+    return any(
+        address.version == network.version and address in network
+        for network in lab_networks
+    )
 
 
 def parse_lab_https_url(
@@ -779,6 +801,22 @@ def _validate_operation_params(action: str, params: Any) -> dict:
             raise ProxmoxValidationError("full must be true or false")
     if action == "create_vm":
         cleaned["config"] = _validate_vm_config(cleaned["config"])
+    if "timeout" in cleaned and cleaned["timeout"] is not None:
+        timeout = cleaned["timeout"]
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, int)
+            or not 1 <= timeout <= 3600
+        ):
+            raise ProxmoxValidationError(
+                "timeout must be whole seconds from 1 to 3600"
+            )
+    if "description" in cleaned and cleaned["description"] is not None:
+        description = cleaned["description"]
+        if not isinstance(description, str) or len(description) > 512:
+            raise ProxmoxValidationError(
+                "description must be text up to 512 characters"
+            )
     try:
         json.dumps(cleaned)
     except (TypeError, ValueError):

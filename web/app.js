@@ -74,6 +74,9 @@ function label(key) { return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.to
 
 /* Generic dense table. preferred: column order; actions(row)->html (already escaped ids). */
 function table(rows, preferred, actions, emptyText) {
+  // Some API lists are plain strings (e.g. mock_services); wrap them
+  // so column lookup below cannot throw on a non-object row.
+  rows = (rows || []).map((r) => (isObj(r) ? r : { value: r }));
   if (!rows.length)
     return '<div class="empty">' + esc(emptyText || "No records. Nothing has been created or imported yet.") + "</div>";
   let cols = (preferred || []).filter((c) => rows.some((r) => r && c in r));
@@ -147,9 +150,16 @@ function showLogin() {
   document.getElementById("app-view").hidden = true;
   document.getElementById("login-view").hidden = false;
 }
+const STUDENT_PAGES = ["faculty", "settings"];
 function showApp() {
   document.getElementById("login-view").hidden = true;
   document.getElementById("app-view").hidden = false;
+  // Students may only use their faculty page and account settings;
+  // every other API page is viewer-rank and would only show 403s.
+  const student = currentUser && currentUser.role === "student";
+  document.querySelectorAll("#main-nav a").forEach((a) => {
+    a.hidden = student && !STUDENT_PAGES.includes(a.dataset.page);
+  });
   document.getElementById("user-box").innerHTML =
     "<div>" + esc(currentUser.username) + '</div><div class="role">' + esc(currentUser.role || "") + "</div>";
 }
@@ -157,8 +167,10 @@ async function refreshChrome() {
   try {
     const h = await get("/api/health");
     const badge = document.getElementById("health-badge");
-    const ok = h && (h.status === "ok" || h.ok === true || h.healthy === true);
-    badge.textContent = "API: " + (h && h.status ? h.status : ok ? "ok" : "unknown");
+    // /api/health reports integrity/services, not a top-level status.
+    const ok = h && (h.status === "ok" || h.ok === true || h.healthy === true ||
+      (h.integrity && h.integrity.ok === true));
+    badge.textContent = "API: " + (h && h.status ? h.status : ok ? "ok" : "check health");
     badge.className = "badge " + (ok ? "ok" : "warn");
   } catch (e) {
     const badge = document.getElementById("health-badge");
@@ -184,6 +196,8 @@ async function refreshChrome() {
 }
 async function navigate(page) {
   if (!PAGES[page]) page = "overview";
+  if (currentUser && currentUser.role === "student" &&
+      !STUDENT_PAGES.includes(page)) page = "faculty";
   currentPage = page;
   document.getElementById("page-title").textContent = PAGES[page];
   document.querySelectorAll("#main-nav a").forEach((a) =>
@@ -237,15 +251,15 @@ async function pageAssets() {
   const rows = items(await get("/api/assets"));
   const form = '<div class="panel"><h3>Add asset</h3><form class="inline" id="asset-form">' +
     '<label>Name <input name="name" required placeholder="monitor-01"></label>' +
-    '<label>Role <select name="role">' + options(["attacker", "victim", "monitor", "blue-team", "network", "other"]) + "</select></label>" +
-    '<label>Type <input name="type" placeholder="physical / vm / sensor"></label>' +
-    '<label>Hostname / address <input name="hostname" placeholder="role name, not a real address"></label>' +
-    '<label>OS <input name="os" placeholder="Windows / Linux"></label>' +
+    '<label>Role <select name="role">' + options(["attacker", "victim", "monitor", "blue_team"]) + "</select></label>" +
+    '<label>Host <input name="host" placeholder="role name, not a real address"></label>' +
+    '<label>Address <input name="address" placeholder="lab address from the config"></label>' +
+    '<label>OS <input name="operating_system" placeholder="Windows / Linux"></label>' +
     '<label>Status <select name="status">' + options(["active", "planned", "offline", "retired"]) + "</select></label>" +
     '<button class="btn primary" type="submit">Create asset</button></form>' +
     note("Use role names. Do not enter real lab addresses or credentials.") + "</div>";
   content(form + section("Assets", table(rows,
-    ["id", "name", "role", "type", "hostname", "address", "os", "status", "instance_id", "updated_at"],
+    ["id", "name", "role", "host", "address", "operating_system", "status", "instance_id", "updated_at"],
     (r) => actionBtn("asset-edit", r.id, "Edit") + actionBtn("asset-delete", r.id, "Delete", "danger"),
     "No assets yet. Add the attacker, victim, monitor and blue-team assets above.")));
   document.getElementById("asset-form").addEventListener("submit", async (e) => {
@@ -264,7 +278,7 @@ async function pageVms() {
     '<label>Template <select name="template_id">' +
       (templates.length ? options(templates, "id", "name") : '<option value="">(no templates returned)</option>') +
     "</select></label>" +
-    '<label>Role <select name="role">' + options(["victim", "attacker", "monitor", "blue-team", "other"]) + "</select></label>" +
+    '<label>Role <select name="role">' + options(["victim", "attacker", "monitor", "blue_team"]) + "</select></label>" +
     '<label>Instance ID <input name="instance_id" placeholder="PTI-01"></label>' +
     '<button class="btn primary" type="submit">Create VM</button></form>' +
     note("VM actions run against the configured hypervisor adapter. If it is a mock / not connected, " +
@@ -309,9 +323,9 @@ async function pageNetwork() {
 async function pageEvents() {
   const form = '<div class="panel"><h3>Import logs</h3><form id="import-form">' +
     '<div class="filters">' +
-    '<label>Format <select name="format">' + options(["wazuh", "suricata", "sysmon", "json", "generic"]) + "</select></label>" +
+    '<label>Format <select name="format">' + options(["wazuh", "suricata", "sysmon", "zeek", "linux"]) + "</select></label>" +
     '<label>Instance ID <input name="instance_id" placeholder="PTI-01"></label>' +
-    '<label>Exercise ID <input name="exercise_id" placeholder="optional"></label>' +
+    '<label>Exercise ID <input name="exercise_id" required placeholder="required"></label>' +
     '<label class="check"><input type="checkbox" name="synthetic" checked> Synthetic / demo data</label>' +
     '<button class="btn primary" type="submit">Import</button></div>' +
     '<label style="margin-top:8px">Log text (one record per line, exported from the tool)' +
@@ -332,7 +346,7 @@ async function pageEvents() {
     const qs = new URLSearchParams(Object.assign({ limit: "100", offset: "0" }, params || {}));
     const rows = items(await get("/api/events?" + qs.toString()));
     document.getElementById("event-results").innerHTML = table(rows,
-      ["id", "timestamp", "time", "kind", "severity", "source", "title", "message", "asset", "exercise_id", "instance_id"],
+      ["event_id", "id", "timestamp", "kind", "severity", "source", "summary", "title", "role", "exercise_id", "instance_id"],
       null, "No events match. Import logs above, or clear the filters.");
   }
   document.getElementById("event-filters").addEventListener("submit", async (e) => {
@@ -354,23 +368,24 @@ async function pageAlerts() {
   const rows = items(await get("/api/alerts"));
   content(note("Alerts raised from imported events. Acknowledge when an analyst picks one up; close when resolved.") +
     section("Alerts", table(rows,
-      ["id", "timestamp", "time", "severity", "status", "title", "message", "source", "asset", "exercise_id", "instance_id"],
-      (r) => actionBtn("alert-ack", r.id, "Acknowledge") + actionBtn("alert-close", r.id, "Close"),
+      ["alert_id", "event_id", "timestamp", "severity", "status", "summary", "title", "source", "exercise_id", "instance_id"],
+      (r) => actionBtn("alert-ack", r.alert_id || r.id, "Acknowledge") +
+        actionBtn("alert-close", r.alert_id || r.id, "Close"),
       "No alerts. Alerts appear after events are imported or an exercise runs.")));
 }
 
 async function pageIncidents() {
   const rows = items(await get("/api/incidents"));
   const form = '<div class="panel"><h3>Open incident</h3><form class="inline" id="incident-form">' +
-    '<label>Title <input name="title" required placeholder="Suspicious process on victim"></label>' +
-    '<label>Severity <select name="severity">' + options(["critical", "high", "medium", "low", "info"]) + "</select></label>" +
-    '<label>Exercise ID <input name="exercise_id"></label>' +
-    '<label>Instance ID <input name="instance_id" placeholder="PTI-01"></label>' +
-    '<label>Description <input name="description" placeholder="What was seen"></label>' +
+    '<label>Summary <input name="summary" required placeholder="Suspicious process on victim"></label>' +
+    '<label>Alert ID <input name="alert_id" required placeholder="from the Alerts page"></label>' +
+    '<label>Exercise ID <input name="exercise_id" required></label>' +
+    '<label>Instance ID <input name="instance_id" required placeholder="PTI-01"></label>' +
+    '<label>Assigned to <input name="assigned_to" placeholder="username"></label>' +
     '<button class="btn primary" type="submit">Create incident</button></form></div>';
   content(form + section("Incidents", table(rows,
-    ["id", "title", "severity", "status", "exercise_id", "instance_id", "created_at", "updated_at", "description"],
-    (r) => actionBtn("incident-status", r.id, "Change status"),
+    ["incident_id", "id", "summary", "status", "alert_id", "assigned_to", "exercise_id", "instance_id", "created_at", "updated_at"],
+    (r) => actionBtn("incident-status", r.incident_id || r.id, "Change status"),
     "No incidents yet. Open one above when an alert needs investigation.")));
   document.getElementById("incident-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -472,7 +487,7 @@ async function pageAi() {
   ]);
   const form = '<div class="panel"><h3>Analyse events</h3><form class="inline" id="ai-form">' +
     '<label>Instance ID <input name="instance_id" placeholder="PTI-01"></label>' +
-    '<label>Exercise ID <input name="exercise_id" placeholder="optional"></label>' +
+    '<label>Exercise ID <input name="exercise_id" required placeholder="required"></label>' +
     '<button class="btn primary" type="submit">Run analysis</button></form>' +
     note("Analysis is read-only and synthetic-only in this phase: it reads stored events and " +
       "suggests next steps. It does not run commands, and a human approves any response (Automation page).") +
@@ -536,7 +551,8 @@ async function pageReports() {
     note("Reports are generated from stored records. Demo / synthetic records stay labelled in the report.") +
     '<div id="report-out"></div></div>';
   const evForm = '<div class="panel"><h3>Add evidence note</h3><form class="inline" id="evidence-form">' +
-    '<label>Title <input name="title" required placeholder="Screenshot of alert"></label>' +
+    '<label>Name <input name="name" required placeholder="Screenshot of alert"></label>' +
+    '<label>SHA-256 <input name="sha256" required pattern="[0-9a-fA-F]{64}" placeholder="64 hex characters"></label>' +
     '<label>Exercise ID <input name="exercise_id"></label>' +
     '<label>Incident ID <input name="incident_id"></label>' +
     '<label>Note <input name="description" placeholder="Where the file is kept (outside Git)"></label>' +
@@ -544,7 +560,7 @@ async function pageReports() {
     '<button class="btn primary" type="submit">Add evidence</button></form>' +
     note("Keep real evidence files outside Git; record only a reference here.") + "</div>";
   content(form + evForm + section("Evidence", table(evidence,
-    ["id", "title", "exercise_id", "incident_id", "created_at", "description"],
+    ["evidence_id", "id", "name", "sha256", "exercise_id", "incident_id", "registered_at", "description"],
     null, "No evidence records yet.")));
   document.getElementById("report-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -586,6 +602,7 @@ async function pageHealth() {
     const services = h.services || h.checks || h.components;
     const rest = Object.assign({}, h);
     ["services", "checks", "components"].forEach((k) => delete rest[k]);
+    if (isObj(h.storage)) html += section("Storage", kvTable(h.storage));
     if (Object.keys(rest).length) html += section("Backend", kvTable(rest));
     if (Array.isArray(services))
       html += section("Services", table(services,
@@ -641,16 +658,21 @@ async function pageSettings() {
     '<div id="mfa-result"></div>' +
     note("Enrolment secret and recovery codes are shown once. Store them safely offline.") +
     "</div>";
-  content(form + userForm + mfaForm +
+  const isAdmin = currentUser && currentUser.role === "admin";
+  content((isAdmin ? form + userForm
+      : note("Platform settings, users and the audit log are admin-only. " +
+          "Your account settings (MFA and sessions) are below.")) + mfaForm +
     section("My sessions", table(sessions,
       ["created_at", "last_seen_at", "expires_at", "current"], null,
       "No sessions returned.")) +
-    section("Users", table(users, ["id", "username", "role", "created_at", "last_login"],
-      null, "No users returned (admin access may be required).")) +
-    section("Audit log", table(audit,
-      ["id", "timestamp", "time", "actor", "username", "action", "detail", "entity", "entity_id"],
-      null, "No audit records yet.")));
-  document.getElementById("settings-form").addEventListener("submit", async (e) => {
+    (isAdmin
+      ? section("Users", table(users, ["id", "username", "role", "created_at", "last_login"],
+          null, "No users returned.")) +
+        section("Audit log", table(audit,
+          ["id", "timestamp", "time", "actor", "username", "action", "detail", "entity", "entity_id"],
+          null, "No audit records yet."))
+      : ""));
+  if (isAdmin) document.getElementById("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     let parsed;
     try { parsed = JSON.parse(e.target.elements.settings.value); }
@@ -658,7 +680,7 @@ async function pageSettings() {
     try { await put("/api/settings", parsed); flash("Settings saved."); navigate("settings"); }
     catch (err) { flash(err.message, true); }
   });
-  document.getElementById("user-form").addEventListener("submit", async (e) => {
+  if (isAdmin) document.getElementById("user-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await post("/api/users", formData(e.target)); flash("User created."); navigate("settings"); }
     catch (err) { flash(err.message, true); }
@@ -868,6 +890,12 @@ async function pageSoar() {
 
 async function pageFaculty() {
   const role = currentUser && currentUser.role;
+  if (role !== "student" && role !== "faculty" && role !== "admin") {
+    content('<div class="empty">The faculty console is for faculty, ' +
+      "admin and student accounts. Your role (" + esc(role || "unknown") +
+      ") has no faculty records.</div>");
+    return;
+  }
   if (role === "student") {
     const [assignments, report] = await Promise.all([
       get("/api/faculty/assignments").then(items), get("/api/faculty/report")]);
@@ -992,7 +1020,12 @@ async function runAction(action, id) {
     }
     case "exercise-start": case "exercise-stop": case "exercise-complete": case "exercise-retest": {
       const verb = action.slice("exercise-".length);
-      await post("/api/exercises/" + enc + "/" + verb);
+      let body = {};
+      if (verb === "start") {
+        if (!confirm("Confirm a clean victim snapshot exists before starting.")) return;
+        body = { snapshot_confirmed: true };
+      }
+      await post("/api/exercises/" + enc + "/" + verb, body);
       flash("Exercise " + verb + " recorded."); return navigate("exercises");
     }
     case "exercise-response": {
@@ -1022,11 +1055,16 @@ async function runAction(action, id) {
     case "soar-advance": {
       const noteText = prompt("Manual confirmation note for this step:");
       if (!noteText) return;
-      const approver = prompt("Approver username (blank if step needs no approval):", "");
-      const approverRole = approver ? prompt("Approver role (admin/faculty/analyst):", "admin") : "";
+      // The approver is the signed-in person, never a typed-in name:
+      // approval steps must be advanced by the second person
+      // themselves, signed in with their own account.
+      const needsApproval = confirm(
+        "Does this step need approval? OK = I am the approver " +
+        "(not the requester). Cancel = no approval needed.");
       await post("/api/soar/runs/" + enc + "/advance",
-        { note: noteText, approved_by: approver || undefined,
-          approved_by_role: approverRole || undefined });
+        { note: noteText,
+          approved_by: needsApproval ? currentUser.username : undefined,
+          approved_by_role: needsApproval ? currentUser.role : undefined });
       flash("Playbook step recorded."); return navigate("soar");
     }
     case "soar-cancel": {

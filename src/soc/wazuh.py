@@ -82,10 +82,29 @@ class WazuhClient:
         if token is not None and (not isinstance(token, str)
                                   or not token.strip()):
             raise WazuhValidationError("wazuh token must be non-empty text")
+        if isinstance(token, str) and any(
+            char.isspace() or ord(char) < 32 for char in token.strip()
+        ):
+            raise WazuhValidationError(
+                "wazuh token must not contain spaces or control "
+                "characters (it is sent in an Authorization header)"
+            )
         if username is not None and (
             not isinstance(username, str) or not username.strip()
         ):
             raise WazuhValidationError("wazuh username must be non-empty text")
+        if isinstance(username, str) and (
+            ":" in username
+            or any(ord(char) < 32 for char in username)
+        ):
+            # A colon would corrupt the Basic-auth "user:password"
+            # pair and could authenticate as a different account.
+            raise WazuhValidationError(
+                "wazuh username must not contain ':' or control "
+                "characters"
+            )
+        if password is not None and not isinstance(password, str):
+            raise WazuhValidationError("wazuh password must be text")
         if not token and not (username and password):
             raise WazuhValidationError(
                 "wazuh credentials are missing; set a token, or a "

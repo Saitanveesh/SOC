@@ -76,6 +76,15 @@ def tls_errors(
         errors.append(
             "tls.require_tls is true but no certificate/key is configured"
         )
+    if cert and key and Path(cert).is_file() and Path(key).is_file():
+        # Files existing is not enough: a mismatched cert/key pair
+        # or a corrupt file must fail preflight, not first start.
+        try:
+            build_ssl_context(settings)
+        except (OSError, ssl.SSLError) as exc:
+            errors.append(
+                f"tls certificate/key could not be loaded: {exc}"
+            )
     return errors
 
 
@@ -91,6 +100,11 @@ def build_ssl_context(settings: dict) -> ssl.SSLContext | None:
     ca = settings.get("ca_path") or ""
     if ca:
         context.load_verify_locations(cafile=ca)
+        # Without verify_mode the CA above would be loaded but
+        # never used. OPTIONAL requests a client certificate when
+        # the browser has one, without locking out browsers that
+        # do not; it is not client-certificate authentication.
+        context.verify_mode = ssl.CERT_OPTIONAL
     return context
 
 

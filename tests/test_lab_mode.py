@@ -85,7 +85,7 @@ class ModeResolutionTests(unittest.TestCase):
             path.write_text(json.dumps({
                 "mode": "laboratory",
                 "instance_id": "PTI-02",
-                "proxmox": {"base_url": "https://192.0.2.10:8006",
+                "proxmox": {"base_url": "https://192.168.50.10:8006",
                             "node": "pve1"},
             }))
             config = resolve_config(environ={"SOC_CONFIG": str(path)})
@@ -303,9 +303,9 @@ class AdapterLabellingTests(unittest.TestCase):
 
     def test_missing_secret_env_is_unavailable_not_crash(self):
         config = lab_config(
-            proxmox={"base_url": "https://192.0.2.10:8006",
+            proxmox={"base_url": "https://192.168.50.10:8006",
                      "node": "pve1"},
-            wazuh={"base_url": "https://192.0.2.30:55000",
+            wazuh={"base_url": "https://192.168.50.30:55000",
                    "username": "soc-reader"},
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -328,9 +328,9 @@ class AdapterLabellingTests(unittest.TestCase):
 
     def test_configured_clients_built_from_env_secrets(self):
         config = lab_config(
-            proxmox={"base_url": "https://192.0.2.10:8006",
+            proxmox={"base_url": "https://192.168.50.10:8006",
                      "node": "pve1"},
-            wazuh={"base_url": "https://192.0.2.30:55000",
+            wazuh={"base_url": "https://192.168.50.30:55000",
                    "username": "soc-reader"},
         )
 
