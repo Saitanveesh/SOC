@@ -8,9 +8,10 @@ alert acknowledgement state, evidence registration with a custody
 log, an audit log, and backup/restore of the database file.
 
 Everything is local and offline. External tools (Wazuh, Suricata,
-Zeek, Proxmox, a local AI model) are *not* connected by this code;
-their registry entries say so plainly with ``mock: true`` and status
-``not_connected``. Only the database entry is a real check.
+Zeek, Proxmox, a local AI model) are connected through the adapter
+layer (:mod:`soc.adapters`): in laboratory mode an unconfigured or
+unreachable tool is reported down/unavailable, never as a healthy
+mock; mock labelling exists only for development mode and tests.
 
 Passwords are never stored or returned in plain text. Session
 tokens are returned to the caller once; only their SHA-256 hash is
@@ -235,7 +236,10 @@ class Platform:
     # -- users and sessions ----------------------------------------
 
     @_locked
-    def create_user(self, username: str, password: str, role: str) -> dict:
+    def create_user(
+        self, username: str, password: str, role: str,
+        *, strong_password: bool = False,
+    ) -> dict:
         """Create a local user; only a salted hash is stored."""
         username = _text(username, "username")
         if not _USERNAME.match(username):
@@ -247,6 +251,12 @@ class Platform:
             raise ValueError("password must not be empty")
         if len(password) > 1024:
             raise ValueError("password is too long")
+        if strong_password:
+            from .mode import password_policy_errors
+
+            problems = password_policy_errors(password, username)
+            if problems:
+                raise ValueError("; ".join(problems))
         if role not in USER_ROLES:
             raise ValueError(f"role must be one of {', '.join(USER_ROLES)}")
         salt = secrets.token_bytes(16)
@@ -357,6 +367,56 @@ class Platform:
             "ORDER BY username"
         ).fetchall()
         return [dict(row) for row in rows]
+
+    @_locked
+    def verify_password(self, username: str, password: str) -> bool:
+        """True when the password matches, without creating a session."""
+        if not isinstance(username, str) or not isinstance(password, str):
+            return False
+        row = self._db.execute(
+            "SELECT * FROM platform_users WHERE username = ?", (username,)
+        ).fetchone()
+        if row is None:
+            hashlib.pbkdf2_hmac(
+                "sha256", password.encode(), b"\0" * 16, _PBKDF2_ITERATIONS
+            )
+            return False
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(),
+            bytes.fromhex(row["salt"]), row["iterations"],
+        )
+        return hmac.compare_digest(digest.hex(), row["password_hash"])
+
+    @_locked
+    def has_demo_credentials(self) -> list[str]:
+        """Usernames still using a known public demo password."""
+        from .mode import DEMO_CREDENTIALS
+
+        found = []
+        for username, password in DEMO_CREDENTIALS.items():
+            if self.verify_password(username, password):
+                found.append(username)
+        return found
+
+    @_locked
+    def delete_user(self, username: str) -> bool:
+        """Delete a user and their sessions (demo cleanup, admin use)."""
+        with self._db:
+            self._db.execute(
+                "DELETE FROM platform_sessions WHERE username = ?",
+                (username,),
+            )
+            cursor = self._db.execute(
+                "DELETE FROM platform_users WHERE username = ?", (username,)
+            )
+        return cursor.rowcount > 0
+
+    @_locked
+    def has_admin(self) -> bool:
+        row = self._db.execute(
+            "SELECT COUNT(*) AS n FROM platform_users WHERE role = 'admin'"
+        ).fetchone()
+        return bool(row and row["n"])
 
     # -- audit ------------------------------------------------------
 
@@ -685,13 +745,30 @@ class Platform:
         return [by_name[name] for name in SERVICES if name in by_name]
 
     @_locked
-    def check_health(self) -> list[dict]:
+    def update_service(self, name: str, status: str, detail: str,
+                       mock: bool) -> dict:
+        """Record one service state from the adapter layer."""
+        if name not in SERVICES:
+            raise ValueError(f"unknown service {name!r}")
+        with self._db:
+            self._db.execute(
+                "UPDATE platform_services SET status = ?, detail = ?, "
+                "mock = ?, last_checked = ? WHERE name = ?",
+                (status, detail[:_MAX_TEXT], 1 if mock else 0,
+                 _now_text(), name),
+            )
+        return {s['name']: s for s in self.list_services()}[name]
+
+    @_locked
+    def check_health(self, external: dict | None = None) -> list[dict]:
         """Refresh service states and return them.
 
-        The database is really checked. External tools stay
-        ``not_connected`` and ``mock: true`` because this build has
-        no live connection to them; the check only records when
-        that was last confirmed.
+        The database is really checked. External tool states come
+        from the adapter layer when supplied (``external`` maps a
+        service name to a health dict); without it they stay
+        ``not_connected`` — in laboratory mode the server always
+        supplies adapter states, so unavailable tools read as down,
+        never as healthy mocks.
         """
         now = _now_text()
         integrity = self.integrity_check()
@@ -707,11 +784,26 @@ class Platform:
                 ),
             )
             for name in EXTERNAL_SERVICES:
-                self._db.execute(
-                    "UPDATE platform_services SET status = 'not_connected', "
-                    "mock = 1, last_checked = ? WHERE name = ?",
-                    (now, name),
-                )
+                state = (external or {}).get(name)
+                if isinstance(state, dict):
+                    self._db.execute(
+                        "UPDATE platform_services SET status = ?, "
+                        "detail = ?, mock = ?, last_checked = ? "
+                        "WHERE name = ?",
+                        (
+                            str(state.get("status", "down"))[:64],
+                            str(state.get("detail", ""))[:_MAX_TEXT],
+                            1 if state.get("mock") else 0,
+                            now, name,
+                        ),
+                    )
+                else:
+                    self._db.execute(
+                        "UPDATE platform_services SET "
+                        "status = 'not_connected', mock = 1, "
+                        "last_checked = ? WHERE name = ?",
+                        (now, name),
+                    )
         return self.list_services()
 
     # -- settings ----------------------------------------------------

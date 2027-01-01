@@ -1,0 +1,46 @@
+#cloud-config
+# TEMPLATE ONLY - Ubuntu autoinstall answer file.
+# Copy this file locally, replace every {{PLACEHOLDER}} and CONFIGURE
+# value, and review it with the project lead before use. Never commit
+# the filled copy.
+#
+# Install only from the official Ubuntu image. Verify the image
+# checksum against the vendor value before installation (see
+# README.md in this folder). Packages come from the approved offline
+# package, not from the internet: the exercise network is isolated.
+autoinstall:
+  version: 1
+  locale: "{{LOCALE}}"
+  keyboard:
+    layout: "{{KEYBOARD_LAYOUT}}"
+  identity:
+    hostname: "{{COMPUTER_NAME}}"
+    # Fictional training user only.
+    username: "{{LOCAL_USER_NAME}}"
+    realname: "{{LOCAL_USER_DISPLAY_NAME}}"
+    # CONFIGURE: the administrator generates a password hash locally
+    # at build time and puts it only in the local filled copy.
+    # No real hash is ever committed to this repository.
+    password: "CONFIGURE"
+  ssh:
+    # Keep SSH off unless an approved exercise pack needs it and the
+    # instructor enables it for that exercise only.
+    install-server: false
+    allow-pw: false
+  storage:
+    layout:
+      name: direct
+  packages:
+    # CONFIGURE: exact offline package names, confirmed after the
+    # hardware survey. Examples of the kind of package expected:
+    # auditd and the Wazuh agent are installed from the offline
+    # package after first boot, not downloaded here.
+    - "{{APPROVED_PACKAGE_1}}"
+  late-commands:
+    - echo "Install auditd and the Wazuh agent from the approved offline package, then take the clean-install snapshot." > /target/root/NEXT-STEPS.txt
+  user-data:
+    timezone: "{{TIME_ZONE}}"
+    # No external time source: the lab uses its internal time server,
+    # configured locally after installation.
+    ntp:
+      enabled: false

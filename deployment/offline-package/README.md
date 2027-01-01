@@ -1,0 +1,65 @@
+# Offline package
+
+The laboratory works with no internet. This folder builds and
+verifies the package that is carried in through the approved
+process: the repository software plus one slot for each installer
+or media file that must come from an official source.
+
+| File | Purpose |
+| --- | --- |
+| `package-slots.example.json` | Slots for Wazuh, Suricata, Zeek, Sysmon, Windows media, Ubuntu image, Windows Server media and approved applications |
+| `build-offline-package.py` | Writes `manifest.json` with SHA-256 checksums; optionally writes a zip |
+| `verify-offline-package.py` | Checks a manifest against the files on disk |
+
+## How it works
+
+1. On an approved preparation computer, obtain each installer and
+   media file **only from its official source**, under a valid
+   licence. Verify each vendor checksum before anything else.
+2. Copy `package-slots.example.json` locally and fill in every
+   `CONFIGURE` value: official source, file name, SHA-256 checksum
+   and the local path of the prepared file. Never commit the filled
+   copy, and never commit installers or media.
+3. Build the manifest (and a zip, if wanted):
+
+   ```bash
+   python3 deployment/offline-package/build-offline-package.py \
+       --slots /path/to/filled-slots.json \
+       --manifest /path/to/manifest.json \
+       --out /path/to/offline-package.zip
+   ```
+
+   Repository software files are listed with checksums. A slot is
+   `present` only when its file exists and its checksum matches.
+   Slots still marked `CONFIGURE` are listed under
+   `missing_configure` and the package is **not** ready.
+4. Verify before transfer, and again after unpacking in the
+   laboratory:
+
+   ```bash
+   # Repository checkout (slots may still be missing in dev mode)
+   python3 deployment/offline-package/verify-offline-package.py \
+       /path/to/manifest.json --root . --dev
+
+   # Laboratory check: missing CONFIGURE slots fail
+   python3 deployment/offline-package/verify-offline-package.py \
+       /path/to/manifest.json --root .
+
+   # Unpacked package folder (manifest inside it)
+   python3 deployment/offline-package/verify-offline-package.py \
+       /path/to/package/manifest.json --root /path/to/package
+   ```
+
+   `--dev` turns missing-slot failures into warnings so developers
+   can verify the repository part early. Repository checksum
+   mismatches always fail. Without `--dev`, a missing or
+   unconfigured required slot fails: do not use that package in
+   the laboratory.
+5. Transfer through the approved process into private laboratory
+   storage. Test installation with external connectivity
+   disconnected before any exercise.
+
+Both scripts use only the Python standard library and download
+nothing. Product keys and licence details never enter the package
+manifest or this repository; the administrator activates licences
+locally.

@@ -1,0 +1,84 @@
+{
+  "template_id": "employee-workstation",
+  "description": "Fictional employee workstation for training. Every person, address and document is invented.",
+  "fictional_users": [
+    {
+      "username": "aisha.example",
+      "display_name": "Aisha Example",
+      "role": "Finance assistant",
+      "department": "Finance",
+      "email": "aisha@example.example",
+      "fictional": true
+    },
+    {
+      "username": "rohan.example",
+      "display_name": "Rohan Example",
+      "role": "Support technician",
+      "department": "IT Support",
+      "email": "rohan@example.example",
+      "fictional": true
+    },
+    {
+      "username": "meera.example",
+      "display_name": "Meera Example",
+      "role": "Team lead",
+      "department": "Operations",
+      "email": "meera@example.example",
+      "fictional": true
+    }
+  ],
+  "approved_applications": [
+    {
+      "name": "CONFIGURE: approved web browser",
+      "version": "CONFIGURE",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Internal training pages only"
+    },
+    {
+      "name": "CONFIGURE: approved office suite",
+      "version": "CONFIGURE",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Open synthetic documents"
+    },
+    {
+      "name": "CONFIGURE: approved PDF reader",
+      "version": "CONFIGURE",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Open synthetic documents"
+    },
+    {
+      "name": "CONFIGURE: approved training application",
+      "version": "CONFIGURE",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Instructor-approved training service"
+    }
+  ],
+  "browser_settings": {
+    "homepage": "CONFIGURE: internal training page",
+    "search_engine": "none (offline laboratory)",
+    "downloads": "disabled or instructor-approved folder only",
+    "extensions": "none unless approved and installed offline",
+    "notes": "No external sites. The exercise network has no internet route."
+  },
+  "desktop_settings": {
+    "wallpaper": "plain laboratory wallpaper labelled TRAINING",
+    "screen_lock_minutes": 10,
+    "taskbar_or_dock": "approved applications only",
+    "notes": "Fictional documents on the desktop are clearly labelled."
+  },
+  "synthetic_document_folders": [
+    "Documents/Training",
+    "Documents/Finance-Examples",
+    "Documents/Operations-Examples",
+    "Desktop/Training-Shortcuts"
+  ],
+  "notes": [
+    "Create fictional local accounts by hand as the instructor directs; setup scripts only print the steps.",
+    "Install approved applications only from the verified offline package.",
+    "Never copy real personal or college documents onto a training workstation."
+  ]
+}

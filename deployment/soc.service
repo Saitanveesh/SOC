@@ -15,7 +15,7 @@ Group={{SOC_USER}}
 WorkingDirectory={{SOC_INSTALL_DIR}}
 Environment=PYTHONPATH={{SOC_INSTALL_DIR}}/src
 EnvironmentFile=-{{SOC_DATA_DIR}}/soc.env
-ExecStart=/usr/bin/python3 -m soc serve --db {{SOC_DATA_DIR}}/soc.db --host 127.0.0.1 --port 8765
+ExecStart=/usr/bin/python3 -m soc serve --db {{SOC_DATA_DIR}}/soc.db --host 127.0.0.1 --port 8765 --mode laboratory --config {{SOC_DATA_DIR}}/lab-config.json
 Restart=on-failure
 RestartSec=5
 # Hardening: the service needs only its data directory.

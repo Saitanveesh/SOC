@@ -19,7 +19,9 @@ This file records the proposed shared design for approval by the project lead. O
 
 | D13 | Python for configuration, monitoring integration, automation and local model work; Rust only for measured performance or isolation needs | Agreed development direction |
 | D14 | Platform backend in Python standard library only and console in vanilla HTML/CSS/JS with no build step, so the whole platform installs and runs offline with zero downloads (supersedes the earlier FastAPI/React/PostgreSQL idea for phase 8) | Agreed development direction |
-| D15 | Mock boundaries stay explicit: hypervisor, live monitoring, network values and isolation are mock / not connected and labelled in the UI until the physical pilot passes acceptance; demo data is synthetic and banner-labelled | Agreed scope |
+| D15 | Mock boundaries stay explicit and development-only: in laboratory mode unavailable infrastructure is reported down/unavailable, never substituted with mocks or synthetic records; demo data is synthetic, banner-labelled and refused in laboratory mode | Agreed scope |
+| D17 | Development mode and laboratory mode are separate (SOC_MODE); laboratory mode is fail-closed: no demo seed/credentials, no synthetic records, real Proxmox/Wazuh adapters or honest DOWN, isolation attestation and unique strong admin credentials required, state-changing VM operations need admin approval by a different person | Agreed scope |
+| D18 | First physical deployment and testing happen directly in the college Cyber Range, not on a personal laptop; software and integrations are prepared beforehand, lab time is configuration and real validation | Agreed scope |
 | D16 | Rust rewrite not justified for the pilot: measured pipeline throughput on synthetic logs is adequate in Python; revisit only if sustained real-time load or the 50-workstation stage shows a measured need | Agreed development direction |
 
 ## Open questions

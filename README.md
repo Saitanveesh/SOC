@@ -32,6 +32,7 @@ flowchart LR
 | [Infrastructure preparation](docs/infrastructure.md) | Templates and the hardware survey checklist |
 | [Monitoring pipeline](docs/monitoring-pipeline.md) | Offline log import, event storage, incidents, measured performance |
 | [Platform](docs/platform.md) | Web console, backend, roles, mock boundaries |
+| [Lab deployment guide](docs/lab-deployment-guide.md) | Step-by-step first deployment in the college lab |
 | [Deployment](docs/deployment.md) | Offline install, run, backup, physical-setup checklist |
 | [Contributing](CONTRIBUTING.md) | How the team works |
 | [Agent instructions](AGENTS.md) | What coding assistants must read and follow |
@@ -53,7 +54,7 @@ flowchart LR
 
 ## Status
 
-Platform software exists for local/demo use: a Python standard-library backend with login and roles, a vanilla-JS web console (fourteen pages: overview, assets, VMs, network, events, alerts, incidents, exercises, sandbox, automation, AI analysis, reports, health, settings), validated configuration, an offline pipeline that imports exported Wazuh/Suricata/Sysmon logs into a persistent local event store, an optional synthetic-only AI module with human approval, offline deployment scripts, infrastructure templates and automated tests. Demo data is synthetic and labelled; VM control and live monitoring are mock / not connected and badged as such (see [docs/platform.md](docs/platform.md)). **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Keep real lab settings and evidence outside Git, even if this repository becomes private.
+Platform software is prepared for laboratory deployment: a Python standard-library backend with login and roles, a vanilla-JS web console (fourteen pages), validated configuration, real Proxmox and Wazuh API clients, continuous ingestion of Wazuh/Suricata/Zeek/Sysmon/Linux logs into a persistent local event store, VM profiles and employee workstation templates, instructor exercise packs, an optional AI module with human approval and rule fallback, offline deployment scripts and automated tests. Development mode uses labelled demo data and mock adapters for tests; laboratory mode refuses demo credentials, mocks and synthetic records and reports unavailable infrastructure as down (see [docs/lab-deployment-guide.md](docs/lab-deployment-guide.md)). **The cyber range is not operational yet.** Nothing has been deployed or tested in the college lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Keep real lab settings and evidence outside Git, even if this repository becomes private.
 
 ## Run the demo (4 commands)
 

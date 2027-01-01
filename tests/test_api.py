@@ -359,6 +359,10 @@ class ApiTests(unittest.TestCase):
             {"name": "audit-asset", "role": "monitor",
              "instance_id": "PTI-01", "operating_system": "Linux"},
         )
+        # Audit log is admin-only (security review 2027-01-01).
+        status, _, _ = self.client.call("GET", "/api/audit?limit=100")
+        self.assertEqual(status, 403)
+        self.client.login("admin")
         status, _, body = self.client.call("GET", "/api/audit?limit=100")
         self.assertEqual(status, 200)
         actions = {(entry["actor"], entry["action"], entry["result"])

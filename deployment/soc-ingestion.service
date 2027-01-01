@@ -1,0 +1,29 @@
+# SOC continuous ingestion systemd unit TEMPLATE (laboratory mode).
+# Tails real Wazuh/Suricata/Zeek/Sysmon/Linux log files named in the
+# private lab config. Review every {{PLACEHOLDER}} before installing.
+#   sudo cp deployment/soc-ingestion.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now soc-ingestion
+[Unit]
+Description=SOC continuous log ingestion (laboratory mode)
+After=network.target soc.service
+
+[Service]
+Type=simple
+User={{SOC_USER}}
+Group={{SOC_USER}}
+WorkingDirectory={{SOC_INSTALL_DIR}}
+Environment=PYTHONPATH={{SOC_INSTALL_DIR}}/src
+Environment=SOC_MODE=laboratory
+EnvironmentFile=-{{SOC_DATA_DIR}}/soc.env
+ExecStart=/usr/bin/python3 -m soc ingestion run --db {{SOC_DATA_DIR}}/soc.db --config {{SOC_DATA_DIR}}/lab-config.json --mode laboratory
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths={{SOC_DATA_DIR}}
+# Log files are read-only inputs; add their directories here if needed:
+# ReadOnlyPaths={{LOG_DIR}}
+
+[Install]
+WantedBy=multi-user.target

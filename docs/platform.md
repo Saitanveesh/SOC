@@ -5,11 +5,19 @@ console students and instructors use, the backend behind it, and — just
 as important — what is real, what is mock (fake, for development), and
 what is not connected yet.
 
-**Honest status:** the platform software runs locally and offline with
-synthetic (made-up) demo data. **The cyber range is not operational.**
-No lab hardware has been surveyed or installed, no live Wazuh/Suricata/
-Proxmox connection exists, and all lab acceptance checks
+**Honest status:** the platform software is prepared for direct
+deployment in the college Cyber Range, with real Proxmox and Wazuh
+API clients and continuous log ingestion. **The cyber range is not operational yet.** Nothing has been deployed or tested on lab
+hardware, and all lab acceptance checks
 ([tests/acceptance.md](../tests/acceptance.md)) are still not run.
+See [lab-deployment-guide.md](lab-deployment-guide.md).
+
+**Two modes.** Development mode allows labelled demo data and mock
+adapters for automated tests. Laboratory mode is fail-closed: demo
+seed and demo credentials are refused, synthetic records are
+rejected, unavailable infrastructure shows as down/unavailable,
+and state-changing VM operations need admin approval. The console
+banner always shows the mode.
 
 ## How it fits together
 
@@ -28,9 +36,8 @@ flowchart LR
     AUTO --> DB
     AI --> DB
     REP --> DB
-    CORE -.->|mock adapter<br/>not connected| HV[Proxmox / hypervisor<br/>later, after survey]
-    PIPE -.->|offline log import<br/>today| LOGS[Exported Wazuh /<br/>Suricata / Sysmon logs]
-    PIPE -.->|live feed<br/>later| MON[Wazuh + Suricata<br/>in the lab]
+    CORE -->|real API, approval-gated| HV[Proxmox host<br/>in the lab]
+    PIPE -->|continuous ingestion| MON[Wazuh / Suricata / Zeek /<br/>Sysmon / Linux logs in the lab]
 ```
 
 - **Browser console (`web/`)** — plain HTML, CSS and JavaScript. No
@@ -43,9 +50,10 @@ flowchart LR
   users (passwords hashed, never plain), assets, VMs, events, alerts,
   incidents, exercises, responses, evidence notes, settings and the
   audit log. Back it up with `deployment/backup.sh`.
-- **Event pipeline** — today it imports exported log files offline
-  (Wazuh, Suricata, Sysmon). A live feed from lab sensors comes only
-  after the physical pilot is built and accepted.
+- **Event pipeline** — continuous ingestion tails the real log
+  files (Wazuh, Suricata, Zeek, Sysmon, Linux) with offset
+  persistence, rotation handling and duplicate detection. Offline
+  import of exported files still works for development.
 
 ## The fourteen console pages
 
@@ -81,20 +89,22 @@ flowchart LR
 | `automation/templates/` | Planning templates for the physical lab stack |
 | `tests/` | Automated tests on synthetic data; lab acceptance checks |
 
-## Mock boundaries — what is not real yet
+## Mock boundaries — development only, never in the lab
 
-The console labels these in the UI (demo banner, "mock / not connected"
-badges, synthetic chips). Never present mock output as lab evidence.
+Mocks exist only for automated development tests. In laboratory
+mode they are refused: a tool that is not configured or not
+reachable shows as down/unavailable with a reason. Never present
+mock output as lab evidence.
 
 | Area | Today | Becomes real when |
 | --- | --- | --- |
-| VM start/stop/snapshot | Mock hypervisor adapter; records change, no machine runs | Proxmox host surveyed, installed, isolation verified |
+| VM start/stop/snapshot | Real Proxmox API client, approval-gated; mock only in dev tests | Proxmox host installed in lab, token + TLS configured |
 | Network values | Placeholder records | Physical network designed and approved |
-| Monitoring feed | Offline import of exported logs | Wazuh/Suricata installed in the lab, known events verified |
-| Sandbox isolation | Reported state only | Acceptance tests prove isolation and snapshot restore |
+| Monitoring feed | Continuous ingestion + Wazuh API health; tested on sample files/fake transports | Wazuh/Suricata/Zeek installed in lab, known events verified |
+| Sandbox isolation | Checklist + signed attestation; software cannot prove physical isolation | Acceptance tests prove isolation and snapshot restore |
 | AI analysis | Rule-based, synthetic events only, read-only | Manual pilot passes; local model chosen after survey |
 | Automation responses | Approval records only; nothing executes | Verified manual procedure exists to automate |
-| Demo data | Seeded synthetic records, labelled | Deleted or left labelled; never mixed silently with real records |
+| Demo data | Development mode only, labelled; refused in laboratory mode | Deleted before lab use; demo credentials block lab startup |
 
 ## Roles and access (RBAC)
 

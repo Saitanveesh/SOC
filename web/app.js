@@ -163,8 +163,18 @@ async function refreshChrome() {
     badge.textContent = "API: unreachable"; badge.className = "badge bad";
   }
   try {
+    const mode = await get("/api/mode");
+    const lab = mode && mode.laboratory;
+    const badge = document.getElementById("mode-badge");
+    badge.textContent = lab ? "LABORATORY MODE" : "DEVELOPMENT MODE — DEMO DATA";
+    badge.className = "badge " + (lab ? "lab" : "warn");
+    document.getElementById("lab-banner").hidden = !lab;
+    if (lab) document.getElementById("demo-banner").hidden = true;
+  } catch (e) { /* mode badge stays as checking */ }
+  try {
     const ov = await get("/api/overview");
-    document.getElementById("demo-banner").hidden = !(ov && ov.demo_data);
+    if (!(ov && ov.mode === "laboratory"))
+      document.getElementById("demo-banner").hidden = !(ov && ov.demo_data);
     const mocks = ov && ov.mock_services;
     const hasMock = Array.isArray(mocks) ? mocks.length > 0 : !!mocks;
     document.getElementById("mock-badge").hidden = !hasMock;
@@ -205,6 +215,15 @@ async function pageOverview() {
         ["service", "name", "status", "connected", "detail"],
         null, "No mock services reported.")
     : note("No mock / not-connected services reported by the API."));
+  if (ov && ov.adapters && Object.keys(ov.adapters).length) {
+    const rows = Object.keys(ov.adapters).map((k) => {
+      const a = ov.adapters[k] || {};
+      return { adapter: k, status: a.status || "unknown",
+               mock: a.mock === true, detail: a.detail || "" };
+    });
+    html += section("Infrastructure adapters", table(rows,
+      ["adapter", "status", "mock", "detail"]));
+  }
   const health = ov && ov.health;
   html += section("Health summary", Array.isArray(health)
     ? table(health, ["name", "service", "status", "detail", "checked_at"])

@@ -5,12 +5,12 @@ network or shell facilities at all. It proves the code cannot make
 external calls, not that a future lab is isolated (that is a lab
 acceptance test).
 
-Two precise relaxations exist for the platform server: ``http.server``
-may be imported only by ``src/soc/server.py`` (the local web server,
-loopback by default) and ``http.client`` only by
-``src/soc/ai_service.py`` (the local-model client, which refuses
-non-loopback/non-private endpoints). Everything else network- or
-shell-shaped stays banned everywhere.
+Precise relaxations exist for local/lab services: ``http.server``
+only by ``src/soc/server.py`` (loopback by default) and
+``http.client`` only by ``ai_service.py`` (local model, refuses
+non-local endpoints), ``proxmox.py`` and ``wazuh.py`` (real lab
+API clients, HTTPS + private/allowlisted hosts only). Everything
+else network- or shell-shaped stays banned everywhere.
 """
 
 import ast
@@ -32,6 +32,8 @@ BANNED_MODULES = {
 ALLOWED_HTTP_IMPORTS = {
     "server.py": {"http.server"},
     "ai_service.py": {"http.client"},
+    "proxmox.py": {"http.client"},
+    "wazuh.py": {"http.client"},
 }
 BANNED_CALLS = {"system", "popen", "eval", "exec"}
 

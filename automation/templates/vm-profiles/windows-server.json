@@ -1,0 +1,51 @@
+{
+  "profile_id": "windows-server-training",
+  "display_name": "Windows Server training machine",
+  "os": "Windows Server (version CONFIGURE)",
+  "role": "victim",
+  "cpu": 4,
+  "cpu_cores": 4,
+  "memory_mb": 8192,
+  "disk_gb": 80,
+  "firmware": "uefi",
+  "network_segment": "exercise",
+  "official_media": {
+    "source": "CONFIGURE",
+    "filename": "CONFIGURE",
+    "sha256": "CONFIGURE"
+  },
+  "licence_note": "Use only official licensed media. The administrator records the licence type and offline activation method in the private local inventory and activates the machine locally. No product key is stored in this repository.",
+  "guest_agents": [
+    "sysmon",
+    "wazuh-agent"
+  ],
+  "snapshot_plan": [
+    "clean-install",
+    "training-baseline"
+  ],
+  "isolation": {
+    "host_sharing": false,
+    "external_network": false,
+    "clipboard_sharing": false
+  },
+  "applications": [
+    {
+      "name": "CONFIGURE: approved training web application",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Internal training service for exercises"
+    },
+    {
+      "name": "CONFIGURE: approved internal DNS service",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Resolve internal training names only"
+    }
+  ],
+  "notes": [
+    "Planning template only. Build after the hardware survey, lead approval and faculty approval.",
+    "Verify the official media checksum before installation (see README.md in this folder).",
+    "Fictional accounts and synthetic documents only. No real personal data.",
+    "Take the clean-install snapshot after installation and agents, then training-baseline after the workstation setup. Test restore before any exercise."
+  ]
+}
