@@ -30,6 +30,7 @@ flowchart LR
 | [Acceptance tests](tests/acceptance.md) | How to prove it works |
 | [Development guide](docs/development.md) | Set up, run tests and understand the foundation code |
 | [Infrastructure preparation](docs/infrastructure.md) | Templates and the hardware survey checklist |
+| [Monitoring pipeline](docs/monitoring-pipeline.md) | Offline log import, event storage, incidents, measured performance |
 | [Contributing](CONTRIBUTING.md) | How the team works |
 | [Agent instructions](AGENTS.md) | What coding assistants must read and follow |
 
@@ -48,4 +49,4 @@ flowchart LR
 
 ## Status
 
-Foundation code exists for local development: validated configuration, monitoring record formats with synthetic samples, an optional synthetic-only AI module with human approval, infrastructure templates and automated tests. **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.
+Foundation code exists for local development: validated configuration, monitoring record formats with synthetic samples, an offline pipeline that imports exported Wazuh/Suricata/Sysmon logs into a persistent local event store with duplicate detection and incident records, an optional synthetic-only AI module with human approval, infrastructure templates and automated tests. **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.

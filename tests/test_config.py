@@ -197,5 +197,48 @@ class LoadConfigFailureTests(unittest.TestCase):
             self.assertGreater(len(caught.exception.errors), 3)
 
 
+class NetworkConsistencyTests(unittest.TestCase):
+    """Review fixes: addresses must sit in their role's network."""
+
+    def test_role_address_in_wrong_network_rejected(self):
+        config = helpers.mutated_config(
+            lambda c: c["roles"]["victim"].update(address="198.51.100.20")
+        )
+        errors = validate_config(config)
+        self.assertTrue(any("not inside the exercise" in e for e in errors))
+
+    def test_monitor_address_must_be_management(self):
+        config = helpers.mutated_config(
+            lambda c: c["roles"]["monitor"].update(
+                management_address="192.0.2.30"
+            )
+        )
+        errors = validate_config(config)
+        self.assertTrue(any("not inside the management" in e for e in errors))
+
+    def test_subnet_must_be_network_address(self):
+        config = helpers.mutated_config(
+            lambda c: c["network"].update(exercise_subnet="192.0.2.10/24")
+        )
+        errors = validate_config(config)
+        self.assertTrue(any("network address" in e for e in errors))
+
+    def test_time_server_must_be_an_address(self):
+        config = helpers.mutated_config(
+            lambda c: c["network"].update(internal_time_server="time-server")
+        )
+        errors = validate_config(config)
+        self.assertTrue(any("internal_time_server" in e for e in errors))
+
+    def test_mirror_source_and_destination_must_differ(self):
+        config = helpers.mutated_config(
+            lambda c: c["network"].update(
+                mirror_destination=c["network"]["mirror_source"]
+            )
+        )
+        errors = validate_config(config)
+        self.assertTrue(any("mirror_destination" in e for e in errors))
+
+
 if __name__ == "__main__":
     unittest.main()

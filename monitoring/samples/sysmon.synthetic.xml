@@ -1,0 +1,31 @@
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Sysmon" />
+      <EventID>1</EventID>
+      <TimeCreated SystemTime="2026-01-01T10:04:00.0000000Z" />
+      <Computer>fictional-windows-victim</Computer>
+      <Channel>Microsoft-Windows-Sysmon/Operational</Channel>
+    </System>
+    <EventData>
+      <Data Name="UtcTime">2026-01-01 10:04:00.000</Data>
+      <Data Name="Image">C:\FictionalApps\training-app.exe</Data>
+      <Data Name="User">FICTIONAL\fictional.employee</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Sysmon" />
+      <EventID>11</EventID>
+      <TimeCreated SystemTime="2026-01-01T10:04:10.0000000Z" />
+      <Computer>fictional-windows-victim</Computer>
+      <Channel>Microsoft-Windows-Sysmon/Operational</Channel>
+    </System>
+    <EventData>
+      <Data Name="UtcTime">2026-01-01 10:04:10.000</Data>
+      <Data Name="Image">C:\FictionalApps\training-app.exe</Data>
+      <Data Name="TargetFilename">C:\FictionalDocs\synthetic-report.txt</Data>
+      <Data Name="User">FICTIONAL\fictional.employee</Data>
+    </EventData>
+  </Event>
+</Events>

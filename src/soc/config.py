@@ -189,9 +189,16 @@ class _Checker:
         if not value:
             return None
         try:
-            return ipaddress.ip_network(value, strict=False)
+            # strict=True: the address must be the network address
+            # itself (192.0.2.0/24), not a host inside it
+            # (192.0.2.10/24), which usually means a typing mistake.
+            return ipaddress.ip_network(value, strict=True)
         except ValueError:
-            self.error(path, f"{value!r} is not a valid subnet such as 192.0.2.0/24")
+            self.error(
+                path,
+                f"{value!r} is not a valid subnet; use the network "
+                "address such as 192.0.2.0/24",
+            )
             return None
 
 
@@ -275,9 +282,46 @@ def validate_config(data: Any, *, strict: bool = True) -> list[str]:
             "network",
             "exercise and management subnets overlap; keep them separate",
         )
-    checker.text(network, "network.mirror_source", "mirror_source")
-    checker.text(network, "network.mirror_destination", "mirror_destination")
-    checker.text(network, "network.internal_time_server", "internal_time_server")
+    # Each role address must sit in its own network: attacker and
+    # victim on the exercise network, monitor and blue team on the
+    # management network. An address in the wrong network would break
+    # the isolation design on paper before any cable is plugged in.
+    role_networks = {
+        "attacker": ("exercise", exercise),
+        "victim": ("exercise", exercise),
+        "monitor": ("management", management),
+        "blue_team": ("management", management),
+    }
+    for role, (network_name, subnet) in role_networks.items():
+        address = next(
+            (addr for addr, owner in addresses.items() if owner == f"roles.{role}"),
+            None,
+        )
+        if address is None or subnet is None:
+            continue
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            continue  # invalid address already reported above
+        if parsed.version != subnet.version or parsed not in subnet:
+            checker.error(
+                f"roles.{role}",
+                f"address {address} is not inside the {network_name} "
+                f"subnet {subnet}; check the role assignment",
+            )
+    mirror_source = checker.text(network, "network.mirror_source", "mirror_source")
+    mirror_destination = checker.text(
+        network, "network.mirror_destination", "mirror_destination"
+    )
+    if mirror_source and mirror_source == mirror_destination:
+        checker.error(
+            "network.mirror_destination",
+            "must differ from mirror_source; the capture copy needs "
+            "its own destination",
+        )
+    checker.ip_address(
+        network, "network.internal_time_server", "internal_time_server"
+    )
     checker.invariant_false(
         network,
         "network.external_connectivity_allowed",
