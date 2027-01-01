@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Generate or verify a SHA-256 checksum manifest for the SOC Platform.
+
+Standard library only, works offline. Use it when carrying the repository
+into the isolated lab on removable media: generate the manifest on the
+source machine, verify it on the lab machine before installing.
+
+Usage:
+    python3 deployment/verify-packages.py generate [manifest] [root]
+    python3 deployment/verify-packages.py verify   [manifest] [root]
+
+Defaults: manifest = deployment/checksums.sha256, root = repository top.
+Manifest lines are "<sha256>  <relative/path>", like sha256sum output.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+
+SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
+SKIP_SUFFIXES = {".pyc", ".pyo"}
+
+
+def iter_files(root: Path, manifest: Path):
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+            continue
+        if path.suffix in SKIP_SUFFIXES or path.resolve() == manifest.resolve():
+            continue
+        yield path
+
+
+def digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def generate(root: Path, manifest: Path) -> int:
+    lines = [
+        f"{digest(p)}  {p.relative_to(root).as_posix()}"
+        for p in iter_files(root, manifest)
+    ]
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Wrote {len(lines)} checksums to {manifest}")
+    return 0
+
+
+def verify(root: Path, manifest: Path) -> int:
+    if not manifest.is_file():
+        print(f"Manifest not found: {manifest}", file=sys.stderr)
+        return 2
+    failures = 0
+    checked = 0
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        expected, _, rel = line.partition("  ")
+        target = root / rel.strip()
+        checked += 1
+        if not target.is_file():
+            print(f"MISSING  {rel}")
+            failures += 1
+        elif digest(target) != expected.strip():
+            print(f"MISMATCH {rel}")
+            failures += 1
+    print(f"Checked {checked} files, {failures} failure(s).")
+    return 1 if failures else 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2 or argv[1] not in ("generate", "verify"):
+        print(__doc__)
+        return 2
+    root = Path(argv[3]).resolve() if len(argv) > 3 else Path(__file__).resolve().parents[1]
+    manifest = Path(argv[2]).resolve() if len(argv) > 2 else root / "deployment" / "checksums.sha256"
+    return generate(root, manifest) if argv[1] == "generate" else verify(root, manifest)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

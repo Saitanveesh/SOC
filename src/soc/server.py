@@ -1,0 +1,1730 @@
+"""Local web server and REST JSON API for the SOC platform.
+
+This is the only module allowed to import ``http.server``. It binds
+to 127.0.0.1 by default: the platform is a local lab tool, not an
+internet service. ``SOCApplication.handle`` is deliberately testable
+without sockets; ``make_server`` wraps it in a ThreadingHTTPServer.
+
+Domain logic lives in the part A modules (``platform``, ``vm``,
+``exercises``, ``automation``, ``correlation``) and the existing
+event store. They are imported lazily and defensively: if a part A
+module is not present yet, a clearly labelled in-file fallback with
+the same contract is used and named in ``mock_services`` so the UI
+never presents fallback behaviour as the real thing.
+
+Security rules enforced here: session cookie (HttpOnly,
+SameSite=Strict), role-based access (viewer read-only, analyst may
+mutate except users/settings/backup/restore, admin may do all),
+audit record for every mutation and login attempt, 1 MB request
+limit, JSON content-type check on writes, consistent
+``{"error": ...}`` failures, and a static-file whitelist so path
+traversal cannot reach files outside the web directory.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+from . import ai_service
+from .ingest import FORMATS, IngestContext, parse_log_text
+from .storage import EventStore
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+MAX_BODY_BYTES = 1_000_000
+SESSION_COOKIE = "soc_session"
+ROLE_RANK = {"viewer": 1, "analyst": 2, "admin": 3}
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
+
+
+# ---------------------------------------------------------------------------
+# Fallback domain layer (used only while a part A module is absent).
+# Same contract as the real modules; every fallback is reported in
+# mock_services. Records are JSON blobs in the same SQLite file.
+# ---------------------------------------------------------------------------
+
+
+class _FallbackStore:
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = str(db_path)
+        self._db = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS fb_records (
+                collection TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+                PRIMARY KEY (collection, id));
+            CREATE TABLE IF NOT EXISTS fb_users (
+                username TEXT PRIMARY KEY, role TEXT NOT NULL,
+                salt TEXT NOT NULL, password_hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS fb_sessions (
+                token TEXT PRIMARY KEY, username TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS fb_settings (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS fb_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL,
+                result TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+            """
+        )
+        self._db.commit()
+
+    def put(self, collection: str, record_id: str, record: dict) -> dict:
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO fb_records VALUES (?, ?, ?)",
+                (collection, record_id, json.dumps(record, sort_keys=True)),
+            )
+        return dict(record)
+
+    def get(self, collection: str, record_id: str) -> dict | None:
+        row = self._db.execute(
+            "SELECT body FROM fb_records WHERE collection = ? AND id = ?",
+            (collection, record_id),
+        ).fetchone()
+        return json.loads(row["body"]) if row else None
+
+    def list(self, collection: str) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT body FROM fb_records WHERE collection = ? ORDER BY id",
+            (collection,),
+        ).fetchall()
+        return [json.loads(row["body"]) for row in rows]
+
+    def delete(self, collection: str, record_id: str) -> bool:
+        with self._db:
+            cursor = self._db.execute(
+                "DELETE FROM fb_records WHERE collection = ? AND id = ?",
+                (collection, record_id),
+            )
+        return cursor.rowcount > 0
+
+
+def _hash_password(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), bytes.fromhex(salt), 120_000
+    ).hex()
+
+
+class _FallbackPlatform:
+    """Contract-compatible stand-in for soc.platform.Platform."""
+
+    mock = True
+
+    def __init__(self, store: _FallbackStore) -> None:
+        self._store = store
+        self.db_path = store.db_path
+
+    # users / sessions
+    def create_user(self, username: str, password: str, role: str) -> dict:
+        if role not in ROLE_RANK:
+            raise ValueError(f"role must be one of {', '.join(ROLE_RANK)}")
+        if not username.strip() or not password:
+            raise ValueError("username and password must be non-empty")
+        salt = secrets.token_hex(16)
+        try:
+            with self._store._db:
+                self._store._db.execute(
+                    "INSERT INTO fb_users VALUES (?, ?, ?, ?)",
+                    (username, role, salt, _hash_password(password, salt)),
+                )
+        except sqlite3.IntegrityError:
+            raise ValueError(f"user {username!r} already exists") from None
+        return {"username": username, "role": role}
+
+    def authenticate(self, username: str, password: str) -> str | None:
+        row = self._store._db.execute(
+            "SELECT * FROM fb_users WHERE username = ?", (username,)
+        ).fetchone()
+        if row is None:
+            return None
+        candidate = _hash_password(password, row["salt"])
+        if not hmac.compare_digest(candidate, row["password_hash"]):
+            return None
+        token = secrets.token_urlsafe(32)
+        with self._store._db:
+            self._store._db.execute(
+                "INSERT INTO fb_sessions VALUES (?, ?)", (token, username)
+            )
+        return token
+
+    def user_for_token(self, token: str) -> dict | None:
+        row = self._store._db.execute(
+            "SELECT u.username AS username, u.role AS role FROM fb_sessions s "
+            "JOIN fb_users u ON u.username = s.username WHERE s.token = ?",
+            (token,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def logout(self, token: str) -> None:
+        with self._store._db:
+            self._store._db.execute(
+                "DELETE FROM fb_sessions WHERE token = ?", (token,)
+            )
+
+    def list_users(self) -> list[dict]:
+        rows = self._store._db.execute(
+            "SELECT username, role FROM fb_users ORDER BY username"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # audit
+    def audit(self, actor, action, target, result, detail="") -> None:
+        with self._store._db:
+            self._store._db.execute(
+                "INSERT INTO fb_audit (timestamp, actor, action, target, "
+                "result, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (_now(), actor, action, target, result, detail),
+            )
+
+    def list_audit(self, limit: int = 100) -> list[dict]:
+        rows = self._store._db.execute(
+            "SELECT * FROM fb_audit ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # assets
+    def create_asset(self, data: dict) -> dict:
+        record = dict(data)
+        record.setdefault("id", record.get("asset_id") or f"ASSET-{uuid.uuid4().hex[:8]}")
+        record["asset_id"] = record["id"]
+        record.setdefault("instance_id", "PTI-01")
+        record.setdefault("status", "known")
+        record["mock"] = True
+        return self._store.put("assets", record["id"], record)
+
+    def list_assets(self, instance_id: str | None = None) -> list[dict]:
+        assets = self._store.list("assets")
+        if instance_id:
+            assets = [a for a in assets if a.get("instance_id") == instance_id]
+        return assets
+
+    def update_asset(self, asset_id: str, fields: dict) -> dict:
+        current = self._store.get("assets", asset_id)
+        if current is None:
+            raise ValueError(f"asset {asset_id!r} does not exist")
+        current.update({k: v for k, v in fields.items() if k not in ("id",)})
+        return self._store.put("assets", asset_id, current)
+
+    def delete_asset(self, asset_id: str) -> dict:
+        if not self._store.delete("assets", asset_id):
+            raise ValueError(f"asset {asset_id!r} does not exist")
+        return {"deleted": asset_id}
+
+    def assign_roles_from_config(self, config: dict) -> dict:
+        instance_id = config.get("instance_id", "PTI-01")
+        roles = config.get("roles", {})
+        created = []
+        existing = {
+            (a.get("instance_id"), a.get("role")) for a in self.list_assets()
+        }
+        for role, info in roles.items():
+            if not isinstance(info, dict) or (instance_id, role) in existing:
+                continue
+            created.append(
+                self.create_asset(
+                    {
+                        "name": info.get("host") or f"{role} host",
+                        "role": role,
+                        "instance_id": instance_id,
+                        "address": info.get("address")
+                        or info.get("management_address")
+                        or "",
+                        "operating_system": info.get("os") or "unknown",
+                    }
+                )
+            )
+        return {
+            "assets": self.list_assets(instance_id),
+            "created": created,
+            "role_map": self.role_map(instance_id),
+        }
+
+    def role_map(self, instance_id: str) -> dict:
+        mapping = {}
+        for asset in self.list_assets(instance_id):
+            role = asset.get("role")
+            for key in (asset.get("address"), asset.get("name")):
+                if key and role:
+                    mapping[str(key)] = role
+        return mapping
+
+    # services / settings / alerts / evidence / backup
+    def list_services(self) -> list[dict]:
+        return [
+            {"name": name, "status": "mock", "mock": True}
+            for name in ("platform", "vm", "exercises", "automation")
+        ]
+
+    def check_health(self) -> dict:
+        return {"status": "mock", "mock": True, "integrity": self.integrity_check()}
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self._store._db.execute(
+            "SELECT value FROM fb_settings WHERE key = ?", (key,)
+        ).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: Any) -> Any:
+        with self._store._db:
+            self._store._db.execute(
+                "INSERT OR REPLACE INTO fb_settings VALUES (?, ?)",
+                (key, json.dumps(value)),
+            )
+        return value
+
+    def list_settings(self) -> dict:
+        rows = self._store._db.execute("SELECT * FROM fb_settings").fetchall()
+        return {row["key"]: json.loads(row["value"]) for row in rows}
+
+    def set_alert_status(self, alert_id: str, status: str, actor: str) -> dict:
+        return self._store.put(
+            "alert_status",
+            alert_id,
+            {"alert_id": alert_id, "status": status, "actor": actor,
+             "updated_at": _now()},
+        )
+
+    def alert_status(self, alert_id: str) -> str | None:
+        record = self._store.get("alert_status", alert_id)
+        return record["status"] if record else None
+
+    def register_evidence(self, data: dict) -> dict:
+        record = dict(data)
+        record.setdefault("id", f"EVD-{uuid.uuid4().hex[:8]}")
+        record.setdefault("registered_at", _now())
+        record["mock"] = True
+        return self._store.put("evidence", record["id"], record)
+
+    def list_evidence(self, **filters: Any) -> list[dict]:
+        items = self._store.list("evidence")
+        for key, value in filters.items():
+            if value is not None:
+                items = [i for i in items if i.get(key) == value]
+        return items
+
+    def verify_evidence(self, evidence_id: str, content: bytes) -> dict:
+        record = self._store.get("evidence", evidence_id)
+        if record is None:
+            raise ValueError(f"evidence {evidence_id!r} does not exist")
+        digest = hashlib.sha256(content).hexdigest()
+        return {
+            "id": evidence_id,
+            "sha256": digest,
+            "matches": record.get("sha256") in (None, digest),
+        }
+
+    def backup(self, dest: str) -> dict:
+        target = sqlite3.connect(dest)
+        try:
+            self._store._db.backup(target)
+        finally:
+            target.close()
+        return {"backup": dest}
+
+    def restore(self, src: str) -> dict:
+        source = sqlite3.connect(src)
+        try:
+            source.backup(self._store._db)
+        finally:
+            source.close()
+        return {"restored_from": src}
+
+    def integrity_check(self) -> dict:
+        row = self._store._db.execute("PRAGMA integrity_check").fetchone()
+        result = row[0] if row else "unknown"
+        return {"ok": result == "ok", "result": result}
+
+
+class _FallbackVMs:
+    mock = True
+
+    def __init__(self, store: _FallbackStore) -> None:
+        self._store = store
+
+    def templates(self) -> list[dict]:
+        return [
+            {"id": "windows-victim", "name": "Windows victim", "role": "victim",
+             "os": "Windows", "mock": True},
+            {"id": "linux-victim", "name": "Linux victim", "role": "victim",
+             "os": "Linux", "mock": True},
+            {"id": "monitor", "name": "Monitor", "role": "monitor",
+             "os": "Linux", "mock": True},
+        ]
+
+    def create_vm(self, spec: dict, actor: str = "") -> dict:
+        record = dict(spec)
+        record.setdefault("id", record.get("vm_id") or f"VM-{uuid.uuid4().hex[:8]}")
+        record["vm_id"] = record["id"]
+        record.setdefault("name", record["id"])
+        record.setdefault("instance_id", "PTI-01")
+        record.setdefault("status", "stopped")
+        record["mock"] = True
+        return self._store.put("vms", record["id"], record)
+
+    def list_vms(self, instance_id: str | None = None) -> list[dict]:
+        vms = self._store.list("vms")
+        if instance_id:
+            vms = [v for v in vms if v.get("instance_id") == instance_id]
+        return vms
+
+    def get_vm(self, vm_id: str) -> dict | None:
+        return self._store.get("vms", vm_id)
+
+    def _set_status(self, vm_id: str, status: str) -> dict:
+        vm = self.get_vm(vm_id)
+        if vm is None:
+            raise ValueError(f"VM {vm_id!r} does not exist")
+        vm["status"] = status
+        return self._store.put("vms", vm_id, vm)
+
+    def start_vm(self, vm_id: str, actor: str = "") -> dict:
+        return self._set_status(vm_id, "running")
+
+    def stop_vm(self, vm_id: str, actor: str = "") -> dict:
+        return self._set_status(vm_id, "stopped")
+
+    def delete_vm(self, vm_id: str, actor: str = "") -> dict:
+        if not self._store.delete("vms", vm_id):
+            raise ValueError(f"VM {vm_id!r} does not exist")
+        return {"deleted": vm_id}
+
+    def create_snapshot(self, vm_id: str, name: str, actor: str = "") -> dict:
+        if self.get_vm(vm_id) is None:
+            raise ValueError(f"VM {vm_id!r} does not exist")
+        record = {
+            "id": f"SNAP-{uuid.uuid4().hex[:8]}",
+            "vm_id": vm_id,
+            "name": name,
+            "created_at": _now(),
+            "mock": True,
+        }
+        return self._store.put("snapshots", record["id"], record)
+
+    def list_snapshots(self, vm_id: str) -> list[dict]:
+        return [s for s in self._store.list("snapshots") if s.get("vm_id") == vm_id]
+
+    def restore_snapshot(self, vm_id: str, snap_id: str, actor: str = "") -> dict:
+        snap = self._store.get("snapshots", snap_id)
+        if snap is None or snap.get("vm_id") != vm_id:
+            raise ValueError(f"snapshot {snap_id!r} does not exist for VM {vm_id!r}")
+        vm = self._set_status(vm_id, "stopped")
+        return {"vm": vm, "restored_snapshot": snap}
+
+    def isolation_check(self, vm_id: str) -> dict:
+        if self.get_vm(vm_id) is None:
+            raise ValueError(f"VM {vm_id!r} does not exist")
+        return {
+            "vm_id": vm_id,
+            "isolated": True,
+            "mock": True,
+            "checks": [
+                {"name": "external_network", "ok": True,
+                 "detail": "mock check; no hypervisor connected"},
+                {"name": "snapshot_available", "ok": bool(self.list_snapshots(vm_id)),
+                 "detail": "baseline snapshot presence"},
+            ],
+        }
+
+    def guest_config(self, vm_id: str) -> dict:
+        vm = self.get_vm(vm_id)
+        if vm is None:
+            raise ValueError(f"VM {vm_id!r} does not exist")
+        return {"vm_id": vm_id, "role": vm.get("role"), "mock": True,
+                "note": "mock guest configuration; no hypervisor connected"}
+
+
+class _FallbackExercises:
+    mock = True
+
+    def __init__(self, store: _FallbackStore, event_store: EventStore) -> None:
+        self._store = store
+        self._events = event_store
+
+    def catalogue(self) -> list[dict]:
+        return [
+            {"id": entry["id"], "scenario_id": entry["id"], "name": entry["name"],
+             "expected_signal": entry["expected_signal"], "mock": True}
+            for entry in ai_service.simulation_suggestions()
+        ]
+
+    def create_exercise(self, data: dict) -> dict:
+        record = dict(data)
+        record.setdefault(
+            "id", record.get("exercise_id") or f"EX-{uuid.uuid4().hex[:8]}"
+        )
+        record["exercise_id"] = record["id"]
+        record.setdefault("name", record.get("title") or record["id"])
+        record.setdefault("instance_id", "PTI-01")
+        record.setdefault("scenario_id", "SIM-001")
+        record.setdefault("status", "planned")
+        record["mock"] = True
+        if self._store.get("exercises", record["id"]) is not None:
+            raise ValueError(f"exercise {record['id']!r} already exists")
+        return self._store.put("exercises", record["id"], record)
+
+    def list_exercises(self, instance_id: str | None = None) -> list[dict]:
+        items = self._store.list("exercises")
+        if instance_id:
+            items = [e for e in items if e.get("instance_id") == instance_id]
+        return items
+
+    def get_exercise(self, exercise_id: str) -> dict | None:
+        return self._store.get("exercises", exercise_id)
+
+    def _require(self, exercise_id: str) -> dict:
+        exercise = self.get_exercise(exercise_id)
+        if exercise is None:
+            raise ValueError(f"exercise {exercise_id!r} does not exist")
+        return exercise
+
+    def _set_status(self, exercise_id: str, status: str) -> dict:
+        exercise = self._require(exercise_id)
+        exercise["status"] = status
+        exercise[f"{status}_at"] = _now()
+        return self._store.put("exercises", exercise_id, exercise)
+
+    def start_exercise(self, exercise_id, snapshot_confirmed=False, actor=""):
+        if not snapshot_confirmed:
+            raise ValueError(
+                "a clean victim snapshot must be confirmed before starting"
+            )
+        return self._set_status(exercise_id, "running")
+
+    def stop_exercise(self, exercise_id: str, actor: str = "") -> dict:
+        return self._set_status(exercise_id, "stopped")
+
+    def complete_exercise(self, exercise_id: str, actor: str = "") -> dict:
+        return self._set_status(exercise_id, "completed")
+
+    def status(self, exercise_id: str) -> dict:
+        exercise = self._require(exercise_id)
+        return {"exercise_id": exercise_id, "status": exercise.get("status")}
+
+    def add_response(self, exercise_id: str, data: dict) -> dict:
+        self._require(exercise_id)
+        record = dict(data)
+        record.setdefault("id", f"RESP-{uuid.uuid4().hex[:8]}")
+        record["exercise_id"] = exercise_id
+        record.setdefault("created_at", _now())
+        return self._store.put("exercise_responses", record["id"], record)
+
+    def list_responses(self, exercise_id: str) -> list[dict]:
+        return [
+            r for r in self._store.list("exercise_responses")
+            if r.get("exercise_id") == exercise_id
+        ]
+
+    def create_retest(self, exercise_id: str, actor: str = "") -> dict:
+        original = self._require(exercise_id)
+        retest = dict(original)
+        retest["id"] = f"{exercise_id}-RETEST-{uuid.uuid4().hex[:6]}"
+        retest["exercise_id"] = retest["id"]
+        retest["retest_of"] = exercise_id
+        retest["status"] = "planned"
+        return self._store.put("exercises", retest["id"], retest)
+
+    def report(self, exercise_id: str) -> dict:
+        exercise = self._require(exercise_id)
+        events = self._events.query(exercise_id=exercise_id, limit=1000)
+        alerts = [e for e in events if e.get("kind") == "security_alert"]
+        incidents = self._events.list_incidents(exercise_id=exercise_id)
+        return {
+            "exercise": exercise,
+            "exercise_id": exercise_id,
+            "instance_id": exercise.get("instance_id"),
+            "event_count": len(events),
+            "alert_count": len(alerts),
+            "alerts": alerts,
+            "incidents": incidents,
+            "responses": self.list_responses(exercise_id),
+            "synthetic": bool(exercise.get("synthetic")),
+            "mock": True,
+        }
+
+    def report_markdown(self, exercise_id: str) -> str:
+        report = self.report(exercise_id)
+        lines = [
+            f"# Exercise report {exercise_id}",
+            "",
+            f"- Status: {report['exercise'].get('status')}",
+            f"- Events: {report['event_count']}",
+            f"- Alerts: {report['alert_count']}",
+            f"- Incidents: {len(report['incidents'])}",
+            f"- Responses recorded: {len(report['responses'])}",
+        ]
+        if report["synthetic"]:
+            lines.append("- Data: synthetic/demo")
+        return "\n".join(lines) + "\n"
+
+
+class _FallbackWorkflow:
+    mock = True
+
+    def __init__(self, store: _FallbackStore) -> None:
+        self._store = store
+
+    def request(self, data: dict, requester: str = "") -> dict:
+        record = dict(data)
+        record.setdefault("id", f"REQ-{uuid.uuid4().hex[:8]}")
+        record["requester"] = requester or record.get("requester", "")
+        record["status"] = "pending"
+        record.setdefault("created_at", _now())
+        return self._store.put("response_requests", record["id"], record)
+
+    def _decide(self, request_id: str, status: str, actor: str) -> dict:
+        record = self._store.get("response_requests", request_id)
+        if record is None:
+            raise ValueError(f"response request {request_id!r} does not exist")
+        if record.get("requester") and record["requester"] == actor:
+            raise ValueError("the requester cannot approve their own request")
+        record["status"] = status
+        record["decided_by"] = actor
+        record["decided_at"] = _now()
+        return self._store.put("response_requests", request_id, record)
+
+    def approve(self, request_id: str, actor: str = "") -> dict:
+        return self._decide(request_id, "approved", actor)
+
+    def reject(self, request_id: str, actor: str = "") -> dict:
+        return self._decide(request_id, "rejected", actor)
+
+    def record_result(self, request_id: str, result: Any, actor: str = "") -> dict:
+        record = self._store.get("response_requests", request_id)
+        if record is None:
+            raise ValueError(f"response request {request_id!r} does not exist")
+        record["result"] = result
+        record["status"] = "completed"
+        record["result_by"] = actor
+        return self._store.put("response_requests", request_id, record)
+
+    def list_requests(self, **filters: Any) -> list[dict]:
+        items = self._store.list("response_requests")
+        for key, value in filters.items():
+            if value is not None:
+                items = [i for i in items if i.get(key) == value]
+        return items
+
+
+@dataclass
+class Domain:
+    """Everything the API needs, real part A modules or fallbacks."""
+
+    db_path: str
+    store: EventStore
+    platform: Any
+    vms: Any
+    exercises: Any
+    automation: Any = None
+    correlation: Callable | None = None
+    workflow: Any = None
+    mock_services: list[str] = field(default_factory=list)
+
+
+def _try_import(name: str) -> Any:
+    try:
+        return __import__(f"soc.{name}", fromlist=[name])
+    except ImportError:
+        return None
+
+
+def load_domain(db_path: str | Path) -> Domain:
+    """Build the domain, preferring real part A modules when present."""
+    db_path = str(db_path)
+    store = EventStore(db_path)
+    if db_path != ":memory:":
+        # Handler threads differ from the creating thread; requests
+        # are serialized by SOCApplication's lock, so sharing the
+        # connection across threads is safe here.
+        connection = sqlite3.connect(db_path, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        store._db.close()
+        store._db = connection
+    fallback = _FallbackStore(db_path)
+    mocks: list[str] = []
+
+    platform_module = _try_import("platform")
+    if platform_module is not None:
+        platform = platform_module.Platform(db_path)
+    else:
+        platform = _FallbackPlatform(fallback)
+        mocks.append("platform")
+
+    vm_module = _try_import("vm")
+    if vm_module is not None:
+        vms = vm_module.VMManager(db_path)
+    else:
+        vms = _FallbackVMs(fallback)
+        mocks.append("vm")
+
+    exercises_module = _try_import("exercises")
+    if exercises_module is not None:
+        exercises = exercises_module.ExerciseManager(db_path, store)
+    else:
+        exercises = _FallbackExercises(fallback, store)
+        mocks.append("exercises")
+
+    automation = _try_import("automation")
+    if automation is None:
+        mocks.append("automation")
+        workflow = _FallbackWorkflow(fallback)
+    else:
+        workflow = automation.ResponseWorkflow(db_path)
+
+    correlation_module = _try_import("correlation")
+    correlation = None
+    if correlation_module is not None:
+        correlation = correlation_module.run_correlation
+    else:
+        mocks.append("correlation")
+
+    return Domain(
+        db_path=db_path,
+        store=store,
+        platform=platform,
+        vms=vms,
+        exercises=exercises,
+        automation=automation,
+        correlation=correlation,
+        workflow=workflow,
+        mock_services=mocks,
+    )
+
+
+# ---------------------------------------------------------------------------
+# HTTP application (testable without sockets)
+# ---------------------------------------------------------------------------
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _unquote(text: str) -> str:
+    return re.sub(
+        r"%([0-9a-fA-F]{2})",
+        lambda match: chr(int(match.group(1), 16)),
+        text.replace("+", " "),
+    )
+
+
+def _parse_query(query_string: str) -> dict[str, str]:
+    query: dict[str, str] = {}
+    for pair in query_string.split("&"):
+        if not pair:
+            continue
+        key, _, value = pair.partition("=")
+        query[_unquote(key)] = _unquote(value)
+    return query
+
+
+@dataclass
+class _Context:
+    user: dict | None
+    params: dict[str, str]
+    query: dict[str, str]
+    body: dict
+    token: str = ""
+
+    @property
+    def actor(self) -> str:
+        return self.user["username"] if self.user else "anonymous"
+
+
+def _pagination(query: dict[str, str]) -> tuple[int, int]:
+    try:
+        limit = int(query.get("limit", "100"))
+        offset = int(query.get("offset", "0"))
+    except ValueError:
+        raise ApiError(400, "limit and offset must be whole numbers") from None
+    if limit < 1 or offset < 0:
+        raise ApiError(400, "limit must be at least 1 and offset at least 0")
+    return min(limit, 1000), offset
+
+
+def _page(items: list, query: dict[str, str]) -> dict:
+    limit, offset = _pagination(query)
+    return {
+        "items": items[offset : offset + limit],
+        "total": len(items),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+class SOCApplication:
+    """REST JSON API over the domain; see module docstring for rules."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        web_dir: str | Path | None = None,
+        domain: Domain | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self.domain = domain or load_domain(db_path)
+        if web_dir is not None:
+            self.web_dir = Path(web_dir)
+        elif os.environ.get("SOC_WEB_DIR"):
+            self.web_dir = Path(os.environ["SOC_WEB_DIR"])
+        else:
+            self.web_dir = _REPO_ROOT / "web"
+        self._lock = threading.Lock()
+        self._routes = self._build_routes()
+
+    # -- plumbing ---------------------------------------------------
+
+    def handle(
+        self,
+        method: str,
+        path: str,
+        headers: dict | None = None,
+        body: bytes | str | None = None,
+    ) -> tuple[int, dict, bytes]:
+        """Dispatch one request; returns (status, headers, body)."""
+        with self._lock:
+            try:
+                return self._dispatch(method.upper(), path, headers or {}, body)
+            except ApiError as exc:
+                return self._json(exc.status, {"error": exc.message})
+            except PermissionError as exc:
+                return self._json(403, {"error": str(exc) or "forbidden"})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception:  # never leak internals to the client
+                return self._json(500, {"error": "internal server error"})
+
+    @staticmethod
+    def _json(status: int, payload: Any, extra_headers: dict | None = None):
+        data = json.dumps(payload, sort_keys=True, default=str).encode()
+        headers = {"Content-Type": "application/json"}
+        if extra_headers:
+            headers.update(extra_headers)
+        return status, headers, data
+
+    def _dispatch(self, method, raw_path, headers, body):
+        headers = {str(k).lower(): str(v) for k, v in headers.items()}
+        path, _, query_string = raw_path.partition("?")
+        path = _unquote(path)
+        if ".." in path.split("/"):
+            raise ApiError(400, "path traversal is not allowed")
+        query = _parse_query(query_string)
+
+        if isinstance(body, str):
+            body = body.encode()
+        body = body or b""
+        if len(body) > MAX_BODY_BYTES:
+            raise ApiError(413, "request body is larger than 1 MB")
+        payload: dict = {}
+        if body:
+            content_type = headers.get("content-type", "")
+            if method in ("POST", "PUT") and not content_type.lower().startswith(
+                "application/json"
+            ):
+                raise ApiError(415, "request body must be application/json")
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ApiError(400, "request body is not valid JSON") from None
+            if not isinstance(payload, dict):
+                raise ApiError(400, "request body must be a JSON object")
+
+        if method == "GET" and path in _STATIC_FILES:
+            return self._static(path)
+
+        token = self._session_token(headers)
+        user = None
+        if token:
+            user = self.domain.platform.user_for_token(token)
+        ctx = _Context(user=user, params={}, query=query, body=payload, token=token)
+
+        for route_method, pattern, min_role, handler in self._routes:
+            if route_method != method:
+                continue
+            match = pattern.match(path)
+            if match is None:
+                continue
+            ctx.params = match.groupdict()
+            if min_role is not None:
+                if user is None:
+                    raise ApiError(401, "login required")
+                if ROLE_RANK.get(user.get("role"), 0) < ROLE_RANK[min_role]:
+                    raise ApiError(
+                        403, f"this action needs the {min_role} role or above"
+                    )
+            status, result, extra = handler(ctx)
+            if isinstance(result, bytes):
+                return status, extra, result
+            return self._json(status, result, extra)
+        raise ApiError(404, f"no route for {method} {path}")
+
+    @staticmethod
+    def _session_token(headers: dict) -> str:
+        cookie = headers.get("cookie", "")
+        for part in cookie.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == SESSION_COOKIE:
+                return value
+        return ""
+
+    def _static(self, path: str):
+        filename, content_type = _STATIC_FILES[path]
+        target = (self.web_dir / filename).resolve()
+        if self.web_dir.resolve() not in target.parents or not target.is_file():
+            raise ApiError(404, "web interface files are not installed")
+        return 200, {"Content-Type": content_type}, target.read_bytes()
+
+    def _audit(self, ctx: _Context, action: str, target: str, result: str,
+               detail: str = "") -> None:
+        try:
+            self.domain.platform.audit(ctx.actor, action, target, result, detail)
+        except Exception:
+            pass  # audit must never break the request it records
+
+    def _mutate(self, ctx, action, target, operation):
+        """Run a mutation, audit success or failure, return its result."""
+        try:
+            result = operation()
+        except Exception as exc:
+            self._audit(ctx, action, target, "failure", str(exc))
+            raise
+        self._audit(ctx, action, target, "success")
+        return result
+
+    # -- shared helpers ----------------------------------------------
+
+    def _demo_data(self) -> bool:
+        try:
+            return _truthy(self.domain.platform.get_setting("demo_data", False))
+        except Exception:
+            return False
+
+    def _mock_services(self) -> list[str]:
+        mocks = list(self.domain.mock_services)
+        try:
+            for service in self.domain.platform.list_services() or []:
+                if isinstance(service, dict) and (
+                    service.get("mock")
+                    or str(service.get("status", "")).lower()
+                    in ("mock", "simulated", "demo")
+                ):
+                    name = str(service.get("name", "service"))
+                    if name not in mocks:
+                        mocks.append(name)
+        except Exception:
+            pass
+        return mocks
+
+    def _alerts(self, query: dict) -> list[dict]:
+        alerts = self.domain.store.query(
+            kind="security_alert",
+            min_severity=query.get("severity"),
+            exercise_id=query.get("exercise") or query.get("exercise_id"),
+            instance_id=query.get("instance") or query.get("instance_id"),
+            source=query.get("source"),
+            text=query.get("q"),
+            limit=1000,
+            offset=0,
+        )
+        merged = []
+        for alert in alerts:
+            record = dict(alert)
+            try:
+                status = self.domain.platform.alert_status(record["alert_id"])
+            except Exception:
+                status = None
+            if status:
+                record["status"] = status
+            record.setdefault("status", "open")
+            merged.append(record)
+        return merged
+
+    def _run_correlation(self, instance_id: str, exercise_id: str) -> Any:
+        if self.domain.correlation is None:
+            alerts = self.domain.store.query(
+                kind="security_alert", exercise_id=exercise_id,
+                instance_id=instance_id, limit=1000,
+            )
+            return {
+                "mock": True,
+                "alerts_seen": len(alerts),
+                "note": "correlation module not present; counted alerts only",
+            }
+        try:
+            return self.domain.correlation(
+                self.domain.store, instance_id, exercise_id
+            )
+        except Exception as exc:
+            return {"error": f"correlation failed: {exc}"}
+
+    # -- routes -------------------------------------------------------
+
+    def _build_routes(self):
+        routes = []
+
+        def add(method, pattern, min_role, handler):
+            routes.append((method, re.compile(f"^{pattern}$"), min_role, handler))
+
+        add("POST", r"/api/login", None, self._login)
+        add("POST", r"/api/logout", "viewer", self._logout)
+        add("GET", r"/api/me", "viewer", lambda ctx: (200, ctx.user, None))
+        add("GET", r"/api/overview", "viewer", self._overview)
+        add("GET", r"/api/health", "viewer", self._health)
+        add("GET", r"/api/assets", "viewer", self._list_assets)
+        add("POST", r"/api/assets", "analyst", self._create_asset)
+        add("POST", r"/api/assets/assign-roles", "analyst", self._assign_roles)
+        add("PUT", r"/api/assets/(?P<id>[^/]+)", "analyst", self._update_asset)
+        add("DELETE", r"/api/assets/(?P<id>[^/]+)", "analyst", self._delete_asset)
+        add("GET", r"/api/vm-templates", "viewer", self._vm_templates)
+        add("GET", r"/api/vms", "viewer", self._list_vms)
+        add("POST", r"/api/vms", "analyst", self._create_vm)
+        add("GET", r"/api/vms/(?P<id>[^/]+)", "viewer", self._get_vm)
+        add("GET", r"/api/vms/(?P<id>[^/]+)/isolation", "viewer", self._vm_isolation)
+        for action in ("start", "stop", "snapshot", "restore", "delete"):
+            add("POST", rf"/api/vms/(?P<id>[^/]+)/{action}", "analyst",
+                self._vm_action(action))
+        add("GET", r"/api/network", "viewer", self._network)
+        add("GET", r"/api/sandbox", "viewer", self._sandbox)
+        add("GET", r"/api/events", "viewer", self._list_events)
+        add("POST", r"/api/import", "analyst", self._import_logs)
+        add("GET", r"/api/alerts", "viewer",
+            lambda ctx: (200, _page(self._alerts(ctx.query), ctx.query), None))
+        add("POST", r"/api/alerts/(?P<id>[^/]+)/ack", "analyst",
+            self._alert_action("acknowledged"))
+        add("POST", r"/api/alerts/(?P<id>[^/]+)/close", "analyst",
+            self._alert_action("closed"))
+        add("GET", r"/api/incidents", "viewer", self._list_incidents)
+        add("POST", r"/api/incidents", "analyst", self._create_incident)
+        add("PUT", r"/api/incidents/(?P<id>[^/]+)", "analyst", self._update_incident)
+        add("GET", r"/api/exercises", "viewer", self._list_exercises)
+        add("POST", r"/api/exercises", "analyst", self._create_exercise)
+        add("GET", r"/api/exercises/(?P<id>[^/]+)", "viewer", self._get_exercise)
+        for action in ("start", "stop", "complete", "retest"):
+            add("POST", rf"/api/exercises/(?P<id>[^/]+)/{action}", "analyst",
+                self._exercise_action(action))
+        add("GET", r"/api/exercises/(?P<id>[^/]+)/responses", "viewer",
+            self._list_responses)
+        add("POST", r"/api/exercises/(?P<id>[^/]+)/responses", "analyst",
+            self._add_response)
+        add("GET", r"/api/scenarios", "viewer", self._scenarios)
+        add("GET", r"/api/automation", "viewer", self._automation_overview)
+        add("GET", r"/api/automation/responses", "viewer", self._list_requests)
+        add("POST", r"/api/automation/responses", "analyst", self._create_request)
+        for action in ("approve", "reject", "result"):
+            add("POST", rf"/api/automation/responses/(?P<id>[^/]+)/{action}",
+                "analyst", self._request_action(action))
+        add("POST", r"/api/ai/analyse", "analyst", self._ai_analyse)
+        add("GET", r"/api/ai/evaluate", "viewer",
+            lambda ctx: (200, ai_service.evaluate(), None))
+        add("GET", r"/api/ai/simulations", "viewer",
+            lambda ctx: (200, {"items": ai_service.simulation_suggestions()}, None))
+        add("GET", r"/api/reports/(?P<id>[^/]+)", "viewer", self._report)
+        add("GET", r"/api/settings", "admin", self._get_settings)
+        add("PUT", r"/api/settings", "admin", self._put_settings)
+        add("GET", r"/api/audit", "viewer", self._list_audit)
+        add("GET", r"/api/evidence", "viewer", self._list_evidence)
+        add("POST", r"/api/evidence", "analyst", self._create_evidence)
+        add("GET", r"/api/users", "admin",
+            lambda ctx: (200, {"items": self.domain.platform.list_users()}, None))
+        add("POST", r"/api/users", "admin", self._create_user)
+        add("POST", r"/api/backup", "admin", self._backup)
+        add("POST", r"/api/restore", "admin", self._restore)
+        return routes
+
+    # -- auth / overview / health ------------------------------------
+
+    def _login(self, ctx: _Context):
+        username = ctx.body.get("username", "")
+        password = ctx.body.get("password", "")
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise ApiError(400, "username and password must be text")
+        token = self.domain.platform.authenticate(username, password)
+        if token is None:
+            ctx.user = {"username": username or "unknown"}
+            self._audit(ctx, "login", username or "unknown", "failure")
+            raise ApiError(401, "invalid username or password")
+        user = self.domain.platform.user_for_token(token) or {"username": username}
+        ctx.user = user
+        self._audit(ctx, "login", username, "success")
+        cookie = (
+            f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"
+        )
+        return 200, user, {"Set-Cookie": cookie}
+
+    def _logout(self, ctx: _Context):
+        self._mutate(ctx, "logout", ctx.actor,
+                     lambda: self.domain.platform.logout(ctx.token))
+        cookie = f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        return 200, {"logged_out": True}, {"Set-Cookie": cookie}
+
+    def _overview(self, ctx: _Context):
+        stats = self.domain.store.stats()
+        try:
+            health = self.domain.platform.check_health()
+        except Exception as exc:
+            health = {"status": "error", "detail": str(exc)}
+        counts = {
+            "events": stats["total_events"],
+            "alerts": stats["by_kind"].get("security_alert", 0),
+            "assets": len(self.domain.platform.list_assets()),
+            "vms": len(self.domain.vms.list_vms()),
+            "exercises": len(self.domain.exercises.list_exercises()),
+            "incidents_open": sum(
+                n for status, n in stats["incidents_by_status"].items()
+                if status != "closed"
+            ),
+            "users": len(self.domain.platform.list_users()),
+        }
+        return 200, {
+            "counts": counts,
+            "stats": stats,
+            "health": health,
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
+        }, None
+
+    def _health(self, ctx: _Context):
+        try:
+            services = self.domain.platform.list_services()
+        except Exception:
+            services = []
+        try:
+            integrity = self.domain.platform.integrity_check()
+        except Exception as exc:
+            integrity = {"ok": False, "result": str(exc)}
+        try:
+            health = self.domain.platform.check_health()
+        except Exception as exc:
+            health = {"status": "error", "detail": str(exc)}
+        return 200, {
+            "services": services,
+            "health": health,
+            "integrity": integrity,
+            "stats": self.domain.store.stats(),
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
+        }, None
+
+    # -- assets --------------------------------------------------------
+
+    def _list_assets(self, ctx: _Context):
+        assets = self.domain.platform.list_assets(ctx.query.get("instance_id"))
+        return 200, _page(list(assets), ctx.query), None
+
+    def _create_asset(self, ctx: _Context):
+        if not ctx.body.get("name") or not ctx.body.get("role"):
+            raise ApiError(400, "asset needs at least a name and a role")
+        asset = self._mutate(
+            ctx, "create_asset", str(ctx.body.get("name")),
+            lambda: self.domain.platform.create_asset(ctx.body),
+        )
+        return 201, asset, None
+
+    def _update_asset(self, ctx: _Context):
+        asset = self._mutate(
+            ctx, "update_asset", ctx.params["id"],
+            lambda: self.domain.platform.update_asset(ctx.params["id"], ctx.body),
+        )
+        return 200, asset, None
+
+    def _delete_asset(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "delete_asset", ctx.params["id"],
+            lambda: self.domain.platform.delete_asset(ctx.params["id"]),
+        )
+        return 200, result or {"deleted": ctx.params["id"]}, None
+
+    def _assign_roles(self, ctx: _Context):
+        config = ctx.body.get("config", ctx.body)
+        if not isinstance(config, dict):
+            raise ApiError(400, "config must be a JSON object")
+        result = self._mutate(
+            ctx, "assign_roles", str(config.get("instance_id", "")),
+            lambda: self.domain.platform.assign_roles_from_config(config),
+        )
+        return 200, result, None
+
+    # -- VMs -----------------------------------------------------------
+
+    def _vm_templates(self, ctx: _Context):
+        return 200, {"items": list(self.domain.vms.templates())}, None
+
+    def _list_vms(self, ctx: _Context):
+        vms = self.domain.vms.list_vms(ctx.query.get("instance_id"))
+        return 200, _page(list(vms), ctx.query), None
+
+    def _create_vm(self, ctx: _Context):
+        if not (ctx.body.get("name") or ctx.body.get("template")):
+            raise ApiError(400, "VM needs at least a name or a template")
+        vm = self._mutate(
+            ctx, "create_vm", str(ctx.body.get("name", "")),
+            lambda: self.domain.vms.create_vm(ctx.body, ctx.actor),
+        )
+        return 201, vm, None
+
+    def _get_vm(self, ctx: _Context):
+        vm = self.domain.vms.get_vm(ctx.params["id"])
+        if vm is None:
+            raise ApiError(404, f"VM {ctx.params['id']!r} does not exist")
+        return 200, vm, None
+
+    def _vm_isolation(self, ctx: _Context):
+        return 200, self.domain.vms.isolation_check(ctx.params["id"]), None
+
+    def _vm_action(self, action: str):
+        def handler(ctx: _Context):
+            vm_id = ctx.params["id"]
+            operations = {
+                "start": lambda: self.domain.vms.start_vm(vm_id, ctx.actor),
+                "stop": lambda: self.domain.vms.stop_vm(vm_id, ctx.actor),
+                "delete": lambda: self.domain.vms.delete_vm(vm_id, ctx.actor),
+                "snapshot": lambda: self.domain.vms.create_snapshot(
+                    vm_id, str(ctx.body.get("name") or "snapshot"), ctx.actor
+                ),
+                "restore": lambda: self.domain.vms.restore_snapshot(
+                    vm_id,
+                    str(ctx.body.get("snapshot_id") or ctx.body.get("id") or ""),
+                    ctx.actor,
+                ),
+            }
+            if action == "restore" and not (
+                ctx.body.get("snapshot_id") or ctx.body.get("id")
+            ):
+                raise ApiError(400, "restore needs a snapshot_id")
+            result = self._mutate(ctx, f"vm_{action}", vm_id, operations[action])
+            return 200, result or {"vm_id": vm_id, "action": action}, None
+
+        return handler
+
+    def _network(self, ctx: _Context):
+        assets = list(self.domain.platform.list_assets(ctx.query.get("instance_id")))
+        by_role: dict[str, list] = {}
+        for asset in assets:
+            by_role.setdefault(str(asset.get("role", "unknown")), []).append(asset)
+        try:
+            services = self.domain.platform.list_services()
+        except Exception:
+            services = []
+        isolation = []
+        for vm in list(self.domain.vms.list_vms())[:50]:
+            vm_id = vm.get("id") or vm.get("vm_id")
+            try:
+                isolation.append(self.domain.vms.isolation_check(vm_id))
+            except Exception as exc:
+                isolation.append({"vm_id": vm_id, "isolated": False,
+                                  "detail": str(exc)})
+        return 200, {
+            "assets_by_role": by_role,
+            "services": services,
+            "isolation": isolation,
+            "all_isolated": all(item.get("isolated") for item in isolation),
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
+        }, None
+
+    def _sandbox(self, ctx: _Context):
+        vms = []
+        for vm in list(self.domain.vms.list_vms(ctx.query.get("instance_id"))):
+            record = dict(vm)
+            vm_id = vm.get("id") or vm.get("vm_id")
+            try:
+                record["isolation"] = self.domain.vms.isolation_check(vm_id)
+            except Exception as exc:
+                record["isolation"] = {"isolated": False, "detail": str(exc)}
+            try:
+                record["snapshots"] = list(self.domain.vms.list_snapshots(vm_id))
+            except Exception:
+                record["snapshots"] = []
+            vms.append(record)
+        return 200, {
+            "vms": vms,
+            "templates": list(self.domain.vms.templates()),
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
+        }, None
+
+    # -- events / import / alerts / incidents -------------------------
+
+    def _list_events(self, ctx: _Context):
+        limit, offset = _pagination(ctx.query)
+        events = self.domain.store.query(
+            kind=ctx.query.get("kind"),
+            min_severity=ctx.query.get("severity"),
+            exercise_id=ctx.query.get("exercise") or ctx.query.get("exercise_id"),
+            instance_id=ctx.query.get("instance") or ctx.query.get("instance_id"),
+            source=ctx.query.get("source"),
+            since=ctx.query.get("since"),
+            until=ctx.query.get("until"),
+            text=ctx.query.get("q"),
+            limit=limit,
+            offset=offset,
+        )
+        return 200, {"items": events, "limit": limit, "offset": offset}, None
+
+    def _import_logs(self, ctx: _Context):
+        log_format = ctx.body.get("format")
+        allowed = tuple(dict.fromkeys((*FORMATS, "zeek", "linux")))
+        if log_format not in allowed:
+            raise ApiError(
+                400, f"format must be one of {', '.join(allowed)}"
+            )
+        text = ctx.body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ApiError(400, "import needs log text")
+        instance_id = str(ctx.body.get("instance_id") or "PTI-01")
+        exercise_id = str(ctx.body.get("exercise_id") or "")
+        if not exercise_id:
+            raise ApiError(400, "import needs an exercise_id")
+        role_map = ctx.body.get("role_map")
+        if not isinstance(role_map, dict):
+            try:
+                role_map = self.domain.platform.role_map(instance_id)
+            except Exception:
+                role_map = {}
+        context = IngestContext(
+            instance_id=instance_id,
+            exercise_id=exercise_id,
+            role_map=role_map,
+            synthetic=_truthy(ctx.body.get("synthetic", False)),
+        )
+        parsed = parse_log_text(text, log_format, context)
+
+        def operation():
+            outcome = self.domain.store.insert_many(parsed.records)
+            correlation = self._run_correlation(instance_id, exercise_id)
+            return {
+                "imported": outcome["imported"],
+                "duplicates": outcome["duplicates"],
+                "rejected": [
+                    {"line": entry.line, "reason": entry.reason}
+                    for entry in parsed.rejected
+                ]
+                + [{"line": None, "reason": reason}
+                   for reason in outcome["rejected"]],
+                "correlation": correlation,
+            }
+
+        report = self._mutate(
+            ctx, "import_logs", f"{instance_id}/{exercise_id}", operation
+        )
+        return 200, report, None
+
+    def _alert_action(self, status: str):
+        def handler(ctx: _Context):
+            alert_id = ctx.params["id"]
+            if self.domain.store.get_event(alert_id) is None:
+                raise ApiError(404, f"alert {alert_id!r} does not exist")
+            result = self._mutate(
+                ctx, f"alert_{status}", alert_id,
+                lambda: self.domain.platform.set_alert_status(
+                    alert_id, status, ctx.actor
+                ),
+            )
+            return 200, result or {"alert_id": alert_id, "status": status}, None
+
+        return handler
+
+    def _list_incidents(self, ctx: _Context):
+        incidents = self.domain.store.list_incidents(
+            status=ctx.query.get("status"),
+            exercise_id=ctx.query.get("exercise") or ctx.query.get("exercise_id"),
+        )
+        return 200, _page(list(incidents), ctx.query), None
+
+    def _create_incident(self, ctx: _Context):
+        for field_name in ("exercise_id", "instance_id", "alert_id", "summary"):
+            if not ctx.body.get(field_name):
+                raise ApiError(400, f"incident needs {field_name}")
+        incident_id = str(
+            ctx.body.get("incident_id") or f"INC-{uuid.uuid4().hex[:8]}"
+        )
+        incident = self._mutate(
+            ctx, "create_incident", incident_id,
+            lambda: self.domain.store.create_incident(
+                incident_id=incident_id,
+                exercise_id=str(ctx.body["exercise_id"]),
+                instance_id=str(ctx.body["instance_id"]),
+                alert_id=str(ctx.body["alert_id"]),
+                summary=str(ctx.body["summary"]),
+                assigned_to=str(ctx.body.get("assigned_to", "")),
+                synthetic=_truthy(ctx.body.get("synthetic", False)),
+            ),
+        )
+        return 201, incident, None
+
+    def _update_incident(self, ctx: _Context):
+        incident = self._mutate(
+            ctx, "update_incident", ctx.params["id"],
+            lambda: self.domain.store.update_incident(
+                ctx.params["id"],
+                status=ctx.body.get("status"),
+                assigned_to=ctx.body.get("assigned_to"),
+                resolution=ctx.body.get("resolution"),
+            ),
+        )
+        return 200, incident, None
+
+    # -- exercises ------------------------------------------------------
+
+    def _list_exercises(self, ctx: _Context):
+        items = self.domain.exercises.list_exercises(ctx.query.get("instance_id"))
+        return 200, _page(list(items), ctx.query), None
+
+    def _create_exercise(self, ctx: _Context):
+        if not (ctx.body.get("name") or ctx.body.get("title")
+                or ctx.body.get("exercise_id")):
+            raise ApiError(400, "exercise needs a name or an exercise_id")
+        exercise = self._mutate(
+            ctx, "create_exercise", str(ctx.body.get("exercise_id", "")),
+            lambda: self.domain.exercises.create_exercise(ctx.body),
+        )
+        return 201, exercise, None
+
+    def _get_exercise(self, ctx: _Context):
+        exercise = self.domain.exercises.get_exercise(ctx.params["id"])
+        if exercise is None:
+            raise ApiError(404, f"exercise {ctx.params['id']!r} does not exist")
+        result = dict(exercise)
+        try:
+            result["status_detail"] = self.domain.exercises.status(ctx.params["id"])
+        except Exception:
+            pass
+        return 200, result, None
+
+    def _exercise_action(self, action: str):
+        def handler(ctx: _Context):
+            exercise_id = ctx.params["id"]
+            operations = {
+                "start": lambda: self.domain.exercises.start_exercise(
+                    exercise_id,
+                    _truthy(ctx.body.get("snapshot_confirmed", False)),
+                    ctx.actor,
+                ),
+                "stop": lambda: self.domain.exercises.stop_exercise(
+                    exercise_id, ctx.actor
+                ),
+                "complete": lambda: self.domain.exercises.complete_exercise(
+                    exercise_id, ctx.actor
+                ),
+                "retest": lambda: self.domain.exercises.create_retest(
+                    exercise_id, ctx.actor
+                ),
+            }
+            result = self._mutate(
+                ctx, f"exercise_{action}", exercise_id, operations[action]
+            )
+            return 200, result or {"exercise_id": exercise_id,
+                                   "action": action}, None
+
+        return handler
+
+    def _list_responses(self, ctx: _Context):
+        items = self.domain.exercises.list_responses(ctx.params["id"])
+        return 200, _page(list(items), ctx.query), None
+
+    def _add_response(self, ctx: _Context):
+        if not ctx.body:
+            raise ApiError(400, "response needs some content")
+        data = dict(ctx.body)
+        data.setdefault("author", ctx.actor)
+        result = self._mutate(
+            ctx, "exercise_response", ctx.params["id"],
+            lambda: self.domain.exercises.add_response(ctx.params["id"], data),
+        )
+        return 201, result, None
+
+    def _scenarios(self, ctx: _Context):
+        try:
+            items = list(self.domain.exercises.catalogue())
+        except Exception:
+            items = ai_service.simulation_suggestions()
+        return 200, {"items": items}, None
+
+    # -- automation -------------------------------------------------------
+
+    def _automation_overview(self, ctx: _Context):
+        alerts = self._alerts(ctx.query)
+        incidents = list(self.domain.store.list_incidents())
+        automation = self.domain.automation
+        if automation is not None:
+            try:
+                prioritized_alerts = automation.prioritize(alerts)
+                prioritized_incidents = automation.prioritize(incidents)
+            except Exception:
+                prioritized_alerts = alerts
+                prioritized_incidents = incidents
+        else:
+            rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+            prioritized_alerts = sorted(
+                alerts, key=lambda a: rank.get(a.get("severity"), 5)
+            )
+            prioritized_incidents = incidents
+        recommendations = [
+            ai_service.classify_and_recommend(alert)
+            for alert in prioritized_alerts[:20]
+        ]
+        compliance: Any = []
+        try:
+            config = self.domain.platform.get_setting("lab_config", None)
+        except Exception:
+            config = None
+        if isinstance(config, dict):
+            if automation is not None:
+                try:
+                    compliance = automation.compliance_checks(config)
+                except Exception as exc:
+                    compliance = [{"check": "compliance", "ok": False,
+                                   "detail": str(exc)}]
+            else:
+                compliance = [{
+                    "check": "stored_config_present", "ok": True,
+                    "detail": "automation module not present; basic check only",
+                    "mock": True,
+                }]
+        return 200, {
+            "alerts": prioritized_alerts,
+            "incidents": prioritized_incidents,
+            "recommendations": recommendations,
+            "compliance": compliance,
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
+        }, None
+
+    def _list_requests(self, ctx: _Context):
+        items = self.domain.workflow.list_requests()
+        return 200, _page(list(items), ctx.query), None
+
+    def _create_request(self, ctx: _Context):
+        if not ctx.body:
+            raise ApiError(400, "response request needs some content")
+        result = self._mutate(
+            ctx, "response_request", str(ctx.body.get("action", "")),
+            lambda: self.domain.workflow.request(ctx.body, ctx.actor),
+        )
+        return 201, result, None
+
+    def _request_action(self, action: str):
+        def handler(ctx: _Context):
+            request_id = ctx.params["id"]
+            operations = {
+                "approve": lambda: self.domain.workflow.approve(
+                    request_id, ctx.actor
+                ),
+                "reject": lambda: self.domain.workflow.reject(
+                    request_id, ctx.actor
+                ),
+                "result": lambda: self.domain.workflow.record_result(
+                    request_id,
+                    ctx.body.get("result", ctx.body),
+                    ctx.actor,
+                ),
+            }
+            result = self._mutate(
+                ctx, f"response_{action}", request_id, operations[action]
+            )
+            return 200, result or {"id": request_id, "action": action}, None
+
+        return handler
+
+    # -- AI / reports -------------------------------------------------------
+
+    def _ai_analyse(self, ctx: _Context):
+        instance_id = str(ctx.body.get("instance_id") or "PTI-01")
+        exercise_id = str(ctx.body.get("exercise_id") or "")
+        if not exercise_id:
+            raise ApiError(400, "analyse needs an exercise_id")
+        platform = self.domain.platform
+        ai_enabled = ctx.body.get("ai_enabled")
+        if ai_enabled is None:
+            try:
+                ai_enabled = _truthy(platform.get_setting("ai_enabled", True))
+            except Exception:
+                ai_enabled = True
+        model_client = None
+        endpoint_note = None
+        if ai_enabled:
+            endpoint = ctx.body.get("model_endpoint")
+            if not endpoint:
+                try:
+                    endpoint = platform.get_setting("ai_endpoint", None)
+                except Exception:
+                    endpoint = None
+            if endpoint:
+                try:
+                    model_client = ai_service.LocalHTTPModelClient(str(endpoint))
+                except ValueError as exc:
+                    endpoint_note = f"model endpoint refused: {exc}"
+        result = ai_service.analyse_events(
+            self.domain.store,
+            instance_id=instance_id,
+            exercise_id=exercise_id,
+            model_client=model_client,
+            ai_enabled=_truthy(ai_enabled),
+        )
+        if endpoint_note:
+            result["notes"].append(endpoint_note)
+        self._audit(ctx, "ai_analyse", exercise_id, "success",
+                    f"source={result['source']}")
+        return 200, result, None
+
+    def _report(self, ctx: _Context):
+        exercise_id = ctx.params["id"]
+        if ctx.query.get("format") == "markdown":
+            markdown = self.domain.exercises.report_markdown(exercise_id)
+            return 200, markdown.encode(), {
+                "Content-Type": "text/markdown; charset=utf-8"
+            }
+        return 200, self.domain.exercises.report(exercise_id), None
+
+    # -- settings / audit / evidence / users / backup ----------------------
+
+    def _get_settings(self, ctx: _Context):
+        return 200, {"settings": self.domain.platform.list_settings()}, None
+
+    def _put_settings(self, ctx: _Context):
+        settings = ctx.body.get("settings", ctx.body)
+        if not isinstance(settings, dict) or not settings:
+            raise ApiError(400, "settings must be a non-empty JSON object")
+
+        def operation():
+            for key, value in settings.items():
+                self.domain.platform.set_setting(str(key), value)
+            return {"settings": self.domain.platform.list_settings()}
+
+        return 200, self._mutate(ctx, "update_settings", "", operation), None
+
+    def _list_audit(self, ctx: _Context):
+        limit, _offset = _pagination(ctx.query)
+        return 200, {"items": list(self.domain.platform.list_audit(limit))}, None
+
+    def _list_evidence(self, ctx: _Context):
+        try:
+            items = self.domain.platform.list_evidence(
+                exercise_id=ctx.query.get("exercise_id")
+            )
+        except TypeError:
+            items = self.domain.platform.list_evidence()
+        return 200, _page(list(items), ctx.query), None
+
+    def _create_evidence(self, ctx: _Context):
+        if not (ctx.body.get("name") or ctx.body.get("title")):
+            raise ApiError(400, "evidence needs a name")
+        result = self._mutate(
+            ctx, "register_evidence", str(ctx.body.get("name", "")),
+            lambda: self.domain.platform.register_evidence(ctx.body),
+        )
+        return 201, result, None
+
+    def _create_user(self, ctx: _Context):
+        username = ctx.body.get("username")
+        password = ctx.body.get("password")
+        role = ctx.body.get("role", "viewer")
+        if not username or not password:
+            raise ApiError(400, "user needs a username and a password")
+        if role not in ROLE_RANK:
+            raise ApiError(400, f"role must be one of {', '.join(ROLE_RANK)}")
+        result = self._mutate(
+            ctx, "create_user", str(username),
+            lambda: self.domain.platform.create_user(
+                str(username), str(password), str(role)
+            ),
+        )
+        return 201, result or {"username": username, "role": role}, None
+
+    def _backup(self, ctx: _Context):
+        dest = ctx.body.get("path") or ctx.body.get("dest")
+        if not dest:
+            raise ApiError(400, "backup needs a destination path")
+        result = self._mutate(
+            ctx, "backup", str(dest),
+            lambda: self.domain.platform.backup(str(dest)),
+        )
+        return 200, result or {"backup": dest}, None
+
+    def _restore(self, ctx: _Context):
+        src = ctx.body.get("path") or ctx.body.get("src")
+        if not src:
+            raise ApiError(400, "restore needs a source path")
+        result = self._mutate(
+            ctx, "restore", str(src),
+            lambda: self.domain.platform.restore(str(src)),
+        )
+        return 200, result or {"restored_from": src}, None
+
+
+def make_server(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    app: SOCApplication | None = None,
+    *,
+    db_path: str | Path = "soc.db",
+    web_dir: str | Path | None = None,
+) -> ThreadingHTTPServer:
+    """Wrap a SOCApplication in a ThreadingHTTPServer (loopback default)."""
+    application = app or SOCApplication(db_path, web_dir=web_dir)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _handle(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length > 0 else b""
+            status, headers, data = application.handle(
+                method, self.path, dict(self.headers.items()), body
+            )
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(data)
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def do_PUT(self):
+            self._handle("PUT")
+
+        def do_DELETE(self):
+            self._handle("DELETE")
+
+        def log_message(self, format, *args):  # keep the console quiet
+            pass
+
+    return ThreadingHTTPServer((host, port), Handler)

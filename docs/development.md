@@ -35,6 +35,23 @@ code behaves as written; they do **not** prove the lab works. The lab
 checks live in [tests/acceptance.md](../tests/acceptance.md) and are
 all still "not run". See [tests/README.md](../tests/README.md).
 
+## Run the platform locally (demo)
+
+Four commands from the repository top folder:
+
+```bash
+deployment/install-linux.sh --apply
+PYTHONPATH=src python3 -m soc create-user --db ~/.local/share/soc-platform/soc.db --username admin --role admin
+PYTHONPATH=src python3 -m soc seed-demo --db ~/.local/share/soc-platform/soc.db  # optional, labelled synthetic
+deployment/start.sh                        # then open http://127.0.0.1:8765/
+```
+
+Windows and full detail: [deployment.md](deployment.md). The console
+(`web/`) is plain HTML/CSS/JavaScript — edit the files and refresh; there
+is no build step. All console data comes from the backend JSON API, demo
+data is banner-labelled, and mock / not-connected services are badged.
+See [platform.md](platform.md) for pages, roles and mock boundaries.
+
 ## Check a configuration file
 
 ```bash
@@ -63,6 +80,8 @@ only; that file is ignored by Git. See
 | `config/` | Blank template and fictional example configuration |
 | `monitoring/samples.synthetic.json` | Made-up sample records in the shared formats |
 | `monitoring/samples/` | Synthetic Wazuh/Suricata/Sysmon log samples and a role-map example |
+| `web/` | Browser console: vanilla HTML/CSS/JS, no build step, talks only to the JSON API |
+| `deployment/` | Offline install/start/stop/backup/verify scripts and templates |
 | `benchmarks/benchmark_pipeline.py` | Measures import speed, memory and query latency on synthetic logs |
 | `ai/` | Catalogue example, labelled synthetic cases, AI design notes |
 | `automation/templates/` | Planning templates for Proxmox, VMs, Wazuh, Suricata, Zeek, Sysmon, OPNsense, Ansible and offline packages |
@@ -170,7 +189,8 @@ flowchart TD
 
 ## Language choices
 
-Keep the existing Python foundation. Use Rust for a new low-level service only when profiling shows a real need for speed, memory use or a small standalone binary. Do not rewrite Wazuh, Suricata or Zeek. TypeScript is for the future management interface, and SQL is for persistent records. Every new runtime dependency must have an offline installation plan.
+Keep the existing Python foundation. Use Rust for a new low-level service only when profiling shows a real need for speed, memory use or a small standalone binary. Do not rewrite Wazuh, Suricata or Zeek. The management interface is vanilla HTML/CSS/JavaScript with no build step
+(decision D14), and SQL (SQLite) is for persistent records. Every new runtime dependency must have an offline installation plan.
 
 Monitoring records require non-empty text fields, explicit time zone offsets and a Boolean synthetic marker when present. The mock adapter copies nested data on input and output so an analyst cannot accidentally change stored evidence by editing a returned record.
 
@@ -190,7 +210,10 @@ Monitoring records require non-empty text fields, explicit time zone offsets and
 - Configuration validation checks shape and safety invariants. It
   cannot prove isolation, licensing or snapshot recovery; those are
   lab acceptance tests.
-- There is no frontend, by design, in this phase.
+- The web console (`web/`) and platform backend exist for local/demo use
+  with labelled synthetic data; see [platform.md](platform.md) for the
+  mock boundaries. VM control, live monitoring and isolation are still
+  mock / not connected until the physical pilot is built and accepted.
 
 ## Pending hardware information
 

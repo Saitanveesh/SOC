@@ -1,0 +1,28 @@
+# SOC Platform systemd unit TEMPLATE. Review every {{PLACEHOLDER}} and the
+# paths before installing. Do not apply to lab machines until the design
+# and hardware survey are approved (see docs/deployment.md).
+# Install (manual, after review):
+#   sudo cp deployment/soc.service /etc/systemd/system/soc.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now soc
+[Unit]
+Description=SOC Platform (cybersecurity training range console)
+After=network.target
+
+[Service]
+Type=simple
+User={{SOC_USER}}
+Group={{SOC_USER}}
+WorkingDirectory={{SOC_INSTALL_DIR}}
+Environment=PYTHONPATH={{SOC_INSTALL_DIR}}/src
+EnvironmentFile=-{{SOC_DATA_DIR}}/soc.env
+ExecStart=/usr/bin/python3 -m soc serve --db {{SOC_DATA_DIR}}/soc.db --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+# Hardening: the service needs only its data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths={{SOC_DATA_DIR}}
+
+[Install]
+WantedBy=multi-user.target

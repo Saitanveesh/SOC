@@ -1,0 +1,19 @@
+# SOC Platform package manifest
+# The platform runs fully offline. There is nothing to download at install
+# or run time: no pip packages, no npm packages, no external fonts or assets.
+#
+# Runtime requirements:
+#   python >= 3.11   (CPython, standard library only)
+#   A web browser    (for the console in web/; served by the backend)
+#
+# Python packages required from pip: none.
+#   backend : standard library only (http.server, sqlite3, hashlib, json, ...)
+#   frontend: vanilla HTML/CSS/JavaScript, no build step, no npm
+#   tests   : standard library unittest (pytest optional, only if present)
+#
+# Optional, only where the lab already provides them (never downloaded by
+# the install scripts): Proxmox VE, Wazuh, Suricata, Zeek, Sysmon, OPNsense,
+# Ansible. Exact versions and checksums are chosen after the hardware
+# survey; see docs/deployment.md CONFIGURE checklist.
+python>=3.11
+# pip packages: (none)

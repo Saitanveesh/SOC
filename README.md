@@ -31,13 +31,17 @@ flowchart LR
 | [Development guide](docs/development.md) | Set up, run tests and understand the foundation code |
 | [Infrastructure preparation](docs/infrastructure.md) | Templates and the hardware survey checklist |
 | [Monitoring pipeline](docs/monitoring-pipeline.md) | Offline log import, event storage, incidents, measured performance |
+| [Platform](docs/platform.md) | Web console, backend, roles, mock boundaries |
+| [Deployment](docs/deployment.md) | Offline install, run, backup, physical-setup checklist |
 | [Contributing](CONTRIBUTING.md) | How the team works |
 | [Agent instructions](AGENTS.md) | What coding assistants must read and follow |
 
 ## Project folders
 
 - docs: design, project plan and development guide
-- src/soc: foundation code (configuration checking, monitoring record formats, optional synthetic-only AI)
+- src/soc: platform backend and foundation code (API, auth, storage, ingest, configuration checking, optional synthetic-only AI)
+- web: browser console (vanilla HTML/CSS/JS, no build step)
+- deployment: offline install/start/stop/backup/verify scripts and templates
 - config: example role assignments and validated configuration files
 - monitoring: synthetic sample records in the shared formats
 - network: connections and access rules
@@ -49,4 +53,15 @@ flowchart LR
 
 ## Status
 
-Foundation code exists for local development: validated configuration, monitoring record formats with synthetic samples, an offline pipeline that imports exported Wazuh/Suricata/Sysmon logs into a persistent local event store with duplicate detection and incident records, an optional synthetic-only AI module with human approval, infrastructure templates and automated tests. **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Work in the pilot branch is a proposed baseline until the project lead approves and merges it. The approved main branch will be the source of truth. Keep real lab settings and evidence outside Git, even if this repository becomes private.
+Platform software exists for local/demo use: a Python standard-library backend with login and roles, a vanilla-JS web console (fourteen pages: overview, assets, VMs, network, events, alerts, incidents, exercises, sandbox, automation, AI analysis, reports, health, settings), validated configuration, an offline pipeline that imports exported Wazuh/Suricata/Sysmon logs into a persistent local event store, an optional synthetic-only AI module with human approval, offline deployment scripts, infrastructure templates and automated tests. Demo data is synthetic and labelled; VM control and live monitoring are mock / not connected and badged as such (see [docs/platform.md](docs/platform.md)). **The cyber range is not operational.** The pilot has not been deployed or tested in the lab, no hardware has been surveyed, and all lab acceptance checks are still not run. Keep real lab settings and evidence outside Git, even if this repository becomes private.
+
+## Run the demo (4 commands)
+
+```bash
+deployment/install-linux.sh --apply
+PYTHONPATH=src python3 -m soc create-user --db ~/.local/share/soc-platform/soc.db --username admin --role admin
+PYTHONPATH=src python3 -m soc seed-demo --db ~/.local/share/soc-platform/soc.db
+deployment/start.sh   # then open http://127.0.0.1:8765/
+```
+
+Windows and full detail: [docs/deployment.md](docs/deployment.md).

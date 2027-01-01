@@ -16,21 +16,39 @@ Usage:
     python -m soc incidents update --db events.db --id INC-001 \
         --status resolved --resolution "What fixed it"
 
+    python -m soc init-db --db soc.db
+    python -m soc seed-demo --db soc.db
+    python -m soc create-user --db soc.db --username alice --role analyst
+    python -m soc serve --db soc.db --host 127.0.0.1 --port 8765
+    python -m soc backup --db soc.db --out soc-backup.db
+    python -m soc restore --db soc.db --in soc-backup.db
+    python -m soc verify-install --db soc.db
+
 Exit codes: 0 = success, 1 = validation problems or rejected log
 entries, 2 = file problem. Everything is local and offline; the
 event database is a local SQLite file, never committed to Git.
+Passwords are never taken from the command line (they would leak
+into shell history and process lists): create-user reads
+SOC_USER_PASSWORD, a named environment variable, or prompts.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import os
 import sys
+from pathlib import Path
 
 from .config import ConfigError, load_config
 from .ingest import FORMATS, IngestContext, load_role_map, parse_log_file
 from .monitoring import SEVERITIES
 from .storage import EventStore
+
+# zeek/linux parsers arrive with the platform modules; accept the
+# names now so scripts do not break when they land.
+IMPORT_FORMATS = tuple(dict.fromkeys((*FORMATS, "zeek", "linux")))
 
 
 def _add_db(parser: argparse.ArgumentParser) -> None:
@@ -60,7 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     import_logs.add_argument("path", help="path to the exported log file")
     import_logs.add_argument(
-        "--format", required=True, choices=FORMATS, help="log format"
+        "--format", required=True, choices=IMPORT_FORMATS, help="log format"
     )
     _add_db(import_logs)
     import_logs.add_argument(
@@ -118,7 +136,115 @@ def _build_parser() -> argparse.ArgumentParser:
     inc_update.add_argument("--status")
     inc_update.add_argument("--assigned-to")
     inc_update.add_argument("--resolution")
+
+    serve = subparsers.add_parser(
+        "serve", help="run the local web interface and API"
+    )
+    _add_db(serve)
+    serve.add_argument("--host", default="127.0.0.1",
+                       help="bind address (default 127.0.0.1, this machine only)")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--web-dir", help="folder with index.html/app.js/styles.css")
+
+    init_db = subparsers.add_parser("init-db", help="create the platform database")
+    _add_db(init_db)
+
+    create_user = subparsers.add_parser("create-user", help="create a platform user")
+    _add_db(create_user)
+    create_user.add_argument("--username", required=True)
+    create_user.add_argument(
+        "--role", required=True, choices=("viewer", "analyst", "admin")
+    )
+    create_user.add_argument(
+        "--password-env",
+        help="name of an environment variable holding the password "
+             "(default SOC_USER_PASSWORD, else prompt)",
+    )
+
+    seed_demo = subparsers.add_parser(
+        "seed-demo", help="seed labelled synthetic demo data and demo users"
+    )
+    _add_db(seed_demo)
+
+    backup = subparsers.add_parser("backup", help="back up the platform database")
+    _add_db(backup)
+    backup.add_argument("--out", required=True, help="backup file to write")
+
+    restore = subparsers.add_parser("restore", help="restore a database backup")
+    _add_db(restore)
+    restore.add_argument("--in", required=True, dest="source",
+                         help="backup file to restore from")
+
+    verify = subparsers.add_parser(
+        "verify-install", help="check Python, modules, database and web files"
+    )
+    verify.add_argument("--db", help="optional platform database to check")
+    verify.add_argument("--web-dir", help="folder with the web interface files")
     return parser
+
+
+def _verify_install(db_path: str | None, web_dir: str | None) -> int:
+    """Print PASS/FAIL lines; exit 0 only when every check passes."""
+    checks: list[tuple[str, bool, str]] = []
+
+    version = sys.version_info
+    checks.append((
+        "python version",
+        version >= (3, 11),
+        f"{version.major}.{version.minor}.{version.micro} (need 3.11+)",
+    ))
+
+    for module_name in (
+        "soc.config", "soc.monitoring", "soc.ingest", "soc.storage",
+        "soc.ai.analysis", "soc.ai.catalogue", "soc.ai.evaluation",
+        "soc.ai_service", "soc.server", "soc.demo",
+        "soc.platform", "soc.vm", "soc.exercises",
+        "soc.automation", "soc.correlation",
+    ):
+        try:
+            __import__(module_name)
+            checks.append((f"import {module_name}", True, ""))
+        except ImportError as exc:
+            checks.append((f"import {module_name}", False, str(exc)))
+
+    if db_path:
+        try:
+            from .server import load_domain
+
+            domain = load_domain(db_path)
+            integrity = domain.platform.integrity_check()
+            ok = integrity.get("ok", False) if isinstance(integrity, dict) \
+                else bool(integrity)
+            checks.append(("database integrity", bool(ok), str(integrity)))
+            checks.append((
+                "database readable", True,
+                f"{domain.store.stats()['total_events']} events",
+            ))
+        except Exception as exc:
+            checks.append(("database integrity", False, str(exc)))
+
+    root = Path(__file__).resolve().parents[2]
+    web = Path(web_dir or os.environ.get("SOC_WEB_DIR") or root / "web")
+    for filename in ("index.html", "app.js", "styles.css"):
+        checks.append((
+            f"web file {filename}", (web / filename).is_file(), str(web / filename)
+        ))
+
+    example = root / "config" / "lab.fictional.example.json"
+    try:
+        load_config(str(example), strict=True)
+        checks.append(("config example validates", True, str(example)))
+    except Exception as exc:
+        checks.append(("config example validates", False, str(exc)))
+
+    all_ok = True
+    for name, ok, detail in checks:
+        all_ok = all_ok and ok
+        line = f"{'PASS' if ok else 'FAIL'} {name}"
+        if detail:
+            line += f" ({detail})"
+        print(line)
+    return 0 if all_ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -221,6 +347,100 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0
+
+    if args.command == "init-db":
+        from .server import load_domain
+
+        domain = load_domain(args.db)
+        print(f"database ready: {args.db}")
+        if domain.mock_services:
+            print(
+                "note: fallback modules in use for "
+                + ", ".join(domain.mock_services)
+            )
+        return 0
+
+    if args.command == "seed-demo":
+        from .demo import seed_demo
+
+        summary = seed_demo(args.db)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(
+            "Demo data is synthetic. Demo passwords are documented in "
+            "soc.demo; change them before real lab use."
+        )
+        return 0
+
+    if args.command == "create-user":
+        from .server import load_domain
+
+        env_name = args.password_env or "SOC_USER_PASSWORD"
+        password = os.environ.get(env_name)
+        if not password:
+            password = getpass.getpass(f"Password for {args.username}: ")
+            if password != getpass.getpass("Repeat password: "):
+                print("passwords do not match")
+                return 1
+        if not password:
+            print("password must not be empty")
+            return 1
+        try:
+            user = load_domain(args.db).platform.create_user(
+                args.username, password, args.role
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        print(json.dumps(user or {"username": args.username,
+                                  "role": args.role}, sort_keys=True))
+        return 0
+
+    if args.command == "serve":
+        from .server import SOCApplication, make_server
+
+        app = SOCApplication(args.db, web_dir=args.web_dir)
+        server = make_server(args.host, args.port, app)
+        print(f"SOC platform on http://{args.host}:{args.port}/ "
+              f"(database {args.db}); Ctrl+C to stop")
+        if app.domain.mock_services:
+            print("note: fallback modules in use for "
+                  + ", ".join(app.domain.mock_services))
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("stopped")
+        finally:
+            server.server_close()
+        return 0
+
+    if args.command == "backup":
+        from .server import load_domain
+
+        try:
+            result = load_domain(args.db).platform.backup(args.out)
+        except Exception as exc:
+            print(f"backup failed: {exc}")
+            return 1
+        print(json.dumps(result or {"backup": args.out}, sort_keys=True))
+        return 0
+
+    if args.command == "restore":
+        from .server import load_domain
+
+        if not Path(args.source).is_file():
+            print(f"backup file not found: {args.source}")
+            return 2
+        try:
+            result = load_domain(args.db).platform.restore(args.source)
+        except Exception as exc:
+            print(f"restore failed: {exc}")
+            return 1
+        print(json.dumps(result or {"restored_from": args.source},
+                         sort_keys=True))
+        return 0
+
+    if args.command == "verify-install":
+        return _verify_install(args.db, args.web_dir)
 
     return 2  # pragma: no cover - argparse enforces the choices
 

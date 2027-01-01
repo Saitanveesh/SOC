@@ -1,0 +1,6 @@
+2026-01-01T10:01:00+00:00 fictional-linux-victim sshd[1201]: Failed password for fictional.employee from 192.0.2.10 port 51234 ssh2
+2026-01-01T10:01:20+00:00 fictional-linux-victim sshd[1202]: Failed password for fictional.employee from 192.0.2.10 port 51235 ssh2
+2026-01-01T10:01:40+00:00 fictional-linux-victim sshd[1203]: Failed password for invalid user fictional.guest from 192.0.2.10 port 51236 ssh2
+2026-01-01T10:03:00+00:00 fictional-linux-victim sshd[1210]: Accepted password for fictional.employee from 198.51.100.40 port 42000 ssh2
+2026-01-01T10:04:00+00:00 fictional-linux-victim sudo: fictional.employee : TTY=pts/0 ; PWD=/home/fictional.employee ; USER=root ; COMMAND=/usr/bin/systemctl status fictional-training-app
+type=USER_AUTH msg=audit(1767225900.123:456): pid=1300 uid=0 auid=1000 ses=3 subj=unconfined msg='op=PAM:authentication acct="fictional.employee" exe="/usr/sbin/sshd" hostname=fictional-linux-victim addr=192.0.2.10 terminal=ssh res=failed'

@@ -18,6 +18,9 @@ This file records the proposed shared design for approval by the project lead. O
 | D12 | Custom frontend, enterprise expansion and 50-system rollout are later work | Proposed baseline |
 
 | D13 | Python for configuration, monitoring integration, automation and local model work; Rust only for measured performance or isolation needs | Agreed development direction |
+| D14 | Platform backend in Python standard library only and console in vanilla HTML/CSS/JS with no build step, so the whole platform installs and runs offline with zero downloads (supersedes the earlier FastAPI/React/PostgreSQL idea for phase 8) | Agreed development direction |
+| D15 | Mock boundaries stay explicit: hypervisor, live monitoring, network values and isolation are mock / not connected and labelled in the UI until the physical pilot passes acceptance; demo data is synthetic and banner-labelled | Agreed scope |
+| D16 | Rust rewrite not justified for the pilot: measured pipeline throughput on synthetic logs is adequate in Python; revisit only if sustained real-time load or the 50-workstation stage shows a measured need | Agreed development direction |
 
 ## Open questions
 

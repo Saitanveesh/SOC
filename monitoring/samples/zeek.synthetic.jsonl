@@ -1,0 +1,3 @@
+{"ts": 1767225660.0, "uid": "CSYNTHETICCONN0001", "_path": "conn", "id.orig_h": "192.0.2.10", "id.orig_p": 51234, "id.resp_h": "192.0.2.20", "id.resp_p": 443, "proto": "tcp", "service": "ssl", "conn_state": "SF", "orig_bytes": 1200, "resp_bytes": 3400}
+{"ts": 1767225720.0, "uid": "CSYNTHETICDNS00001", "_path": "dns", "id.orig_h": "192.0.2.20", "id.orig_p": 53000, "id.resp_h": "198.51.100.30", "id.resp_p": 53, "proto": "udp", "query": "fictional-training.example.invalid", "qtype_name": "A"}
+{"ts": 1767225780.0, "uid": "CSYNTHETICHTTP0001", "_path": "http", "id.orig_h": "192.0.2.10", "id.orig_p": 51240, "id.resp_h": "192.0.2.20", "id.resp_p": 80, "proto": "tcp", "method": "GET", "host": "fictional-training.example.invalid", "uri": "/login", "status_code": 200}
