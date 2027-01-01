@@ -10,6 +10,9 @@ const PAGES = {
   incidents: "Incidents", exercises: "Exercises", sandbox: "Sandbox",
   automation: "Automation", detection: "Detection", forensics: "Forensics",
   intel: "Threat Intel", topology: "Topology", soar: "SOAR",
+  twin: "Digital Twin", reconstruction: "Reconstruction",
+  coverage: "Coverage", posture: "Posture",
+  adaptive: "Adaptive Defense", replay: "Replay",
   faculty: "Faculty", ai: "AI Analysis", reports: "Reports",
   health: "System Health", settings: "Settings",
 };
@@ -150,7 +153,7 @@ function showLogin() {
   document.getElementById("app-view").hidden = true;
   document.getElementById("login-view").hidden = false;
 }
-const STUDENT_PAGES = ["faculty", "settings"];
+const STUDENT_PAGES = ["faculty", "settings", "replay"];
 function showApp() {
   document.getElementById("login-view").hidden = true;
   document.getElementById("app-view").hidden = false;
@@ -966,6 +969,476 @@ async function pageFaculty() {
   });
 }
 
+/* ---------- digital twin pages ---------- */
+/* Provenance colours: observed green, configured grey dashed,
+   inferred amber dashed, stale orange, unknown pale. Inferred is
+   never shown as confirmed. */
+
+function provenanceChip(value) {
+  const colours = { observed: "#1e8449", configured: "#51606e",
+    inferred: "#b9770e", stale: "#ca6f1e", unknown: "#8a97a3",
+    recorded: "#2e6da4", validated: "#1e8449", blind: "#c0392b",
+    telemetry_missing: "#ca6f1e" };
+  const colour = colours[String(value || "unknown").toLowerCase()] || "#51606e";
+  return '<span class="chip" style="border-color:' + colour +
+    ";color:" + colour + '">' + esc(value || "unknown") + "</span>";
+}
+
+function twinSvg(nodes, edges) {
+  const segments = ["attacker", "exercise", "boundary", "management", "other"];
+  const bySegment = {};
+  nodes.forEach((n) => {
+    const seg = segments.includes(n.segment) ? n.segment : "other";
+    (bySegment[seg] = bySegment[seg] || []).push(n);
+  });
+  const pos = {};
+  segments.forEach((seg, col) => {
+    (bySegment[seg] || []).forEach((n, row) => {
+      pos[n.id] = { x: 110 + col * 195, y: 70 + row * 92 };
+    });
+  });
+  const height = Math.max(240,
+    70 + Math.max.apply(null, segments.map(
+      (s) => (bySegment[s] || []).length).concat([1])) * 92);
+  const stroke = { observed: "#1e8449", configured: "#8a97a3",
+    inferred: "#b9770e", stale: "#ca6f1e", unknown: "#c9d2da" };
+  let svg = '<svg viewBox="0 0 1000 ' + esc(height) +
+    '" class="topology" role="img" aria-label="Cyber digital twin diagram">';
+  segments.forEach((seg, col) => {
+    svg += '<text x="' + esc(110 + col * 195) + '" y="28" ' +
+      'text-anchor="middle" font-size="12" fill="#51606e">' +
+      esc(seg) + "</text>";
+  });
+  edges.forEach((e) => {
+    const a = pos[e.source], b = pos[e.target];
+    if (!a || !b) return;
+    const prov = e.provenance || (e.observed ? "observed" : "configured");
+    svg += '<line x1="' + esc(a.x) + '" y1="' + esc(a.y) + '" x2="' +
+      esc(b.x) + '" y2="' + esc(b.y) + '" stroke="' +
+      (stroke[prov] || "#8a97a3") + '" stroke-width="' +
+      (prov === "observed" ? 3 : 1.8) + '"' +
+      (prov === "observed" ? "" : ' stroke-dasharray="6 4"') +
+      "><title>" + esc(prov + " " + (e.label || e.id || "") +
+        (e.basis ? " — basis: " + e.basis : "")) + "</title></line>";
+  });
+  nodes.forEach((n) => {
+    const p = pos[n.id] || { x: 500, y: 120 };
+    const prov = n.provenance || "unknown";
+    svg += '<g><rect x="' + esc(p.x - 82) + '" y="' + esc(p.y - 30) +
+      '" width="164" height="60" rx="8" fill="#fff" stroke="' +
+      (stroke[prov] || "#51606e") + '" stroke-width="2.5"><title>' +
+      esc(JSON.stringify(n)) + "</title></rect>" +
+      '<text x="' + esc(p.x) + '" y="' + esc(p.y - 10) +
+      '" text-anchor="middle" font-size="13" font-weight="bold">' +
+      esc(n.label || n.name || n.id) + "</text>" +
+      '<text x="' + esc(p.x) + '" y="' + esc(p.y + 7) +
+      '" text-anchor="middle" font-size="11" fill="#51606e">' +
+      esc([n.role, n.operating_system || "OS unknown"].join(" · ")) +
+      "</text>" +
+      '<text x="' + esc(p.x) + '" y="' + esc(p.y + 23) +
+      '" text-anchor="middle" font-size="11" fill="' +
+      (stroke[prov] || "#51606e") + '">' +
+      esc(prov + (n.last_seen ? " · " + n.last_seen : " · never seen")) +
+      "</text></g>";
+  });
+  return svg + "</svg>";
+}
+
+async function pageTwin() {
+  const [twin, snapshots] = await Promise.all([
+    get("/api/twin"), get("/api/twin/snapshots").then(items).catch(() => [])]);
+  const nodes = twin.nodes || [], edges = twin.edges || [];
+  const summary = twin.summary || {};
+  const form = '<div class="panel"><h3>Twin snapshots (historical states)</h3>' +
+    '<form class="inline" id="twin-snapshot-form">' +
+    '<button class="btn primary" type="submit">Save snapshot now</button></form>' +
+    '<form class="inline" id="twin-diff-form">' +
+    '<label>From <select name="a">' +
+    options(snapshots, "snapshot_id", "created_at") + "</select></label>" +
+    '<label>To <select name="b">' +
+    options(snapshots, "snapshot_id", "created_at") + "</select></label>" +
+    '<button class="btn" type="submit">Compare (before / after)</button></form>' +
+    '<div id="twin-diff-result"></div></div>';
+  const nodeRows = nodes.map((n) => ({
+    label: n.label || n.id, role: n.role, segment: n.segment,
+    provenance: n.provenance, operating_system: n.operating_system,
+    os_provenance: n.os_provenance, last_seen: n.last_seen,
+    health: n.health ? n.health.status : null,
+    agents: (n.agents || []).map((a) => a.name || a).join(", "),
+    unknown: (n.unknown_fields || []).map((u) => u.field || u).join(", "),
+  }));
+  content(note("Observed = seen in telemetry. Configured = planned or " +
+      "registered only. Inferred = suggested by a stated basis, never " +
+      "confirmed. Stale = not seen within the threshold. Unknown = " +
+      "no information; nothing is invented.") +
+    section("Summary", kvTable({
+      generated_at: twin.generated_at, mode: twin.mode,
+      demo_data: twin.demo_data, nodes: nodes.length, edges: edges.length,
+      stale_nodes: JSON.stringify(summary.stale_nodes || []),
+      provenance: JSON.stringify(summary.nodes_by_provenance || {}),
+    })) +
+    '<div class="panel">' + twinSvg(nodes, edges) + "</div>" + form +
+    section("Assets and roles", table(nodeRows,
+      ["label", "role", "segment", "provenance", "operating_system",
+       "os_provenance", "last_seen", "health", "agents", "unknown"],
+      null, "No assets or telemetry yet. Register assets or import logs.")) +
+    section("Connections", table(edges,
+      ["source", "target", "provenance", "label", "count", "last_seen",
+       "confidence", "basis"], null, "No connections known yet.")) +
+    section("Services and controls", table(
+      (twin.services || []).concat(twin.controls || []),
+      ["name", "status", "provenance", "last_seen", "detail"], null,
+      "No services or controls reported.")) +
+    section("Snapshots", table(snapshots,
+      ["snapshot_id", "created_at", "instance_id", "exercise_id",
+       "state_hash"], null, "No snapshots saved yet.")) +
+    section("Source notes", kvTable({
+      notes: (twin.source_notes || []).join("; ") })));
+  document.getElementById("twin-snapshot-form")
+    .addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await post("/api/twin/snapshots", {});
+        flash("Twin snapshot saved."); navigate("twin");
+      } catch (err) { flash(err.message, true); }
+    });
+  document.getElementById("twin-diff-form")
+    .addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = formData(e.target);
+      try {
+        const diff = await get("/api/twin/snapshots/diff?a=" +
+          encodeURIComponent(body.a) + "&b=" + encodeURIComponent(body.b));
+        document.getElementById("twin-diff-result").innerHTML =
+          '<pre class="report">' +
+          esc(JSON.stringify(diff, null, 1)) + "</pre>";
+      } catch (err) { flash(err.message, true); }
+    });
+}
+
+async function pageReconstruction() {
+  const form = '<div class="panel"><h3>Reconstruct an incident</h3>' +
+    '<form class="inline" id="recon-form">' +
+    '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
+    '<label>Incident <input name="incident_id" placeholder="optional"></label>' +
+    '<button class="btn primary" type="submit">Reconstruct</button></form>' +
+    note("Confirmed edges come from direct records. Inferred edges " +
+      "are labelled with their basis and are not confirmed activity.") +
+    "</div>";
+  content(form + '<div id="recon-result"><div class="empty">' +
+    "Choose an exercise or incident, or reconstruct everything stored." +
+    "</div></div>");
+  async function load(params) {
+    const qs = new URLSearchParams(params || {});
+    const report = await get("/api/reconstruction?" + qs.toString());
+    const edges = (report.edges || []).map((e) => ({
+      source: e.source_role || e.source, target: e.target_role || e.target,
+      provenance: e.provenance, confirmed: e.confirmed,
+      confidence: e.confidence, basis: e.basis,
+      evidence: (e.evidence_event_ids || e.event_ids || []).join(", "),
+    }));
+    document.getElementById("recon-result").innerHTML =
+      section("Affected assets", table(report.affected_assets || [],
+        ["role", "asset_id", "label", "provenance"], null,
+        "No affected assets identified.")) +
+      section("Activity graph (edges)", table(edges,
+        ["source", "target", "provenance", "confirmed", "confidence",
+         "basis", "evidence"], null, "No relationships found.")) +
+      section("MITRE ATT&CK mapping", table(report.mitre || [],
+        ["technique", "tactic", "name", "provenance", "basis"], null,
+        "No technique mapping from evidence.")) +
+      section("Timeline", table(report.timeline || [],
+        ["timestamp", "kind", "title", "summary", "severity", "role"],
+        null, "No timeline entries.")) +
+      section("Missing telemetry", table(report.missing_telemetry || [],
+        ["role", "expected", "detail", "provenance"], null,
+        "No missing telemetry identified.")) +
+      section("Uncertain relationships", table(
+        report.uncertain_relationships || [],
+        ["source_role", "target_role", "provenance", "confidence",
+         "basis"], null, "No uncertain relationships.")) +
+      section("Evidence", table(report.evidence || [],
+        ["evidence_id", "name", "integrity_status", "sha256"], null,
+        "No evidence registered for this scope.")) +
+      section("Report", '<div class="panel"><pre class="report">' +
+        esc(report.markdown || "") + "</pre></div>");
+  }
+  document.getElementById("recon-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      try { await load(formData(e.target)); }
+      catch (err) { flash(err.message, true); }
+    });
+  try { await load({}); } catch (err) { flash(err.message, true); }
+}
+
+async function pageCoverage() {
+  const [coverage, runs] = await Promise.all([
+    get("/api/coverage"),
+    get("/api/detection/validation-runs").then(items).catch(() => [])]);
+  const summary = coverage.summary || {};
+  const matrix = (coverage.matrix || []).map((row) => ({
+    technique: row.technique, tactic: row.tactic, name: row.name,
+    status: row.status,
+    rules: (row.configured_rules || []).join(", "),
+    validated_by: row.validated_by,
+    missing: (row.missing_telemetry || []).join(", "),
+  }));
+  const form = '<div class="panel"><h3>Detection rule validation</h3>' +
+    '<form class="inline" id="validate-form">' +
+    '<button class="btn primary" type="submit">' +
+    "Run labelled synthetic validation</button></form>" +
+    note("Configured coverage means an enabled rule exists. Validated " +
+      "coverage means labelled tests or observed alerts proved it. " +
+      "Synthetic validation runs in an isolated store.") +
+    '<div id="validate-result"></div></div>';
+  content(form + section("Coverage summary", kvTable({
+      total_techniques: summary.total,
+      validated: summary.validated,
+      configured: summary.configured,
+      telemetry_missing: summary.telemetry_missing,
+      blind: summary.blind,
+      configured_percent: summary.configured_percent,
+      validated_percent: summary.validated_percent,
+      detection_latency: JSON.stringify(coverage.detection_latency || {}),
+      false_positive: JSON.stringify(coverage.false_positive || {}),
+      false_negative: JSON.stringify(coverage.false_negative || {}),
+    })) +
+    section("MITRE ATT&CK coverage matrix", table(matrix,
+      ["technique", "tactic", "name", "status", "rules",
+       "validated_by", "missing"], null, "No coverage data.")) +
+    section("Endpoint monitoring coverage",
+      table(coverage.endpoint_coverage || [],
+        ["asset_id", "role", "agent_status", "provenance", "last_seen"],
+        null, "No endpoint coverage data.")) +
+    section("Network monitoring coverage",
+      table(coverage.network_coverage || [],
+        ["segment", "sensor_status", "provenance", "last_seen"], null,
+        "No network coverage data.")) +
+    section("Validation runs", table(runs,
+      ["id", "label", "created_at", "dataset_size", "totals"], null,
+      "No validation runs yet.")) +
+    section("Source notes", kvTable({
+      notes: (coverage.source_notes || []).join("; ") })));
+  document.getElementById("validate-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      try {
+        const run = await post("/api/detection/validate", {});
+        document.getElementById("validate-result").innerHTML =
+          kvTable({ run_id: run.id, dataset_size: run.dataset_size,
+            totals: JSON.stringify(run.totals || {}), data: run.data });
+        flash("Rule validation complete. Refresh for updated coverage.");
+      } catch (err) { flash(err.message, true); }
+    });
+}
+
+async function pagePosture() {
+  const posture = await get("/api/posture");
+  const range = posture.range || {};
+  const components = Object.keys(range.components || {}).map((name) => {
+    const c = range.components[name] || {};
+    return { component: name, weight: c.weight, score: c.score,
+      confidence: c.confidence, provenance: c.provenance,
+      evidence: (c.evidence || []).join("; "),
+      unknown_reason: c.unknown_reason };
+  });
+  const assets = (posture.assets || []).map((a) => ({
+    label: a.label || a.asset_id, role: a.role, segment: a.segment,
+    provenance: a.provenance, score: a.score,
+    confidence_percent: a.confidence_percent,
+    score_range: JSON.stringify(a.score_range || []),
+  }));
+  content(note("Every score shows its calculation and evidence. " +
+      "Missing information lowers confidence and widens the score " +
+      "range; it never silently means secure or insecure.") +
+    section("Range posture", kvTable({
+      score: range.score, confidence_percent: range.confidence_percent,
+      score_range: JSON.stringify(range.score_range || []),
+      generated_at: posture.generated_at, mode: posture.mode,
+      method: posture.method_text ||
+        JSON.stringify(posture.method || {}),
+    })) +
+    section("Score components", table(components,
+      ["component", "weight", "score", "confidence", "provenance",
+       "evidence", "unknown_reason"], null, "No components scored.")) +
+    section("Asset posture", table(assets,
+      ["label", "role", "segment", "provenance", "score",
+       "confidence_percent", "score_range"], null,
+      "No assets to score yet.")) +
+    section("Network posture", table(posture.networks || posture.segments || [],
+      ["segment", "score", "confidence_percent", "score_range"], null,
+      "No network segments scored.")));
+}
+
+async function pageAdaptive() {
+  const data = await get("/api/adaptive/recommendations");
+  const generated = (data.recommendations || []).map((r) => ({
+    recommendation_id: r.recommendation_id, title: r.title,
+    category: r.category, priority: r.priority,
+    expected_impact: r.expected_impact, confidence: r.confidence,
+    target: JSON.stringify(r.target || {}),
+    evidence: (r.evidence || []).join("; "),
+    rollback_plan: r.rollback_plan,
+  }));
+  const stored = (data.stored || []).map((r) => {
+    const rec = r.recommendation || r;
+    return { id: r.id, title: rec.title, status: r.status,
+      requested_by: r.requested_by, approved_by: r.approved_by,
+      remediation_note: r.remediation_note };
+  });
+  const form = '<div class="panel"><h3>Record recommendations</h3>' +
+    '<form class="inline" id="adaptive-form">' +
+    '<button class="btn primary" type="submit">' +
+    "Record all generated recommendations</button></form>" +
+    note("Recommendations need approval by a different person. " +
+      "Execution is manual/recorded only; nothing runs automatically.") +
+    "</div>";
+  content(form + section("Prioritized incidents",
+      table(data.prioritized_incidents || [],
+        ["incident_id", "priority", "priority_score", "status",
+         "summary"], null, "No open incidents to prioritize.")) +
+    section("Generated recommendations", table(generated,
+      ["recommendation_id", "title", "category", "priority",
+       "expected_impact", "confidence", "target", "evidence",
+       "rollback_plan"], null,
+      "No recommendations: no evidence-backed gaps found.")) +
+    section("Stored recommendations (approval workflow)", table(stored,
+      ["id", "title", "status", "requested_by", "approved_by",
+       "remediation_note"],
+      (r) => actionBtn("adaptive-approve", r.id, "Approve") +
+             actionBtn("adaptive-reject", r.id, "Reject") +
+             actionBtn("adaptive-remediate", r.id, "Remediated") +
+             actionBtn("adaptive-evaluate", r.id, "Evaluate"),
+      "No stored recommendations yet.")));
+  document.getElementById("adaptive-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      try {
+        const r = await post("/api/adaptive/recommendations", {});
+        flash("Recorded " + fmtVal(r.created) + " recommendation(s).");
+        navigate("adaptive");
+      } catch (err) { flash(err.message, true); }
+    });
+}
+
+let replayTimer = null;
+async function pageReplay() {
+  const form = '<div class="panel"><h3>Historical replay (read-only)</h3>' +
+    '<form class="inline" id="replay-form">' +
+    '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
+    '<label>Incident <input name="incident_id" placeholder="optional"></label>' +
+    '<button class="btn primary" type="submit">Load replay</button></form>' +
+    note("Replay executes nothing and changes no infrastructure. " +
+      "Students see only their own assigned exercises.") + "</div>";
+  content(form + '<div id="replay-result"><div class="empty">' +
+    "Load a replay to step through recorded frames.</div></div>");
+  async function load(params) {
+    const qs = new URLSearchParams(params || {});
+    const replay = await get("/api/replay?" + qs.toString());
+    const frames = replay.frames || [];
+    let index = 0;
+    const box = document.getElementById("replay-result");
+    function renderFrame() {
+      const frame = frames[index] || {};
+      const state = frame.state_summary || {};
+      box.innerHTML =
+        section("Replay " + (replay.replay_id || ""), kvTable({
+          frames_total: replay.frames_total,
+          frame: frames.length ? (index + 1) + " / " + frames.length : 0,
+          consistency_hash: replay.consistency_hash,
+          executes: replay.executes,
+          before: JSON.stringify(replay.before || {}),
+          after: JSON.stringify(replay.after || {}),
+        })) +
+        '<div class="panel"><form class="inline" id="replay-controls">' +
+        '<button class="btn" type="button" id="replay-prev">Previous</button>' +
+        '<button class="btn" type="button" id="replay-play">Play</button>' +
+        '<button class="btn" type="button" id="replay-pause">Pause</button>' +
+        '<button class="btn" type="button" id="replay-next">Next</button>' +
+        '<label>Speed <input id="replay-speed" type="range" min="1" ' +
+        'max="10" value="2"></label>' +
+        '<label>Frame <input id="replay-seek" type="range" min="0" max="' +
+        esc(Math.max(0, frames.length - 1)) + '" value="' + esc(index) +
+        '"></label></form></div>' +
+        section("Current frame", kvTable({
+          index: frame.index, timestamp: frame.timestamp,
+          kind: frame.kind, title: frame.title,
+          summary: frame.summary, severity: frame.severity,
+          role: frame.role, provenance: frame.provenance,
+          active_edges: JSON.stringify(frame.active_edges || []),
+          events_so_far: state.events_so_far,
+          alerts_so_far: state.alerts_so_far,
+          open_incidents: state.open_incidents,
+          affected_roles: JSON.stringify(state.affected_roles || []),
+        })) +
+        section("Annotations", table(replay.annotations || [],
+          ["frame_index", "author", "author_role", "note", "created_at"],
+          null, "No faculty annotations yet.")) +
+        '<div class="panel"><h3>Add annotation (faculty / analyst)</h3>' +
+        '<form class="inline" id="replay-annotate-form">' +
+        '<label>Note <input name="note" required></label>' +
+        '<button class="btn" type="submit">Annotate this frame</button>' +
+        "</form></div>" +
+        section("All frames", table(frames,
+          ["index", "timestamp", "kind", "title", "severity", "role",
+           "provenance"], null, "No frames recorded for this scope."));
+      const step = (delta) => {
+        index = Math.min(Math.max(0, index + delta),
+          Math.max(0, frames.length - 1));
+        renderFrame();
+      };
+      document.getElementById("replay-prev")
+        .addEventListener("click", () => step(-1));
+      document.getElementById("replay-next")
+        .addEventListener("click", () => step(1));
+      document.getElementById("replay-seek")
+        .addEventListener("input", (e) => {
+          index = Number(e.target.value); renderFrame();
+        });
+      document.getElementById("replay-play")
+        .addEventListener("click", () => {
+          if (replayTimer) clearInterval(replayTimer);
+          const speed = Number(
+            document.getElementById("replay-speed").value) || 2;
+          replayTimer = setInterval(() => {
+            if (index >= frames.length - 1) {
+              clearInterval(replayTimer); replayTimer = null; return;
+            }
+            step(1);
+          }, Math.max(100, 2000 / speed));
+        });
+      document.getElementById("replay-pause")
+        .addEventListener("click", () => {
+          if (replayTimer) clearInterval(replayTimer);
+          replayTimer = null;
+        });
+      document.getElementById("replay-annotate-form")
+        .addEventListener("submit", async (e) => {
+          e.preventDefault();
+          try {
+            await post("/api/replay/annotations", {
+              replay_id: replay.replay_id,
+              frame_index: (frames[index] || {}).index || 0,
+              note: formData(e.target).note,
+              exercise_id: replay.exercise_id,
+            });
+            flash("Annotation recorded."); load(params);
+          } catch (err) { flash(err.message, true); }
+        });
+    }
+    renderFrame();
+  }
+  document.getElementById("replay-form").addEventListener("submit",
+    async (e) => {
+      e.preventDefault();
+      try { await load(formData(e.target)); }
+      catch (err) { flash(err.message, true); }
+    });
+  try { await load({}); } catch (err) { flash(err.message, true); }
+}
+
+
 const RENDER = {
   overview: pageOverview, assets: pageAssets, vms: pageVms, network: pageNetwork,
   events: pageEvents, alerts: pageAlerts, incidents: pageIncidents,
@@ -973,6 +1446,9 @@ const RENDER = {
   ai: pageAi, reports: pageReports, health: pageHealth, settings: pageSettings,
   detection: pageDetection, forensics: pageForensics, intel: pageIntel,
   topology: pageTopology, soar: pageSoar, faculty: pageFaculty,
+  twin: pageTwin, reconstruction: pageReconstruction,
+  coverage: pageCoverage, posture: pagePosture,
+  adaptive: pageAdaptive, replay: pageReplay,
 };
 
 /* ---------- row actions (event delegation) ---------- */
@@ -1073,6 +1549,28 @@ async function runAction(action, id) {
       await post("/api/soar/runs/" + enc + "/cancel", { note: noteText });
       flash("Playbook run cancelled."); return navigate("soar");
     }
+    case "adaptive-approve": case "adaptive-reject": {
+      const verb = action.slice("adaptive-".length);
+      const noteText = prompt("Decision note (approver is you, " +
+        "signed in; self-approval is refused):", "");
+      if (noteText === null) return;
+      await post("/api/adaptive/recommendations/" + enc + "/" + verb,
+        { note: noteText });
+      flash("Recommendation " + verb + " recorded.");
+      return navigate("adaptive");
+    }
+    case "adaptive-remediate": {
+      const noteText = prompt("What was done by hand?");
+      if (!noteText) return;
+      await post("/api/adaptive/recommendations/" + enc + "/remediate",
+        { note: noteText });
+      flash("Manual remediation recorded."); return navigate("adaptive");
+    }
+    case "adaptive-evaluate":
+      await post("/api/adaptive/recommendations/" + enc + "/evaluate",
+        {});
+      flash("Post-remediation evaluation recorded.");
+      return navigate("adaptive");
     default: flash("Unknown action: " + action, true);
   }
 }

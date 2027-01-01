@@ -102,3 +102,35 @@ analyst rank (confirm intended), TOTP secret storage relies on
 host/file permissions, backups are unencrypted (store offline,
 access-controlled), and all adapter behaviour still needs real
 lab verification.
+
+## Digital twin cycle review (2027-01-01)
+
+New endpoints (`/api/twin*`, `/api/reconstruction`, `/api/coverage*`,
+`/api/posture`, `/api/adaptive/*`, `/api/replay*`,
+`/api/detection/validate`, `/api/research/evaluate`) were reviewed
+for authorization and execution paths:
+
+- Viewer rank or above for twin/coverage/posture/reconstruction/
+  adaptive reads; analyst for snapshots, validation, recommendation
+  creation/decisions; students get 403 on all of those.
+- Replay is the one student-visible surface: `can_view_replay`
+  fails closed — a student needs an assignment or recorded result
+  naming them and the exercise; class-group-only links do not
+  grant access. Annotations are admin/faculty/analyst only, and
+  the author is the signed-in caller, never a body field.
+- Adaptive approval enforces approver != requester in the service
+  layer (case-insensitive); the approver recorded is the
+  signed-in caller. Recommendations claiming execution beyond
+  manual/recorded, or without evidence, are rejected on storage.
+- No new execution path: twin/reconstruction/coverage/posture are
+  read models over stored records; replay executes nothing;
+  rule validation and research evaluation run synthetic data in
+  isolated temporary stores, labelled synthetic, and write no
+  synthetic record into the platform database.
+- Replay responses are frame-sliced (default 1,000, max 5,000)
+  with the full count/hash, bounding response size; stale-window
+  and frame parameters are range-checked.
+- Remaining: twin accuracy vs real infrastructure, replay audit
+  frames depend on audit text naming the exercise/instance, and
+  100k-frame replay memory (~0.8 GB peak in benchmark) — replay by
+  exercise window in the lab.

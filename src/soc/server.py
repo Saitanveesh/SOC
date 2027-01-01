@@ -656,6 +656,10 @@ class Domain:
     soar: Any = None
     faculty: Any = None
     mfa: Any = None
+    twin_store: Any = None
+    validation_store: Any = None
+    adaptive: Any = None
+    replay_annotations: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -737,6 +741,16 @@ def load_domain(
     faculty = FacultyService(db_path, platform=platform)
     mfa = MfaStore(db_path)
 
+    from .adaptive import AdaptiveService
+    from .replay import ReplayAnnotations
+    from .rule_validation import ValidationStore
+    from .twin import TwinStore
+
+    twin_store = TwinStore(db_path)
+    validation_store = ValidationStore(db_path)
+    adaptive = AdaptiveService(db_path)
+    replay_annotations = ReplayAnnotations(db_path)
+
     from .adapters import build_adapters
     from .mode import resolve_config
 
@@ -761,6 +775,10 @@ def load_domain(
         soar=soar,
         faculty=faculty,
         mfa=mfa,
+        twin_store=twin_store,
+        validation_store=validation_store,
+        adaptive=adaptive,
+        replay_annotations=replay_annotations,
         mock_services=mocks,
     )
 
@@ -1389,6 +1407,373 @@ class SOCApplication:
                 note=str(ctx.body.get("note") or "cancelled")))
         return 200, run, None
 
+    # -- digital twin / reconstruction / coverage / posture / adaptive --
+    # Provenance is explicit everywhere: observed, configured,
+    # inferred, stale and unknown are never merged, inferred activity
+    # is never presented as confirmed, and no handler here executes
+    # anything against infrastructure. Recommendations and replay
+    # are approval-gated records / read-only playback.
+
+    def _lab_config_dict(self):
+        lab = getattr(self.domain, "lab_config", None)
+        if lab is not None and hasattr(lab, "to_dict"):
+            try:
+                return lab.to_dict()
+            except Exception:
+                return None
+        return None
+
+    def _twin_state(self, query: dict):
+        from .twin import build_twin
+
+        stale = query.get("stale_after_seconds")
+        try:
+            stale_seconds = int(stale) if stale else 900
+        except ValueError:
+            raise ApiError(
+                400, "stale_after_seconds must be a whole number"
+            ) from None
+        if not 60 <= stale_seconds <= 86400:
+            raise ApiError(
+                400, "stale_after_seconds must be from 60 to 86400")
+        state = build_twin(
+            self.domain.platform, self.domain.store,
+            instance_id=query.get("instance_id") or "PTI-01",
+            exercise_id=query.get("exercise_id") or None,
+            config=self._lab_config_dict(),
+            stale_after_seconds=stale_seconds,
+            adapter_health=self._adapter_health())
+        state["mode"] = self.mode
+        state["demo_data"] = (
+            self._demo_data() if not self.laboratory else False)
+        return state
+
+    def _twin(self, ctx: _Context):
+        return 200, self._twin_state(ctx.query), None
+
+    def _twin_snapshot_save(self, ctx: _Context):
+        query = dict(ctx.query)
+        for key in ("instance_id", "exercise_id"):
+            if ctx.body.get(key):
+                query[key] = str(ctx.body[key])
+        state = self._twin_state(query)
+        record = self._mutate(
+            ctx, "twin_snapshot", state["instance_id"],
+            lambda: self.domain.twin_store.save_snapshot(state))
+        return 201, record, None
+
+    def _twin_snapshots(self, ctx: _Context):
+        items = self.domain.twin_store.list_snapshots(
+            instance_id=ctx.query.get("instance_id") or None,
+            exercise_id=ctx.query.get("exercise_id") or None,
+            limit=100)
+        return 200, _page(list(items), ctx.query), None
+
+    def _twin_diff(self, ctx: _Context):
+        a_id = ctx.query.get("a") or ""
+        b_id = ctx.query.get("b") or ""
+        if not a_id or not b_id:
+            raise ApiError(400, "query parameters a and b are required")
+        return 200, self.domain.twin_store.diff_snapshots(a_id, b_id), None
+
+    def _reconstruction(self, ctx: _Context):
+        from .reconstruction import reconstruct, reconstruction_markdown
+
+        report = reconstruct(
+            self.domain.store, self.domain.platform,
+            instance_id=ctx.query.get("instance_id") or "PTI-01",
+            exercise_id=ctx.query.get("exercise_id") or None,
+            incident_id=ctx.query.get("incident_id") or None,
+            since=ctx.query.get("since") or None,
+            until=ctx.query.get("until") or None,
+            twin=self._twin_state(ctx.query))
+        report["markdown"] = reconstruction_markdown(report)
+        report["mode"] = self.mode
+        return 200, report, None
+
+    def _latest_validation_run(self):
+        try:
+            runs = self.domain.validation_store.list_runs(limit=1)
+        except Exception:
+            return None
+        return runs[0] if runs else None
+
+    def _coverage_state(self, query: dict):
+        from .coverage import analyze_coverage
+
+        return analyze_coverage(
+            rules=self.domain.detection.list_rules(),
+            store=self.domain.store,
+            platform=self.domain.platform,
+            instance_id=query.get("instance_id") or "PTI-01",
+            exercise_id=query.get("exercise_id") or None,
+            validation_run=self._latest_validation_run(),
+            twin=self._twin_state(query))
+
+    def _coverage(self, ctx: _Context):
+        result = self._coverage_state(ctx.query)
+        result["mode"] = self.mode
+        return 200, result, None
+
+    def _coverage_compare(self, ctx: _Context):
+        from .coverage import compare_coverage
+
+        before, after = ctx.body.get("before"), ctx.body.get("after")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ApiError(
+                400, "before and after coverage objects are required")
+        return 200, compare_coverage(before, after), None
+
+    def _detection_validate(self, ctx: _Context):
+        from .rule_validation import validate_rules
+
+        seed = ctx.body.get("seed", 42)
+        if not isinstance(seed, int) or isinstance(seed, bool):
+            raise ApiError(400, "seed must be a whole number")
+
+        def run_and_save():
+            run = validate_rules(
+                self.domain.detection.list_rules(), seed=seed)
+            run_id = self.domain.validation_store.save_run(
+                run, label=str(ctx.body.get("label") or "console"))
+            run["id"] = run_id
+            return run
+
+        result = self._mutate(
+            ctx, "detection_validate", "", run_and_save)
+        result["data"] = (
+            "synthetic labelled dataset in an isolated store; "
+            "no records enter the platform database")
+        return 200, result, None
+
+    def _validation_runs(self, ctx: _Context):
+        runs = self.domain.validation_store.list_runs(limit=50)
+        summaries = [{
+            "id": run.get("id"), "label": run.get("label"),
+            "created_at": run.get("created_at"),
+            "dataset_size": run.get("dataset_size"),
+            "totals": run.get("totals"),
+        } for run in runs]
+        return 200, _page(summaries, ctx.query), None
+
+    def _posture_state(self, query: dict):
+        from .posture import assess_posture
+
+        instance_id = query.get("instance_id") or "PTI-01"
+        exercise_id = query.get("exercise_id") or None
+        incidents = [
+            item for item in self.domain.store.list_incidents(
+                exercise_id=exercise_id)
+            if item.get("instance_id") in (None, instance_id)]
+        compliance = None
+        config = self._lab_config_dict()
+        if config and self.domain.automation is not None:
+            try:
+                compliance = self.domain.automation.compliance_checks(
+                    config)
+            except Exception:
+                compliance = None
+        return assess_posture(
+            self._twin_state(query),
+            coverage=self._coverage_state(query),
+            incidents=incidents,
+            compliance=compliance)
+
+    def _posture(self, ctx: _Context):
+        result = self._posture_state(ctx.query)
+        result["mode"] = self.mode
+        return 200, result, None
+
+    def _adaptive_generated(self, query: dict):
+        from .adaptive import prioritize_incidents, recommend
+
+        instance_id = query.get("instance_id") or "PTI-01"
+        exercise_id = query.get("exercise_id") or None
+        incidents = [
+            item for item in self.domain.store.list_incidents(
+                exercise_id=exercise_id)
+            if item.get("instance_id") in (None, instance_id)]
+        alerts = self._alerts(
+            {"instance_id": instance_id,
+             **({"exercise_id": exercise_id} if exercise_id else {})})
+        twin = self._twin_state(query)
+        coverage = self._coverage_state(query)
+        posture = self._posture_state(query)
+        settings = {}
+        security = getattr(
+            getattr(self.domain, "lab_config", None), "security", None)
+        if security is not None:
+            required = tuple(
+                getattr(security, "mfa_required_roles", ()) or ())
+            settings["mfa_required_roles"] = list(required)
+            settings["mfa_enforced"] = bool(required)
+        recommendations = recommend(
+            twin=twin, posture=posture, coverage=coverage,
+            incidents=incidents, alerts=alerts, settings=settings)
+        return {
+            "recommendations": recommendations,
+            "prioritized_incidents": prioritize_incidents(
+                incidents, alerts=alerts,
+                assets=self.domain.platform.list_assets(instance_id)),
+            "execution": "manual/recorded only",
+            "approval_required": True,
+        }
+
+    def _adaptive_recommendations(self, ctx: _Context):
+        generated = self._adaptive_generated(ctx.query)
+        generated["stored"] = self.domain.adaptive.list(
+            status=ctx.query.get("status") or None)
+        generated["mode"] = self.mode
+        return 200, generated, None
+
+    def _adaptive_create(self, ctx: _Context):
+        generated = self._adaptive_generated(ctx.query)
+        wanted = ctx.body.get("recommendation_ids")
+        recommendations = generated["recommendations"]
+        if wanted is not None:
+            if not isinstance(wanted, list) or not all(
+                    isinstance(item, str) for item in wanted):
+                raise ApiError(
+                    400, "recommendation_ids must be a list of text")
+            recommendations = [
+                rec for rec in recommendations
+                if rec.get("recommendation_id") in set(wanted)]
+            if not recommendations:
+                raise ApiError(
+                    404, "no generated recommendation matches those ids")
+        created = self._mutate(
+            ctx, "adaptive_create", "",
+            lambda: self.domain.adaptive.create_from_recommendations(
+                recommendations, requested_by=ctx.actor))
+        return 201, {"items": created, "created": len(created)}, None
+
+    def _adaptive_decide(self, action: str):
+        def handler(ctx: _Context):
+            try:
+                record_id = int(ctx.params["id"])
+            except ValueError:
+                raise ApiError(
+                    400, "recommendation id must be a whole number"
+                ) from None
+            note = str(ctx.body.get("note") or "")
+            if action == "approve":
+                operation = lambda: self.domain.adaptive.approve(
+                    record_id, approver=ctx.actor, note=note)
+            elif action == "reject":
+                operation = lambda: self.domain.adaptive.reject(
+                    record_id, approver=ctx.actor, note=note)
+            elif action == "remediate":
+                operation = lambda: self.domain.adaptive.mark_remediated(
+                    record_id, actor=ctx.actor, note=note)
+            else:  # evaluate against current posture/coverage
+                operation = lambda: self.domain.adaptive.evaluate(
+                    record_id,
+                    ctx.body.get("before_posture"),
+                    self._posture_state(ctx.query),
+                    before_coverage=ctx.body.get("before_coverage"),
+                    after_coverage=self._coverage_state(ctx.query))
+            record = self._mutate(
+                ctx, f"adaptive_{action}", str(record_id), operation)
+            return 200, record, None
+
+        return handler
+
+    def _student_assignments(self, username: str) -> list[dict]:
+        assignments = []
+        try:
+            for item in self.domain.faculty.list_assignments(
+                    student_username=username):
+                entry = dict(item)
+                entry.setdefault("student_usernames", [username])
+                assignments.append(entry)
+        except Exception:
+            pass
+        try:
+            results = self.domain.faculty.student_results(username)
+            for item in results.get("results", []) \
+                    if isinstance(results, dict) else []:
+                if isinstance(item, dict):
+                    assignments.append({
+                        "student_username": username,
+                        "exercise_id": item.get("exercise_id"),
+                        "exercise_pack_id": item.get("exercise_pack_id"),
+                    })
+        except Exception:
+            pass
+        return assignments
+
+    def _replay_state(self, ctx: _Context):
+        from .replay import build_replay, can_view_replay
+
+        replay = build_replay(
+            self.domain.store, self.domain.platform,
+            instance_id=ctx.query.get("instance_id") or "PTI-01",
+            exercise_id=ctx.query.get("exercise_id") or None,
+            incident_id=ctx.query.get("incident_id") or None,
+            since=ctx.query.get("since") or None,
+            until=ctx.query.get("until") or None)
+        role = (ctx.user or {}).get("role", "")
+        assignments = (
+            self._student_assignments(ctx.actor)
+            if role == "student" else None)
+        if not can_view_replay(role, ctx.actor, replay, assignments):
+            raise ApiError(
+                403, "students may replay only their own assigned "
+                     "exercises")
+        return replay
+
+    def _replay(self, ctx: _Context):
+        replay = self._replay_state(ctx)
+        # Bound response size for very large exercises; the full
+        # frame count and consistency hash always describe the
+        # complete replay, frames are a labelled slice.
+        try:
+            offset = int(ctx.query.get("frame_offset", "0"))
+            limit = int(ctx.query.get("frame_limit", "1000"))
+        except ValueError:
+            raise ApiError(
+                400, "frame_offset/frame_limit must be whole numbers"
+            ) from None
+        if offset < 0 or not 1 <= limit <= 5000:
+            raise ApiError(
+                400, "frame_offset >= 0 and frame_limit 1..5000")
+        replay["frames_total"] = replay["frame_count"]
+        replay["frame_offset"] = offset
+        replay["frames"] = replay["frames"][offset:offset + limit]
+        replay["annotations"] = self.domain.replay_annotations.list(
+            replay["replay_id"])
+        replay["mode"] = self.mode
+        return 200, replay, None
+
+    def _replay_annotate(self, ctx: _Context):
+        replay_id = str(ctx.body.get("replay_id") or "")
+        frame_index = ctx.body.get("frame_index")
+        note = str(ctx.body.get("note") or "")
+        if not replay_id or not isinstance(frame_index, int) \
+                or isinstance(frame_index, bool):
+            raise ApiError(
+                400, "replay_id and whole-number frame_index required")
+        annotation = self._mutate(
+            ctx, "replay_annotate", replay_id,
+            lambda: self.domain.replay_annotations.add(
+                replay_id, frame_index, author=ctx.actor,
+                author_role=(ctx.user or {}).get("role", ""),
+                note=note,
+                exercise_id=ctx.body.get("exercise_id") or None,
+                student_username=ctx.body.get("student_username") or None))
+        return 201, annotation, None
+
+    def _research_evaluate(self, ctx: _Context):
+        from .research_eval import run_evaluation
+
+        result = run_evaluation(scales=(1000,))
+        result["data"] = (
+            "synthetic ground-truth scenario in isolated stores; "
+            "measured on this machine, not lab validation")
+        result["mode"] = self.mode
+        return 200, result, None
+
+
     def _ai_evaluate_full(self, ctx: _Context):
         from .ai_eval import report_markdown, run_evaluation
 
@@ -1718,6 +2103,35 @@ class SOCApplication:
             self._ioc_delete)
         # Topology
         add("GET", r"/api/topology", "viewer", self._topology)
+        # Digital twin / reconstruction / coverage / posture / adaptive
+        add("GET", r"/api/twin", "viewer", self._twin)
+        add("POST", r"/api/twin/snapshots", "analyst",
+            self._twin_snapshot_save)
+        add("GET", r"/api/twin/snapshots", "viewer", self._twin_snapshots)
+        add("GET", r"/api/twin/snapshots/diff", "viewer", self._twin_diff)
+        add("GET", r"/api/reconstruction", "viewer", self._reconstruction)
+        add("GET", r"/api/coverage", "viewer", self._coverage)
+        add("POST", r"/api/coverage/compare", "analyst",
+            self._coverage_compare)
+        add("POST", r"/api/detection/validate", "analyst",
+            self._detection_validate)
+        add("GET", r"/api/detection/validation-runs", "viewer",
+            self._validation_runs)
+        add("GET", r"/api/posture", "viewer", self._posture)
+        add("GET", r"/api/adaptive/recommendations", "viewer",
+            self._adaptive_recommendations)
+        add("POST", r"/api/adaptive/recommendations", "analyst",
+            self._adaptive_create)
+        for action in ("approve", "reject", "remediate", "evaluate"):
+            add("POST",
+                rf"/api/adaptive/recommendations/(?P<id>[^/]+)/{action}",
+                "analyst", self._adaptive_decide(action))
+        add("GET", r"/api/replay", None, self._replay, allowed=ALL_ROLES)
+        add("POST", r"/api/replay/annotations", None,
+            self._replay_annotate,
+            allowed=("admin", "faculty", "analyst"))
+        add("GET", r"/api/research/evaluate", "viewer",
+            self._research_evaluate)
         # SOAR
         add("GET", r"/api/soar/playbooks", "viewer", self._soar_playbooks)
         add("POST", r"/api/soar/playbooks", "analyst", self._soar_add_playbook)

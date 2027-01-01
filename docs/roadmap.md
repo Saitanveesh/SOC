@@ -47,3 +47,11 @@ Local foundation development (configuration, monitoring formats, offline log imp
 Proxmox, Docker, OPNsense, Wazuh, Suricata, Zeek, Sysmon, Linux Auditd, Kali Linux, Ansible and MITRE ATT&CK remain the proposed infrastructure baseline. Select exact supported versions after the survey. Keep AI optional, with a manual fallback.
 
 Extension software (detection, forensics, threat intel, topology, SOAR, faculty, MFA/TLS) is built and automated-tested; see extensions.md. Physical validation remains blocked on the lab.
+
+Digital-twin software (twin state with provenance labels and
+snapshots, incident reconstruction, detection-coverage analysis,
+rule validation, explainable posture scoring, adaptive defensive
+recommendations with human approval, read-only replay and a
+synthetic research-evaluation framework) is built and
+automated-tested; see digital-twin.md and research-evaluation.md.
+Twin accuracy against the real range is unproven until lab testing.

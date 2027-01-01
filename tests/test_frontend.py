@@ -1,7 +1,7 @@
 """Static checks for the web console. No backend imports, no network.
 
 These tests read web/index.html, web/app.js and web/styles.css as text and
-pin the contract: twenty pages, API routes referenced, XSS escaping,
+pin the contract: twenty-six pages, API routes referenced, XSS escaping,
 no external assets, no gradient/decorative CSS, demo/mock labelling.
 """
 
@@ -17,7 +17,8 @@ NAV_PAGES = [
     "Alerts", "Incidents", "Exercises", "Sandbox", "Automation",
     "AI Analysis", "Reports", "System Health", "Settings",
     "Detection", "Forensics", "Threat Intel", "Topology", "SOAR",
-    "Faculty",
+    "Faculty", "Digital Twin", "Reconstruction", "Coverage",
+    "Posture", "Adaptive Defense", "Replay",
 ]
 
 API_ROUTES = [
@@ -35,6 +36,11 @@ API_ROUTES = [
     "/api/topology", "/api/soar/playbooks", "/api/soar/runs",
     "/api/faculty/students", "/api/faculty/assignments",
     "/api/faculty/report", "/api/ai/evaluate-full",
+    "/api/twin", "/api/twin/snapshots", "/api/reconstruction",
+    "/api/coverage", "/api/detection/validate",
+    "/api/detection/validation-runs", "/api/posture",
+    "/api/adaptive/recommendations", "/api/replay",
+    "/api/replay/annotations",
     # action sub-routes (some built as "/" + verb in runAction)
     '"/" + verb', '"vm-start"', '"vm-stop"', '"vm-snapshot"', '"vm-restore"',
     '"/delete"', '"/isolation"', '"/ack"', '"/close"',
@@ -56,10 +62,10 @@ class FrontendFilesTest(unittest.TestCase):
         self.assertIn('href="styles.css"', self.html)
         self.assertIn('src="app.js"', self.html)
 
-    def test_twenty_nav_pages(self):
+    def test_twentysix_nav_pages(self):
         nav = re.findall(r'data-page="([a-z]+)"', self.html)
-        self.assertEqual(len(nav), 20, nav)
-        self.assertEqual(len(set(nav)), 20)
+        self.assertEqual(len(nav), 26, nav)
+        self.assertEqual(len(set(nav)), 26)
         for title in NAV_PAGES:
             self.assertIn(title, self.html)
             self.assertIn(title, self.js)  # PAGES map keeps titles in sync

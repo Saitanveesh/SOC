@@ -341,6 +341,49 @@ def _build_parser() -> argparse.ArgumentParser:
     correlate.add_argument("--full", action="store_true",
                            help="explicit full reprocess of all records")
 
+    twin = subparsers.add_parser(
+        "twin", help="cyber digital twin state and snapshots")
+    twin_sub = twin.add_subparsers(dest="twin_command", required=True)
+    for name, help_text in (
+            ("show", "current twin state as JSON"),
+            ("snapshot", "save a twin snapshot"),
+            ("snapshots", "list twin snapshots"),
+            ("diff", "diff two twin snapshots")):
+        sub = twin_sub.add_parser(name, help=help_text)
+        _add_db(sub)
+        sub.add_argument("--instance", default="PTI-01")
+        sub.add_argument("--exercise")
+        if name == "diff":
+            sub.add_argument("--a", required=True)
+            sub.add_argument("--b", required=True)
+
+    for name, help_text in (
+            ("coverage", "detection coverage analysis as JSON"),
+            ("posture", "explainable security posture as JSON"),
+            ("reconstruction", "incident reconstruction (Markdown)"),
+            ("replay", "read-only replay frames as JSON"),
+            ("recommendations", "adaptive defensive recommendations")):
+        sub = subparsers.add_parser(name, help=help_text)
+        _add_db(sub)
+        sub.add_argument("--instance", default="PTI-01")
+        sub.add_argument("--exercise")
+        if name in ("reconstruction", "replay"):
+            sub.add_argument("--incident")
+
+    rule_validate = subparsers.add_parser(
+        "rule-validate",
+        help="validate detection rules on synthetic labelled data")
+    _add_db(rule_validate)
+    rule_validate.add_argument("--seed", type=int, default=42)
+
+    research = subparsers.add_parser(
+        "research-eval",
+        help="synthetic digital-twin research evaluation")
+    research.add_argument("--seed", type=int, default=7)
+    research.add_argument(
+        "--scales", default="1000,10000",
+        help="comma-separated synthetic event counts")
+
     faculty = subparsers.add_parser(
         "faculty-report", help="class performance report (Markdown)")
     _add_db(faculty)
@@ -371,7 +414,10 @@ def _verify_install(db_path: str | None, web_dir: str | None,
         "soc.proxmox", "soc.wazuh", "soc.ingestion_service",
         "soc.adapters", "soc.profiles", "soc.detection", "soc.forensics",
         "soc.threat_intel", "soc.topology", "soc.soar", "soc.ai_eval",
-        "soc.faculty", "soc.mfa", "soc.tls_config",
+        "soc.faculty", "soc.mfa", "soc.tls_config", "soc.twin",
+        "soc.posture", "soc.reconstruction", "soc.coverage",
+        "soc.rule_validation", "soc.adaptive", "soc.replay",
+        "soc.research_eval",
     ):
         try:
             __import__(module_name)
@@ -979,6 +1025,172 @@ def _main(argv: list[str] | None = None) -> int:
         with EventStore(args.db) as store:
             result = run(store, args.instance, args.exercise)
         result = {k: v for k, v in result.items() if k != "alerts"}
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+
+    if args.command in ("twin", "coverage", "posture", "reconstruction",
+                        "replay", "recommendations", "rule-validate"):
+        from .platform import Platform
+
+        platform = Platform(args.db)
+        try:
+            with EventStore(args.db) as store:
+                if args.command == "twin":
+                    from .twin import TwinStore, build_twin
+
+                    if args.twin_command in ("show", "snapshot"):
+                        state = build_twin(
+                            platform, store, instance_id=args.instance,
+                            exercise_id=args.exercise)
+                        if args.twin_command == "show":
+                            result = state
+                        else:
+                            with TwinStore(args.db) as twins:
+                                result = twins.save_snapshot(state)
+                    elif args.twin_command == "snapshots":
+                        with TwinStore(args.db) as twins:
+                            result = {"items": twins.list_snapshots(
+                                instance_id=args.instance,
+                                exercise_id=args.exercise)}
+                    else:
+                        with TwinStore(args.db) as twins:
+                            result = twins.diff_snapshots(args.a, args.b)
+                elif args.command == "coverage":
+                    from .coverage import analyze_coverage
+                    from .detection import DetectionEngine
+                    from .rule_validation import ValidationStore
+                    from .twin import build_twin
+
+                    engine = DetectionEngine(args.db)
+                    try:
+                        engine.seed_builtin_rules()
+                        with ValidationStore(args.db) as validations:
+                            runs = validations.list_runs(limit=1)
+                        result = analyze_coverage(
+                            rules=engine.list_rules(), store=store,
+                            platform=platform,
+                            instance_id=args.instance,
+                            exercise_id=args.exercise,
+                            validation_run=runs[0] if runs else None,
+                            twin=build_twin(
+                                platform, store,
+                                instance_id=args.instance,
+                                exercise_id=args.exercise))
+                    finally:
+                        engine.close()
+                elif args.command == "posture":
+                    from .coverage import analyze_coverage
+                    from .detection import DetectionEngine
+                    from .posture import assess_posture
+                    from .twin import build_twin
+
+                    twin_state = build_twin(
+                        platform, store, instance_id=args.instance,
+                        exercise_id=args.exercise)
+                    engine = DetectionEngine(args.db)
+                    try:
+                        engine.seed_builtin_rules()
+                        coverage = analyze_coverage(
+                            rules=engine.list_rules(), store=store,
+                            platform=platform,
+                            instance_id=args.instance,
+                            exercise_id=args.exercise, twin=twin_state)
+                    finally:
+                        engine.close()
+                    result = assess_posture(
+                        twin_state, coverage=coverage,
+                        incidents=store.list_incidents(
+                            exercise_id=args.exercise))
+                elif args.command == "reconstruction":
+                    from .reconstruction import (
+                        reconstruct, reconstruction_markdown)
+
+                    report = reconstruct(
+                        store, platform, instance_id=args.instance,
+                        exercise_id=args.exercise,
+                        incident_id=args.incident)
+                    print(reconstruction_markdown(report))
+                    return 0
+                elif args.command == "replay":
+                    from .replay import build_replay
+
+                    result = build_replay(
+                        store, platform, instance_id=args.instance,
+                        exercise_id=args.exercise,
+                        incident_id=args.incident)
+                elif args.command == "recommendations":
+                    from .adaptive import recommend
+                    from .coverage import analyze_coverage
+                    from .detection import DetectionEngine
+                    from .posture import assess_posture
+                    from .twin import build_twin
+
+                    twin_state = build_twin(
+                        platform, store, instance_id=args.instance,
+                        exercise_id=args.exercise)
+                    engine = DetectionEngine(args.db)
+                    try:
+                        engine.seed_builtin_rules()
+                        coverage = analyze_coverage(
+                            rules=engine.list_rules(), store=store,
+                            platform=platform,
+                            instance_id=args.instance,
+                            exercise_id=args.exercise, twin=twin_state)
+                    finally:
+                        engine.close()
+                    incidents = store.list_incidents(
+                        exercise_id=args.exercise)
+                    posture = assess_posture(
+                        twin_state, coverage=coverage,
+                        incidents=incidents)
+                    result = {
+                        "recommendations": recommend(
+                            twin=twin_state, posture=posture,
+                            coverage=coverage, incidents=incidents),
+                        "execution": "manual/recorded only",
+                        "approval_required": True,
+                    }
+                else:  # rule-validate
+                    from .detection import DetectionEngine
+                    from .rule_validation import (
+                        ValidationStore, validate_rules)
+
+                    engine = DetectionEngine(args.db)
+                    try:
+                        engine.seed_builtin_rules()
+                        result = validate_rules(
+                            engine.list_rules(), seed=args.seed)
+                    finally:
+                        engine.close()
+                    with ValidationStore(args.db) as validations:
+                        result["id"] = validations.save_run(
+                            result, label="cli")
+                    result["data"] = (
+                        "synthetic labelled dataset in an isolated "
+                        "store; no records enter the platform database")
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            platform.close()
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "research-eval":
+        from .research_eval import run_evaluation
+
+        try:
+            scales = tuple(
+                int(part) for part in args.scales.split(",")
+                if part.strip())
+        except ValueError:
+            print("--scales must be comma-separated whole numbers")
+            return 2
+        result = run_evaluation(seed=args.seed, scales=scales)
+        result["data"] = (
+            "synthetic ground-truth scenario in isolated stores; "
+            "measured on this machine, not lab validation")
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return 0
 
