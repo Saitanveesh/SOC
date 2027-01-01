@@ -37,7 +37,12 @@ from typing import Any
 
 from .monitoring import ROLES
 
-USER_ROLES = ("admin", "analyst", "viewer")
+USER_ROLES = ("admin", "analyst", "viewer", "faculty", "student")
+# Session lifetime: a session ends after this much inactivity, and
+# always ends this long after login however active it stays. Callers
+# may pass different values to user_for_token; these are the defaults.
+SESSION_IDLE_MINUTES = 30
+SESSION_ABSOLUTE_HOURS = 12
 ASSET_STATUSES = ("planned", "active", "offline", "retired", "unknown")
 ALERT_STATUSES = ("open", "acknowledged", "closed")
 EXTERNAL_SERVICES = (
@@ -61,7 +66,7 @@ SERVICES = (
 )
 
 _PBKDF2_ITERATIONS = 200_000
-_SESSION_HOURS = 12
+_SESSION_HOURS = SESSION_ABSOLUTE_HOURS
 _USERNAME = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 _MAX_TEXT = 2000
@@ -79,7 +84,8 @@ CREATE TABLE IF NOT EXISTS platform_sessions (
     token_hash TEXT PRIMARY KEY,
     username TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    last_seen_at TEXT
 );
 CREATE TABLE IF NOT EXISTS platform_audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -200,6 +206,22 @@ class Platform:
 
     def _ensure_schema(self) -> None:
         self._db.executescript(_SCHEMA)
+        # Migration for databases created before last_seen_at existed:
+        # add the column and treat creation time as last activity.
+        columns = {
+            row["name"]
+            for row in self._db.execute(
+                "PRAGMA table_info(platform_sessions)"
+            ).fetchall()
+        }
+        if "last_seen_at" not in columns:
+            self._db.execute(
+                "ALTER TABLE platform_sessions ADD COLUMN last_seen_at TEXT"
+            )
+        self._db.execute(
+            "UPDATE platform_sessions SET last_seen_at = created_at "
+            "WHERE last_seen_at IS NULL"
+        )
         for name in SERVICES:
             if name == "database":
                 status, detail, mock, checked = (
@@ -285,7 +307,12 @@ class Platform:
 
     @_locked
     def authenticate(self, username: str, password: str) -> str | None:
-        """Return a new session token, or None when login fails."""
+        """Return a new session token, or None when login fails.
+
+        Every login mints a fresh random token (rotation on login);
+        earlier sessions stay valid until they expire, are logged
+        out, or are revoked with :meth:`revoke_all_sessions`.
+        """
         if not isinstance(username, str) or not isinstance(password, str):
             return None
         row = self._db.execute(
@@ -312,24 +339,72 @@ class Platform:
         with self._db:
             self._db.execute(
                 "INSERT INTO platform_sessions (token_hash, username, "
-                "created_at, expires_at) VALUES (?, ?, ?, ?)",
+                "created_at, expires_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     token_hash,
                     username,
                     now.isoformat(),
                     (now + timedelta(hours=_SESSION_HOURS)).isoformat(),
+                    now.isoformat(),
                 ),
             )
         return token
 
+    @staticmethod
+    def _parse_time(value: Any) -> datetime | None:
+        """Parse an ISO timestamp or datetime; naive means UTC."""
+        if isinstance(value, datetime):
+            moment = value
+        elif isinstance(value, str) and value.strip():
+            try:
+                moment = datetime.fromisoformat(value.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment
+
     @_locked
-    def user_for_token(self, token: str) -> dict | None:
-        """The user behind a session token, or None if invalid/expired."""
+    def user_for_token(
+        self,
+        token: str,
+        *,
+        idle_minutes: float | None = SESSION_IDLE_MINUTES,
+        absolute_hours: float | None = SESSION_ABSOLUTE_HOURS,
+        now: datetime | str | None = None,
+    ) -> dict | None:
+        """The user behind a session token, or None if invalid/expired.
+
+        A session expires when it has been idle for ``idle_minutes``
+        (default 30) or when it is older than ``absolute_hours``
+        (default 12), whichever comes first; the stored
+        ``expires_at`` is also honoured. Pass ``None`` for a limit to
+        disable that check. A successful check records the activity
+        time (``last_seen_at``). ``now`` is injectable for tests.
+        Expired sessions are deleted.
+        """
         if not isinstance(token, str) or not token:
             return None
+        for name, limit in (
+            ("idle_minutes", idle_minutes),
+            ("absolute_hours", absolute_hours),
+        ):
+            if limit is not None and (
+                isinstance(limit, bool)
+                or not isinstance(limit, (int, float))
+                or limit <= 0
+            ):
+                raise ValueError(f"{name} must be a positive number or None")
+        moment = self._parse_time(now) if now is not None else _now()
+        if moment is None:
+            raise ValueError("now must be a datetime or ISO timestamp")
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         row = self._db.execute(
-            "SELECT s.username AS username, s.expires_at AS expires_at, "
+            "SELECT s.username AS username, s.created_at AS created_at, "
+            "s.expires_at AS expires_at, s.last_seen_at AS last_seen_at, "
             "u.role AS role FROM platform_sessions s "
             "JOIN platform_users u ON u.username = s.username "
             "WHERE s.token_hash = ?",
@@ -337,14 +412,74 @@ class Platform:
         ).fetchone()
         if row is None:
             return None
-        if row["expires_at"] <= _now_text():
+        created = self._parse_time(row["created_at"])
+        expires = self._parse_time(row["expires_at"])
+        last_seen = self._parse_time(row["last_seen_at"]) or created
+        expired = expires is None or created is None
+        if not expired and moment >= expires:
+            expired = True
+        if (
+            not expired
+            and absolute_hours is not None
+            and moment >= created + timedelta(hours=absolute_hours)
+        ):
+            expired = True
+        if (
+            not expired
+            and idle_minutes is not None
+            and last_seen is not None
+            and moment >= last_seen + timedelta(minutes=idle_minutes)
+        ):
+            expired = True
+        if expired:
             with self._db:
                 self._db.execute(
                     "DELETE FROM platform_sessions WHERE token_hash = ?",
                     (token_hash,),
                 )
             return None
+        with self._db:
+            self._db.execute(
+                "UPDATE platform_sessions SET last_seen_at = ? "
+                "WHERE token_hash = ?",
+                (moment.isoformat(), token_hash),
+            )
         return {"username": row["username"], "role": row["role"]}
+
+    @_locked
+    def list_sessions(self, username: str) -> list[dict]:
+        """Session metadata for a user; never token hashes."""
+        rows = self._db.execute(
+            "SELECT username, created_at, expires_at, last_seen_at "
+            "FROM platform_sessions WHERE username = ? "
+            "ORDER BY created_at, token_hash",
+            (username,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    @_locked
+    def revoke_all_sessions(
+        self, username: str, except_token: str | None = None
+    ) -> int:
+        """Delete a user's sessions; returns how many were removed.
+
+        Pass ``except_token`` to keep the caller's current session
+        (for example after a password change or MFA reset).
+        """
+        with self._db:
+            if except_token:
+                keep = hashlib.sha256(except_token.encode()).hexdigest()
+                cursor = self._db.execute(
+                    "DELETE FROM platform_sessions WHERE username = ? "
+                    "AND token_hash != ?",
+                    (username, keep),
+                )
+            else:
+                cursor = self._db.execute(
+                    "DELETE FROM platform_sessions WHERE username = ?",
+                    (username,),
+                )
+        return cursor.rowcount
 
     @_locked
     def logout(self, token: str) -> bool:

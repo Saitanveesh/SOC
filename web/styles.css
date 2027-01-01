@@ -122,3 +122,4 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #4d9de0; outline-
 
 .lab-banner { background: #123524; color: #d7f5e3; border-color: #1e8449; font-weight: 700; }
 .badge.lab { background: #123524; color: #d7f5e3; }
+svg.topology { width: 100%; height: auto; background: #fbfcfd; border: 1px solid #ccd4dd; }

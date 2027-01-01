@@ -24,6 +24,9 @@ This file records the proposed shared design for approval by the project lead. O
 | D18 | First physical deployment and testing happen directly in the college Cyber Range, not on a personal laptop; software and integrations are prepared beforehand, lab time is configuration and real validation | Agreed scope |
 | D16 | Rust rewrite not justified for the pilot: measured pipeline throughput on synthetic logs is adequate in Python; revisit only if sustained real-time load or the 50-workstation stage shows a measured need | Agreed development direction |
 
+| D19 | Detection rules, IOC matching and SOAR playbooks are defensive and record-based: they read stored events and create alerts or guided manual steps with human approval; no automatic infrastructure execution and no Sigma dependency | Agreed development direction |
+| D20 | Console security: TLS required for non-loopback laboratory access (loopback-only exception documented), TOTP MFA with recovery codes, idle/absolute session timeouts; faculty/student roles added without weakening admin/analyst/viewer | Agreed development direction |
+
 ## Open questions
 
 - Exact hardware, RAM, storage, switch models and capture interfaces.

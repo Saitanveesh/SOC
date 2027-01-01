@@ -184,7 +184,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_db(create_user)
     create_user.add_argument("--username", required=True)
     create_user.add_argument(
-        "--role", required=True, choices=("viewer", "analyst", "admin")
+        "--role", required=True, choices=("viewer", "analyst", "admin", "faculty", "student")
     )
     create_user.add_argument(
         "--password-env",
@@ -257,6 +257,60 @@ def _build_parser() -> argparse.ArgumentParser:
     ):
         sub = subparsers.add_parser(name, help=help_text)
         _add_mode(sub)
+
+    detection = subparsers.add_parser(
+        "detection", help="detection engineering rules")
+    det_sub = detection.add_subparsers(dest="detection_command", required=True)
+    for name, help_text in (("seed", "seed built-in defensive rules"),
+                            ("list", "list rules as JSON"),
+                            ("evaluate", "evaluate rules over stored events")):
+        sub = det_sub.add_parser(name, help=help_text)
+        _add_db(sub)
+        if name == "evaluate":
+            sub.add_argument("--exercise")
+            sub.add_argument("--instance")
+
+    ioc = subparsers.add_parser("ioc", help="offline threat intelligence")
+    ioc_sub = ioc.add_subparsers(dest="ioc_command", required=True)
+    ioc_import = ioc_sub.add_parser("import", help="import IOC CSV/JSON file")
+    ioc_import.add_argument("path")
+    _add_db(ioc_import)
+    ioc_list = ioc_sub.add_parser("list", help="list IOCs as JSON")
+    _add_db(ioc_list)
+    ioc_list.add_argument("--active", action="store_true")
+    ioc_match = ioc_sub.add_parser("match", help="match IOCs against events")
+    _add_db(ioc_match)
+    ioc_match.add_argument("--exercise")
+    ioc_match.add_argument("--instance")
+
+    forensics = subparsers.add_parser(
+        "forensics-report", help="investigation report (Markdown)")
+    _add_db(forensics)
+    forensics.add_argument("--exercise")
+    forensics.add_argument("--instance")
+
+    ai_eval = subparsers.add_parser(
+        "ai-eval", help="local AI evaluation on synthetic labelled cases")
+    ai_eval.add_argument("--markdown", action="store_true")
+
+    mfa = subparsers.add_parser("mfa", help="multi-factor authentication")
+    mfa_sub = mfa.add_subparsers(dest="mfa_command", required=True)
+    for name, help_text in (
+            ("enrol", "enrol a user (secret shown once)"),
+            ("confirm", "confirm enrolment with a code"),
+            ("status", "show MFA status"),
+            ("reset", "administrator reset of a user's MFA")):
+        sub = mfa_sub.add_parser(name, help=help_text)
+        _add_db(sub)
+        sub.add_argument("--username", required=True)
+        if name == "confirm":
+            sub.add_argument("--code", required=True)
+
+    faculty = subparsers.add_parser(
+        "faculty-report", help="class performance report (Markdown)")
+    _add_db(faculty)
+    faculty.add_argument("--class-group")
+    faculty.add_argument("--assignment")
     return parser
 
 
@@ -280,7 +334,9 @@ def _verify_install(db_path: str | None, web_dir: str | None,
         "soc.platform", "soc.vm", "soc.exercises",
         "soc.automation", "soc.correlation", "soc.mode",
         "soc.proxmox", "soc.wazuh", "soc.ingestion_service",
-        "soc.adapters", "soc.profiles",
+        "soc.adapters", "soc.profiles", "soc.detection", "soc.forensics",
+        "soc.threat_intel", "soc.topology", "soc.soar", "soc.ai_eval",
+        "soc.faculty", "soc.mfa", "soc.tls_config",
     ):
         try:
             __import__(module_name)
@@ -579,9 +635,24 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc))
             return 1
+        from .tls_config import (
+            build_ssl_context, tls_errors, tls_settings,
+        )
+
+        settings = tls_settings(lab_config)
+        errors = tls_errors(
+            settings, host=args.host,
+            laboratory=lab_config.mode == "laboratory")
+        if errors:
+            for error in errors:
+                print(error)
+            return 1
+        ssl_context = build_ssl_context(settings)
         print(f"mode: {lab_config.mode}")
-        server = make_server(args.host, args.port, app)
-        print(f"SOC platform on http://{args.host}:{args.port}/ "
+        server = make_server(args.host, args.port, app,
+                             ssl_context=ssl_context)
+        scheme = "https" if ssl_context else "http"
+        print(f"SOC platform on {scheme}://{args.host}:{args.port}/ "
               f"(database {args.db}); Ctrl+C to stop")
         if app.domain.mock_services:
             print("note: fallback modules in use for "
@@ -713,6 +784,116 @@ def main(argv: list[str] | None = None) -> int:
         health = adapters.health().get("services", {}).get(key, {})
         print(json.dumps(health, indent=2, sort_keys=True, default=str))
         return 0 if health.get("status") in ("healthy", "ok") else 1
+
+
+    if args.command == "detection":
+        from .detection import DetectionEngine
+
+        engine = DetectionEngine(args.db)
+        try:
+            if args.detection_command == "seed":
+                result = engine.seed_builtin_rules()
+            elif args.detection_command == "list":
+                result = {"items": engine.list_rules()}
+            else:
+                with EventStore(args.db) as store:
+                    result = engine.evaluate(
+                        store, exercise_id=args.exercise,
+                        instance_id=args.instance)
+        finally:
+            engine.close()
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "ioc":
+        from .threat_intel import ThreatIntel
+
+        intel = ThreatIntel(args.db)
+        try:
+            if args.ioc_command == "import":
+                if args.path.lower().endswith(".csv"):
+                    result = intel.import_csv(args.path)
+                else:
+                    result = intel.import_json(
+                        json.loads(Path(args.path).read_text()))
+            elif args.ioc_command == "list":
+                result = {"items": intel.list_iocs(
+                    active_only=args.active)}
+            else:
+                with EventStore(args.db) as store:
+                    result = intel.match_events(
+                        store, exercise_id=args.exercise,
+                        instance_id=args.instance)
+        except (ValueError, OSError) as exc:
+            print(str(exc))
+            return 1
+        finally:
+            intel.close()
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "forensics-report":
+        from .forensics import investigation_report, report_markdown
+        from .platform import Platform
+
+        with EventStore(args.db) as store:
+            platform = Platform(args.db)
+            try:
+                report = investigation_report(
+                    store, platform, instance_id=args.instance,
+                    exercise_id=args.exercise)
+            finally:
+                platform.close()
+        print(report_markdown(report))
+        return 0
+
+    if args.command == "ai-eval":
+        from .ai_eval import report_markdown, run_evaluation
+
+        result = run_evaluation()
+        if args.markdown:
+            print(report_markdown(result))
+        else:
+            print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "mfa":
+        from .mfa import MfaStore
+
+        store = MfaStore(args.db)
+        try:
+            if args.mfa_command == "enrol":
+                result = store.enrol(args.username)
+                print("Store the secret and recovery codes safely; "
+                      "they are shown once.")
+            elif args.mfa_command == "confirm":
+                result = store.confirm_enrolment(args.username, args.code)
+            elif args.mfa_command == "status":
+                result = store.status(args.username)
+            else:
+                result = store.admin_reset(args.username)
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        finally:
+            store.close()
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        return 0
+
+    if args.command == "faculty-report":
+        from .faculty import FacultyService
+        from .platform import Platform
+
+        platform = Platform(args.db)
+        try:
+            service = FacultyService(args.db, platform=platform)
+            print(service.performance_report_markdown(
+                class_group=args.class_group,
+                assignment_id=args.assignment))
+        finally:
+            platform.close()
+        return 0
+
 
     return 2  # pragma: no cover - argparse enforces the choices
 

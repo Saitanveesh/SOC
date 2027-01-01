@@ -8,7 +8,9 @@ const PAGES = {
   overview: "Overview", assets: "Assets", vms: "Virtual Machines",
   network: "Network", events: "Events", alerts: "Alerts",
   incidents: "Incidents", exercises: "Exercises", sandbox: "Sandbox",
-  automation: "Automation", ai: "AI Analysis", reports: "Reports",
+  automation: "Automation", detection: "Detection", forensics: "Forensics",
+  intel: "Threat Intel", topology: "Topology", soar: "SOAR",
+  faculty: "Faculty", ai: "AI Analysis", reports: "Reports",
   health: "System Health", settings: "Settings",
 };
 let currentUser = null;
@@ -463,8 +465,9 @@ async function pageAutomation() {
 }
 
 async function pageAi() {
-  const [evaluation, simulations] = await Promise.all([
+  const [evaluation, fullEval, simulations] = await Promise.all([
     get("/api/ai/evaluate").catch((e) => ({ error: e.message })),
+    get("/api/ai/evaluate-full").catch((e) => ({ error: e.message })),
     get("/api/ai/simulations").then(items).catch(() => []),
   ]);
   const form = '<div class="panel"><h3>Analyse events</h3><form class="inline" id="ai-form">' +
@@ -483,6 +486,16 @@ async function pageAi() {
           : kvTable(evaluation))
       : '<div class="empty">No evaluation result returned' +
         (evaluation && evaluation.error ? ": " + esc(evaluation.error) : ".") + "</div>");
+  html += section("Full evaluation — accuracy, hallucinations, evidence, latency",
+    isObj(fullEval) && !fullEval.error
+      ? kvTable({ accuracy: fullEval.accuracy,
+          macro_precision: fullEval.macro_precision,
+          macro_recall: fullEval.macro_recall,
+          hallucination_rate: fullEval.hallucination_rate,
+          evidence_quality: fullEval.evidence_quality,
+          latency_ms: fullEval.latency_ms,
+          resources: fullEval.resources, data: fullEval.data })
+      : '<div class="empty">Full evaluation unavailable.</div>');
   html += section("Approved simulations catalogue", table(simulations,
     ["id", "name", "title", "description", "severity", "synthetic", "approved"],
     null, "No simulations returned by the API. Only pre-approved benign simulations may run."));
@@ -587,10 +600,13 @@ async function pageHealth() {
 }
 
 async function pageSettings() {
-  const [settings, users, audit] = await Promise.all([
+  const [settings, users, audit, security, mfa, sessions] = await Promise.all([
     get("/api/settings").catch((e) => ({ error: e.message })),
     get("/api/users").then(items).catch(() => []),
     get("/api/audit").then(items).catch(() => []),
+    get("/api/security").catch(() => ({})),
+    get("/api/mfa/status").catch(() => ({})),
+    get("/api/sessions").then(items).catch(() => []),
   ]);
   const settingsObj = isObj(settings) && !settings.error ? settings : {};
   const form = '<div class="panel"><h3>Platform settings (JSON)</h3>' +
@@ -603,10 +619,32 @@ async function pageSettings() {
   const userForm = '<div class="panel"><h3>Add user</h3><form class="inline" id="user-form">' +
     '<label>Username <input name="username" required autocomplete="off"></label>' +
     '<label>Password <input name="password" type="password" required autocomplete="new-password"></label>' +
-    '<label>Role <select name="role">' + options(["admin", "analyst", "viewer"]) + "</select></label>" +
+    '<label>Role <select name="role">' + options(["admin", "analyst", "viewer", "faculty", "student"]) + "</select></label>" +
     '<button class="btn primary" type="submit">Create user</button></form>' +
     note("Passwords are sent only to this local backend and stored hashed. Never reuse a real password here.") + "</div>";
-  content(form + userForm +
+  const mfaForm = '<div class="panel"><h3>Multi-factor authentication (my account)</h3>' +
+    kvTable({ enrolled: mfa.enrolled, confirmed: mfa.confirmed,
+      recovery_codes_remaining: mfa.recovery_codes_remaining,
+      tls: security.tls, mfa_required_roles: security.mfa_required_roles,
+      session_idle_minutes: security.session_idle_minutes,
+      session_absolute_hours: security.session_absolute_hours }) +
+    '<form class="inline" id="mfa-enrol-form">' +
+    '<button class="btn" type="submit">Enrol / re-enrol MFA</button></form>' +
+    '<form class="inline" id="mfa-confirm-form">' +
+    '<label>Code <input name="code" inputmode="numeric" required></label>' +
+    '<button class="btn primary" type="submit">Confirm MFA</button></form>' +
+    '<form class="inline" id="mfa-disable-form">' +
+    '<label>Password <input name="password" type="password" required></label>' +
+    '<button class="btn" type="submit">Disable MFA</button></form>' +
+    '<form class="inline" id="sessions-revoke-form">' +
+    '<button class="btn" type="submit">Revoke my other sessions</button></form>' +
+    '<div id="mfa-result"></div>' +
+    note("Enrolment secret and recovery codes are shown once. Store them safely offline.") +
+    "</div>";
+  content(form + userForm + mfaForm +
+    section("My sessions", table(sessions,
+      ["created_at", "last_seen_at", "expires_at", "current"], null,
+      "No sessions returned.")) +
     section("Users", table(users, ["id", "username", "role", "created_at", "last_login"],
       null, "No users returned (admin access may be required).")) +
     section("Audit log", table(audit,
@@ -625,6 +663,279 @@ async function pageSettings() {
     try { await post("/api/users", formData(e.target)); flash("User created."); navigate("settings"); }
     catch (err) { flash(err.message, true); }
   });
+  document.getElementById("mfa-enrol-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await post("/api/mfa/enrol", {});
+      document.getElementById("mfa-result").innerHTML = kvTable(r);
+      flash("MFA enrolment started; confirm with a code from your authenticator.");
+    } catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("mfa-confirm-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await post("/api/mfa/confirm", formData(e.target)); flash("MFA confirmed."); navigate("settings"); }
+    catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("mfa-disable-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await post("/api/mfa/disable", formData(e.target)); flash("MFA disabled."); navigate("settings"); }
+    catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("sessions-revoke-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await post("/api/sessions/revoke-all", {});
+      flash("Revoked " + fmtVal(r.revoked) + " other session(s)."); navigate("settings");
+    } catch (err) { flash(err.message, true); }
+  });
+}
+
+
+async function pageDetection() {
+  const [rules, mitre] = await Promise.all([
+    get("/api/detection/rules").then(items), get("/api/detection/mitre").then(items)]);
+  const form = '<div class="panel"><h3>Evaluate rules over stored events</h3>' +
+    '<form class="inline" id="detect-eval-form">' +
+    '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
+    '<button class="btn primary" type="submit">Evaluate</button></form>' +
+    note("Built-in defensive rules are seeded. Alerts are deduplicated; " +
+      "re-running evaluation does not create copies.") +
+    '<div id="detect-result"></div></div>';
+  const createForm = '<div class="panel"><h3>Create custom rule (JSON)</h3>' +
+    '<form id="rule-form"><textarea class="wide" name="rule" spellcheck="false">' +
+    esc(JSON.stringify({ rule_id: "CUSTOM-001", title: "Example marker rule",
+      severity: "medium", mitre_technique: "T1059",
+      conditions: [{ field: "summary", operator: "contains", value: "marker" }],
+      threshold: { count: 1, window_minutes: 10 } }, null, 1)) + "</textarea>" +
+    '<p><button class="btn primary" type="submit">Create rule</button></p></form></div>';
+  content(form + createForm + section("Detection rules", table(rules,
+    ["rule_id", "title", "severity", "mitre_technique", "enabled", "version"],
+    (r) => actionBtn("rule-delete", r.rule_id, "Delete"),
+    "No detection rules yet.")) +
+    section("MITRE ATT&CK mapping (bundled subset)", table(mitre,
+      ["technique_id", "tactic", "name"], null, "No mapping returned.")));
+  document.getElementById("detect-eval-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await post("/api/detection/evaluate", formData(e.target));
+      document.getElementById("detect-result").innerHTML =
+        kvTable({ rules_evaluated: r.rules_evaluated,
+          events_examined: r.events_examined,
+          alerts_created: r.alerts_created, duplicates: r.duplicates });
+      flash("Detection evaluation complete.");
+    } catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("rule-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    let parsed;
+    try { parsed = JSON.parse(e.target.elements.rule.value); }
+    catch (err) { flash("Rule is not valid JSON: " + err.message, true); return; }
+    try { await post("/api/detection/rules", parsed); flash("Rule created."); navigate("detection"); }
+    catch (err) { flash(err.message, true); }
+  });
+}
+
+async function pageForensics() {
+  const [timeline, report] = await Promise.all([
+    get("/api/forensics/timeline"), get("/api/forensics/report")]);
+  const verifyForm = '<div class="panel"><h3>Verify evidence integrity</h3>' +
+    '<form class="inline" id="verify-form">' +
+    '<label>Evidence ID <input name="evidence_id" required></label>' +
+    '<label>Content <input name="content" placeholder="exact file content"></label>' +
+    '<button class="btn primary" type="submit">Verify SHA-256 + custody</button></form>' +
+    '<div id="verify-result"></div></div>';
+  content(verifyForm + note("Chronological merge of events, alerts, incidents, evidence, " +
+      "custody and audit records. Gaps over 30 minutes are marked.") +
+    section("Timeline", table(items(timeline.entries ? {items: timeline.entries} : timeline),
+      ["timestamp", "type", "kind", "summary", "title", "actor"], null,
+      "No timeline entries yet. Import logs or run an exercise first.")) +
+    section("Investigation report", '<div class="panel"><pre class="report">' +
+      esc(report.markdown || JSON.stringify(report, null, 1)) + "</pre></div>"));
+  document.getElementById("verify-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await post("/api/forensics/verify", formData(e.target));
+      document.getElementById("verify-result").innerHTML = kvTable(
+        { status: r.status, detail: r.detail, name: r.name });
+    } catch (err) { flash(err.message, true); }
+  });
+}
+
+async function pageIntel() {
+  const iocs = await get("/api/threat-intel/iocs").then(items);
+  const form = '<div class="panel"><h3>Add indicator (offline list)</h3>' +
+    '<form class="inline" id="ioc-form">' +
+    '<label>Type <select name="type">' +
+    options(["ip", "domain", "url", "sha256", "md5", "email"]) + "</select></label>" +
+    '<label>Value <input name="value" required></label>' +
+    '<label>Source <input name="source" required placeholder="provenance"></label>' +
+    '<label>Confidence <input name="confidence" type="number" min="0" max="100" value="50"></label>' +
+    '<button class="btn primary" type="submit">Add IOC</button></form>' +
+    '<form class="inline" id="ioc-match-form">' +
+    '<button class="btn" type="submit">Match against stored events</button></form>' +
+    '<div id="ioc-result"></div></div>';
+  content(form + section("Indicators of compromise", table(iocs,
+    ["ioc_id", "type", "value", "source", "confidence", "expires_at", "expired", "active"],
+    (r) => actionBtn("ioc-delete", r.ioc_id, "Delete"),
+    "No IOCs imported yet. Import an offline IOC file from the CLI or add one above.")));
+  document.getElementById("ioc-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = formData(e.target);
+    if (body.confidence) body.confidence = Number(body.confidence);
+    try { await post("/api/threat-intel/iocs", body); flash("IOC added."); navigate("intel"); }
+    catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("ioc-match-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await post("/api/threat-intel/match", {});
+      document.getElementById("ioc-result").innerHTML = kvTable(
+        { matches: (r.matches || []).length,
+          alerts_created: r.alerts_created, duplicates: r.duplicates });
+      flash("IOC matching complete.");
+    } catch (err) { flash(err.message, true); }
+  });
+}
+
+async function pageTopology() {
+  const graph = await get("/api/topology");
+  const nodes = graph.nodes || [], edges = graph.edges || [];
+  const pos = graph.positions || {};
+  const colours = { attacker: "#c0392b", victim: "#d98a06", monitor: "#2e6da4",
+    blue_team: "#1e8449", firewall: "#7d3c98" };
+  let svg = '<svg viewBox="0 0 1000 560" class="topology" role="img" ' +
+    'aria-label="Network topology diagram">';
+  edges.forEach((e) => {
+    const a = pos[e.source] || pos[e.source_id] || {}, b = pos[e.target] || pos[e.target_id] || {};
+    if (a.x === undefined || b.x === undefined) return;
+    const observed = e.observed || e.kind === "observed" ||
+      e.kind === "configured_and_observed";
+    svg += '<line x1="' + esc(a.x) + '" y1="' + esc(a.y) + '" x2="' + esc(b.x) +
+      '" y2="' + esc(b.y) + '" stroke="' + (observed ? "#1e8449" : "#8a97a3") +
+      '" stroke-width="' + (observed ? 3 : 1.5) + '"' +
+      (observed ? "" : ' stroke-dasharray="6 4"') + "><title>" +
+      esc((e.kind || "") + " count=" + (e.count || 0)) + "</title></line>";
+  });
+  nodes.forEach((n) => {
+    const p = pos[n.id] || pos[n.node_id] || { x: 500, y: 280 };
+    const colour = colours[n.role] || "#51606e";
+    svg += '<g><rect x="' + esc(p.x - 78) + '" y="' + esc(p.y - 24) +
+      '" width="156" height="48" rx="8" fill="#fff" stroke="' + colour +
+      '" stroke-width="2.5"><title>' + esc(JSON.stringify(n)) + "</title></rect>" +
+      '<text x="' + esc(p.x) + '" y="' + esc(p.y - 2) +
+      '" text-anchor="middle" font-size="13" font-weight="bold">' +
+      esc(n.label || n.name || n.id) + "</text>" +
+      '<text x="' + esc(p.x) + '" y="' + esc(p.y + 15) +
+      '" text-anchor="middle" font-size="11" fill="#51606e">' +
+      esc([n.role, n.segment, n.kind].filter(Boolean).join(" · ")) +
+      "</text></g>";
+  });
+  svg += "</svg>";
+  content(note("Configured paths are dashed grey; observed telemetry is solid green. " +
+      "Hover a node or line for details. Empty means no assets or network events yet.") +
+    '<div class="panel">' + svg + "</div>" +
+    section("Edges", table(edges,
+      ["source", "target", "kind", "count", "ports", "last_seen"], null,
+      "No topology edges yet.")) +
+    section("Source notes", kvTable({ notes: (graph.source_notes || []).join("; "),
+      mode: graph.mode || "" })));
+}
+
+async function pageSoar() {
+  const [playbooks, runs] = await Promise.all([
+    get("/api/soar/playbooks").then(items), get("/api/soar/runs").then(items)]);
+  const form = '<div class="panel"><h3>Start a defensive playbook run</h3>' +
+    '<form class="inline" id="soar-form"><label>Playbook <select name="playbook_id">' +
+    options(playbooks, "playbook_id", "title") + "</select></label>" +
+    '<label>Incident <input name="incident_id" placeholder="optional"></label>' +
+    '<label>Exercise <input name="exercise_id" placeholder="optional"></label>' +
+    '<button class="btn primary" type="submit">Start run</button></form>' +
+    note("Playbooks are guided manual/recorded steps with approvals. " +
+      "Nothing is executed against infrastructure automatically.") + "</div>";
+  content(form + section("Reviewed playbooks", table(playbooks,
+    ["playbook_id", "title", "trigger"], null, "No playbooks returned.")) +
+    section("Playbook runs", table(runs,
+      ["run_id", "playbook_id", "status", "requester", "current_step"],
+      (r) => actionBtn("soar-advance", r.run_id, "Advance") +
+             actionBtn("soar-cancel", r.run_id, "Cancel"),
+      "No playbook runs yet.")));
+  document.getElementById("soar-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await post("/api/soar/runs", formData(e.target)); flash("Playbook run started."); navigate("soar"); }
+    catch (err) { flash(err.message, true); }
+  });
+}
+
+async function pageFaculty() {
+  const role = currentUser && currentUser.role;
+  if (role === "student") {
+    const [assignments, report] = await Promise.all([
+      get("/api/faculty/assignments").then(items), get("/api/faculty/report")]);
+    content(section("My assignments", table(assignments,
+      ["assignment_id", "title", "exercise_pack_id", "due_at"], null,
+      "No assignments for you yet.")) +
+      section("My results", kvTable(report.summary || report)));
+    return;
+  }
+  const [students, assignments, report] = await Promise.all([
+    get("/api/faculty/students").then(items).catch(() => []),
+    get("/api/faculty/assignments").then(items).catch(() => []),
+    get("/api/faculty/report").catch(() => ({}))]);
+  const studentForm = '<div class="panel"><h3>Add student</h3>' +
+    '<form class="inline" id="student-form">' +
+    '<label>Username <input name="username" required></label>' +
+    '<label>Display name <input name="display_name" required></label>' +
+    '<label>Class group <input name="class_group"></label>' +
+    '<button class="btn primary" type="submit">Add student</button></form></div>';
+  const assignForm = '<div class="panel"><h3>Create assignment</h3>' +
+    '<form class="inline" id="assignment-form">' +
+    '<label>Title <input name="title" required></label>' +
+    '<label>Exercise pack <input name="exercise_pack_id" required placeholder="win-failed-logon"></label>' +
+    '<label>Class group <input name="class_group"></label>' +
+    '<label>Due <input name="due_at" placeholder="2027-01-10T10:00:00+00:00"></label>' +
+    '<button class="btn primary" type="submit">Create assignment</button></form>' +
+    note("Default rubric: detection 25, investigation 25, remediation 20, report 20, time 10.") + "</div>";
+  const resultForm = '<div class="panel"><h3>Record result (rubric scores)</h3>' +
+    '<form class="inline" id="result-form">' +
+    '<label>Assignment <select name="assignment_id">' +
+    options(assignments, "assignment_id", "title") + "</select></label>" +
+    '<label>Student <select name="student_username">' +
+    options(students, "username", "display_name") + "</select></label>" +
+    '<label>Detection /25 <input name="detection" type="number" min="0" max="25" required></label>' +
+    '<label>Investigation /25 <input name="investigation" type="number" min="0" max="25" required></label>' +
+    '<label>Remediation /20 <input name="remediation" type="number" min="0" max="20" required></label>' +
+    '<label>Report /20 <input name="report" type="number" min="0" max="20" required></label>' +
+    '<label>Time /10 <input name="time" type="number" min="0" max="10" required></label>' +
+    '<button class="btn primary" type="submit">Record result</button></form></div>';
+  content(studentForm + assignForm + resultForm +
+    section("Students", table(students,
+      ["username", "display_name", "class_group"], null, "No students yet.")) +
+    section("Assignments", table(assignments,
+      ["assignment_id", "title", "exercise_pack_id", "class_group", "due_at"], null,
+      "No assignments yet.")) +
+    section("Class report", '<div class="panel"><pre class="report">' +
+      esc(report.markdown || "No results recorded yet.") + "</pre></div>"));
+  document.getElementById("student-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await post("/api/faculty/students", formData(e.target)); flash("Student added."); navigate("faculty"); }
+    catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("assignment-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try { await post("/api/faculty/assignments", formData(e.target)); flash("Assignment created."); navigate("faculty"); }
+    catch (err) { flash(err.message, true); }
+  });
+  document.getElementById("result-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = formData(e.target);
+    const scores = {};
+    ["detection", "investigation", "remediation", "report", "time"].forEach((k) => {
+      scores[k] = Number(body[k]); delete body[k];
+    });
+    body.scores = scores;
+    try { await post("/api/faculty/results", body); flash("Result recorded."); navigate("faculty"); }
+    catch (err) { flash(err.message, true); }
+  });
 }
 
 const RENDER = {
@@ -632,6 +943,8 @@ const RENDER = {
   events: pageEvents, alerts: pageAlerts, incidents: pageIncidents,
   exercises: pageExercises, sandbox: pageSandbox, automation: pageAutomation,
   ai: pageAi, reports: pageReports, health: pageHealth, settings: pageSettings,
+  detection: pageDetection, forensics: pageForensics, intel: pageIntel,
+  topology: pageTopology, soar: pageSoar, faculty: pageFaculty,
 };
 
 /* ---------- row actions (event delegation) ---------- */
@@ -700,6 +1013,28 @@ async function runAction(action, id) {
       await post("/api/automation/responses/" + enc + "/result", { result: text });
       flash("Result recorded."); return navigate("automation");
     }
+    case "rule-delete":
+      if (!confirm("Delete detection rule " + id + "?")) return;
+      await del("/api/detection/rules/" + enc); flash("Rule deleted."); return navigate("detection");
+    case "ioc-delete":
+      if (!confirm("Delete IOC " + id + "?")) return;
+      await del("/api/threat-intel/iocs/" + enc); flash("IOC deleted."); return navigate("intel");
+    case "soar-advance": {
+      const noteText = prompt("Manual confirmation note for this step:");
+      if (!noteText) return;
+      const approver = prompt("Approver username (blank if step needs no approval):", "");
+      const approverRole = approver ? prompt("Approver role (admin/faculty/analyst):", "admin") : "";
+      await post("/api/soar/runs/" + enc + "/advance",
+        { note: noteText, approved_by: approver || undefined,
+          approved_by_role: approverRole || undefined });
+      flash("Playbook step recorded."); return navigate("soar");
+    }
+    case "soar-cancel": {
+      const noteText = prompt("Cancellation note:");
+      if (!noteText) return;
+      await post("/api/soar/runs/" + enc + "/cancel", { note: noteText });
+      flash("Playbook run cancelled."); return navigate("soar");
+    }
     default: flash("Unknown action: " + action, true);
   }
 }
@@ -720,6 +1055,7 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     const r = await post("/api/login", {
       username: document.getElementById("login-username").value.trim(),
       password: document.getElementById("login-password").value,
+      mfa_code: document.getElementById("login-mfa").value.trim(),
     });
     currentUser = isObj(r) && r.username ? r : await get("/api/me");
     document.getElementById("login-password").value = "";

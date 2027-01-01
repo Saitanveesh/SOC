@@ -1,0 +1,8 @@
+type,value,source,confidence,first_seen,last_seen,expires_at,tags
+ip,192.0.2.10,synthetic-training-feed,80,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+ip,198.51.100.23,synthetic-training-feed,65,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+domain,training.example.invalid,synthetic-training-feed,75,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+url,https://training.example.invalid/login,synthetic-training-feed,70,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+sha256,3b796b8588a3ea37d947edd0bf3426fba419e6636d6ef9262f79faca9ba88e2d,synthetic-training-feed,90,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+md5,c4084820dde0d37b10a6e8c5e59c6316,synthetic-training-feed,60,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training
+email,fictional.sender@example.invalid,synthetic-training-feed,55,2026-01-01T09:00:00+00:00,2026-01-01T10:00:00+00:00,2027-12-31T00:00:00+00:00,synthetic;training

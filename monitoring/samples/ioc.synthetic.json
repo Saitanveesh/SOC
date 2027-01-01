@@ -1,0 +1,95 @@
+{
+    "iocs": [
+        {
+            "confidence": 80,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "ip",
+            "value": "192.0.2.10"
+        },
+        {
+            "confidence": 65,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "ip",
+            "value": "198.51.100.23"
+        },
+        {
+            "confidence": 75,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "domain",
+            "value": "training.example.invalid"
+        },
+        {
+            "confidence": 70,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "url",
+            "value": "https://training.example.invalid/login"
+        },
+        {
+            "confidence": 90,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "sha256",
+            "value": "3b796b8588a3ea37d947edd0bf3426fba419e6636d6ef9262f79faca9ba88e2d"
+        },
+        {
+            "confidence": 60,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "md5",
+            "value": "c4084820dde0d37b10a6e8c5e59c6316"
+        },
+        {
+            "confidence": 55,
+            "expires_at": "2027-12-31T00:00:00+00:00",
+            "first_seen": "2026-01-01T09:00:00+00:00",
+            "last_seen": "2026-01-01T10:00:00+00:00",
+            "source": "synthetic-training-feed",
+            "tags": [
+                "synthetic",
+                "training"
+            ],
+            "type": "email",
+            "value": "fictional.sender@example.invalid"
+        }
+    ]
+}

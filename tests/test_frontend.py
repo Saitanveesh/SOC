@@ -1,7 +1,7 @@
 """Static checks for the web console. No backend imports, no network.
 
 These tests read web/index.html, web/app.js and web/styles.css as text and
-pin the contract: fourteen pages, API routes referenced, XSS escaping,
+pin the contract: twenty pages, API routes referenced, XSS escaping,
 no external assets, no gradient/decorative CSS, demo/mock labelling.
 """
 
@@ -16,6 +16,8 @@ NAV_PAGES = [
     "Overview", "Assets", "Virtual Machines", "Network", "Events",
     "Alerts", "Incidents", "Exercises", "Sandbox", "Automation",
     "AI Analysis", "Reports", "System Health", "Settings",
+    "Detection", "Forensics", "Threat Intel", "Topology", "SOAR",
+    "Faculty",
 ]
 
 API_ROUTES = [
@@ -27,6 +29,12 @@ API_ROUTES = [
     "/api/ai/analyse", "/api/ai/evaluate", "/api/ai/simulations",
     "/api/reports/", "/api/health", "/api/settings", "/api/audit",
     "/api/evidence", "/api/users",
+    "/api/detection/rules", "/api/detection/evaluate",
+    "/api/forensics/timeline", "/api/forensics/report",
+    "/api/threat-intel/iocs", "/api/threat-intel/match",
+    "/api/topology", "/api/soar/playbooks", "/api/soar/runs",
+    "/api/faculty/students", "/api/faculty/assignments",
+    "/api/faculty/report", "/api/ai/evaluate-full",
     # action sub-routes (some built as "/" + verb in runAction)
     '"/" + verb', '"vm-start"', '"vm-stop"', '"vm-snapshot"', '"vm-restore"',
     '"/delete"', '"/isolation"', '"/ack"', '"/close"',
@@ -48,10 +56,10 @@ class FrontendFilesTest(unittest.TestCase):
         self.assertIn('href="styles.css"', self.html)
         self.assertIn('src="app.js"', self.html)
 
-    def test_fourteen_nav_pages(self):
+    def test_twenty_nav_pages(self):
         nav = re.findall(r'data-page="([a-z]+)"', self.html)
-        self.assertEqual(len(nav), 14, nav)
-        self.assertEqual(len(set(nav)), 14)
+        self.assertEqual(len(nav), 20, nav)
+        self.assertEqual(len(set(nav)), 20)
         for title in NAV_PAGES:
             self.assertIn(title, self.html)
             self.assertIn(title, self.js)  # PAGES map keeps titles in sync
