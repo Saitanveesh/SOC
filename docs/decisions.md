@@ -17,6 +17,8 @@ This file records the proposed shared design for approval by the project lead. O
 | D11 | No arbitrary AI offensive execution; reviewed benign tests and human-approved response | Proposed baseline |
 | D12 | Custom frontend, enterprise expansion and 50-system rollout are later work | Proposed baseline |
 
+| D13 | Python for configuration, monitoring integration, automation and local model work; Rust only for measured performance or isolation needs | Agreed development direction |
+
 ## Open questions
 
 - Exact hardware, RAM, storage, switch models and capture interfaces.

@@ -28,6 +28,7 @@ later, after the lab exists.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -118,7 +119,9 @@ def _check_timestamp(value: Any, field: str, errors: list[str]) -> None:
         errors.append(f"{field}: must be an ISO 8601 timestamp text")
         return
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            errors.append(f"{field}: must include a time zone offset")
     except ValueError:
         errors.append(f"{field}: {value!r} is not an ISO 8601 timestamp")
 
@@ -134,17 +137,29 @@ def validate_record(record: Any) -> list[str]:
         ]
     errors: list[str] = []
     allowed = {"kind", *_REQUIRED[kind], *_OPTIONAL[kind]}
+    if any(not isinstance(key, str) for key in record):
+        return ["record: all field names must be text"]
     for key in sorted(set(record) - allowed):
         errors.append(f"{key}: unknown field for a {kind} record")
     for field in _REQUIRED[kind]:
         if field not in record:
             errors.append(f"{field}: field is missing")
-        elif record[field] in ("", None):
-            errors.append(f"{field}: must not be empty")
+        elif field != "evidence_event_ids":
+            if not isinstance(record[field], str) or not record[field].strip():
+                errors.append(f"{field}: must be non-empty text")
+
+    for field in ("user", "process_name", "assigned_to", "resolution"):
+        if field in record and not isinstance(record[field], str):
+            errors.append(f"{field}: must be text")
+    if "synthetic" in record and type(record["synthetic"]) is not bool:
+        errors.append("synthetic: must be true or false")
 
     for field in ("timestamp", "started_at", "ended_at"):
-        if field in record and record[field] not in ("", None):
+        if field in record and isinstance(record[field], str) and record[field].strip():
             _check_timestamp(record[field], field, errors)
+    for field in ("started_at", "ended_at"):
+        if field in record and (not isinstance(record[field], str) or not record[field].strip()):
+            errors.append(f"{field}: must be non-empty timestamp text")
     if "severity" in record and record["severity"] not in SEVERITIES:
         errors.append(f"severity: must be one of {', '.join(SEVERITIES)}")
     for field in ("role", "source_role", "destination_role"):
@@ -200,7 +215,7 @@ class InMemoryMonitorAdapter:
         errors = validate_record(record)
         if errors:
             raise ValueError("; ".join(errors))
-        self._records.append(dict(record))
+        self._records.append(deepcopy(record))
 
     def records(
         self, *, kind: str | None = None, exercise_id: str | None = None
@@ -210,13 +225,13 @@ class InMemoryMonitorAdapter:
             result = [r for r in result if r["kind"] == kind]
         if exercise_id is not None:
             result = [r for r in result if r.get("exercise_id") == exercise_id]
-        return [dict(r) for r in result]
+        return deepcopy(result)
 
     def health(self) -> dict:
         latest: dict[str, dict] = {}
         for record in self._records:
             if record["kind"] == "monitoring_health":
-                latest[record["component"]] = dict(record)
+                latest[record["component"]] = deepcopy(record)
         return latest
 
 

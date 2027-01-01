@@ -161,6 +161,12 @@ flowchart TD
    if behaviour changed.
 7. Run the full test suite before opening a pull request.
 
+## Language choices
+
+Keep the existing Python foundation. Use Rust for a new low-level service only when profiling shows a real need for speed, memory use or a small standalone binary. Do not rewrite Wazuh, Suricata or Zeek. TypeScript is for the future management interface, and SQL is for persistent records. Every new runtime dependency must have an offline installation plan.
+
+Monitoring records require non-empty text fields, explicit time zone offsets and a Boolean synthetic marker when present. The mock adapter copies nested data on input and output so an analyst cannot accidentally change stored evidence by editing a returned record.
+
 ## Known limitations
 
 - No lab hardware has been surveyed, installed or tested. All
