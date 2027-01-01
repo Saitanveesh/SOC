@@ -27,6 +27,16 @@ Method, stated plainly so the numbers are not over-read:
 - Precision/recall/F1 are 0.0 when their denominator is zero (for
   example a rule that never fires has no measured precision). That
   is a stated convention, not a measurement.
+- ``per_technique`` aggregates the per-rule counts by each rule's
+  MITRE technique (a rule with no technique is left out), then
+  recomputes precision/recall/F1 from the summed counts. It is a
+  roll-up of rule scores, not a separate case-level measurement:
+  a positive case expected by two rules of different techniques
+  counts once under each rule's technique.
+- ``dataset_hash`` is the SHA-256 of the canonical JSON (sorted
+  keys, compact separators) of the cases as ``case_id``, ``label``,
+  ``technique``, ``expected_rule_ids`` and ``record``, in dataset
+  order, so a run can be tied to the exact dataset it measured.
 
 Everything is local, offline and standard library only. No real
 addresses, machine numbers or credentials appear in the dataset;
@@ -36,6 +46,7 @@ synthetic.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import sqlite3
@@ -84,7 +95,14 @@ _FICTIONAL_USERS = (
 # positive text is chosen to satisfy the built-in rule conditions in
 # soc.detection.BUILTIN_RULES; the negative is a benign look-alike
 # that satisfies none of them. ``spacing_seconds`` keeps repeated
-# positives inside the built-in threshold window.
+# positives inside the built-in threshold window. A template may
+# carry ``expected_rule_ids`` when its positive legitimately also
+# fires another built-in rule (the encoded PowerShell and cmd.exe
+# positives also match the broad DET-PROC-001 marker); the default
+# is just the template's own ``rule_id``. Negatives always expect
+# no rule to fire. T1497 has no template: no normalized telemetry
+# plausibly reports virtualization/sandbox evasion, so it stays
+# blind rather than getting an invented rule.
 _TEMPLATES: dict[str, dict[str, Any]] = {
     "T1110": {
         "rule_id": "DET-AUTH-001",
@@ -220,6 +238,358 @@ _TEMPLATES: dict[str, dict[str, Any]] = {
             "destination_port": 443,
         },
     },
+    "T1078": {
+        "rule_id": "DET-VALID-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "authentication_success",
+            "summary": "Unusual logon for dormant account outside usual hours",
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "authentication_success",
+            "summary": (
+                "Routine logon for active account during "
+                "training hours"
+            ),
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1059.001": {
+        "rule_id": "DET-PS-001",
+        # The encoded-command positive also matches the broad
+        # DET-PROC-001 process marker; that cross-fire is expected
+        # and labelled, not hidden. A plain PowerShell negative
+        # cannot exist while DET-PROC-001 marks any PowerShell, so
+        # the negative is a benign script-editing look-alike.
+        "expected_rule_ids": ["DET-PS-001", "DET-PROC-001"],
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "process_create",
+            "summary": "PowerShell encoded command started on victim",
+            "severity": "medium",
+            "source": "sysmon",
+            "process_name": "powershell.exe",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "process_create",
+            "summary": "Script editor opened a plain text script for review",
+            "severity": "info",
+            "source": "sysmon",
+            "process_name": "notepad.exe",
+        },
+    },
+    "T1059.003": {
+        "rule_id": "DET-CMD-001",
+        # cmd.exe also matches the broad DET-PROC-001 marker.
+        "expected_rule_ids": ["DET-CMD-001", "DET-PROC-001"],
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "process_create",
+            "summary": "Windows command shell started on victim",
+            "severity": "medium",
+            "source": "sysmon",
+            "process_name": "cmd.exe",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "process_create",
+            "summary": "Command line help page reviewed in browser",
+            "severity": "info",
+            "source": "sysmon",
+            "process_name": "browser.exe",
+        },
+    },
+    "T1105": {
+        "rule_id": "DET-TRANSFER-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_download",
+            "summary": "Downloaded executable file written to victim",
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_download",
+            "summary": (
+                "Approved training document downloaded from "
+                "course page"
+            ),
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1071.001": {
+        "rule_id": "DET-WEB-001",
+        "spacing_seconds": 30,
+        "positive": {
+            "kind": "network_event",
+            "source_role": "attacker",
+            "destination_role": "victim",
+            "protocol": "http",
+            "event_type": "http",
+            "summary": "HTTP request to training.example.invalid",
+            "severity": "low",
+            "source": "suricata",
+            "destination_port": 80,
+        },
+        "negative": {
+            "kind": "network_event",
+            "source_role": "blue_team",
+            "destination_role": "monitor",
+            "protocol": "https",
+            "event_type": "https",
+            "summary": "Routine training page connection summary",
+            "severity": "low",
+            "source": "zeek",
+            "destination_port": 443,
+        },
+    },
+    "T1048": {
+        "rule_id": "DET-EXFIL-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "network_event",
+            "source_role": "victim",
+            "destination_role": "attacker",
+            "protocol": "ftp",
+            "event_type": "file_transfer",
+            "summary": (
+                "Large outbound transfer over alternative protocol "
+                "to external role"
+            ),
+            "severity": "medium",
+            "source": "zeek",
+            "destination_port": 21,
+        },
+        "negative": {
+            "kind": "network_event",
+            "source_role": "victim",
+            "destination_role": "monitor",
+            "protocol": "https",
+            "event_type": "https",
+            "summary": "Small routine outbound status summary to monitor",
+            "severity": "low",
+            "source": "zeek",
+            "destination_port": 443,
+        },
+    },
+    "T1083": {
+        "rule_id": "DET-DISCOVERY-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "directory_enumeration",
+            "summary": "Directory enumeration across user folders on victim",
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_open",
+            "summary": "Single training folder opened by fictional user",
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1005": {
+        "rule_id": "DET-COLLECT-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_access",
+            "summary": (
+                "Bulk sensitive file access, local documents "
+                "collected on victim"
+            ),
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_open",
+            "summary": "Single training document opened for class exercise",
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1543": {
+        "rule_id": "DET-PERSIST-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "service_installed",
+            "summary": (
+                "New service installed and scheduled task "
+                "created on victim"
+            ),
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "task_review",
+            "summary": "Existing scheduled task reviewed during training",
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1021": {
+        "rule_id": "DET-REMOTE-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "network_event",
+            "source_role": "attacker",
+            "destination_role": "victim",
+            "protocol": "tcp",
+            "event_type": "remote_service",
+            "summary": "Remote service connection to victim training host",
+            "severity": "medium",
+            "source": "zeek",
+            "destination_port": 3389,
+        },
+        "negative": {
+            "kind": "network_event",
+            "source_role": "blue_team",
+            "destination_role": "monitor",
+            "protocol": "https",
+            "event_type": "https",
+            "summary": "Remote training page connection summary",
+            "severity": "low",
+            "source": "zeek",
+            "destination_port": 443,
+        },
+    },
+    "T1046": {
+        "rule_id": "DET-SCAN-001",
+        "spacing_seconds": 30,
+        "positive": {
+            "kind": "network_event",
+            "source_role": "attacker",
+            "destination_role": "victim",
+            "protocol": "tcp",
+            "event_type": "connection_attempt",
+            "summary": (
+                "Repeated connection attempts to closed ports "
+                "from attacker role"
+            ),
+            "severity": "low",
+            "source": "suricata",
+            "destination_port": 23,
+        },
+        "negative": {
+            "kind": "network_event",
+            "source_role": "blue_team",
+            "destination_role": "monitor",
+            "protocol": "tcp",
+            "event_type": "connection_summary",
+            "summary": "Single connection to approved training service",
+            "severity": "low",
+            "source": "suricata",
+            "destination_port": 443,
+        },
+    },
+    "T1190": {
+        "rule_id": "DET-WEBEXPLOIT-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "network_event",
+            "source_role": "attacker",
+            "destination_role": "victim",
+            "protocol": "http",
+            "event_type": "network_alert",
+            # Medium severity in the template so the generic
+            # high-severity network rule stays silent; the rule
+            # itself alerts at high severity.
+            "summary": (
+                "Web exploit attempt signature against training "
+                "web application"
+            ),
+            "severity": "medium",
+            "source": "suricata",
+            "destination_port": 80,
+        },
+        "negative": {
+            "kind": "network_event",
+            "source_role": "blue_team",
+            "destination_role": "monitor",
+            "protocol": "http",
+            "event_type": "health_check",
+            "summary": "Routine web application health check summary",
+            "severity": "low",
+            "source": "suricata",
+            "destination_port": 80,
+        },
+    },
+    "T1204": {
+        "rule_id": "DET-USEREXEC-001",
+        "spacing_seconds": 300,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_open",
+            "summary": (
+                "User opened attachment from training message "
+                "on victim"
+            ),
+            "severity": "medium",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_review",
+            "summary": "User reviewed attachment name without opening it",
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
+    "T1486": {
+        "rule_id": "DET-IMPACT-001",
+        "spacing_seconds": 60,
+        "positive": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_rename",
+            "summary": (
+                "Multiple files encrypted and renamed with new "
+                "extension on victim"
+            ),
+            "severity": "high",
+            "source": "wazuh",
+        },
+        "negative": {
+            "kind": "endpoint_event",
+            "role": "victim",
+            "event_type": "file_rename",
+            "summary": "Single training file renamed by fictional user",
+            "severity": "info",
+            "source": "wazuh",
+        },
+    },
 }
 
 
@@ -308,7 +678,11 @@ def generate_labelled_dataset(
                         "case_id": f"VAL-{tag}-{label[0].upper()}{index + 1:02d}",
                         "label": label,
                         "technique": technique,
-                        "expected_rule_ids": [rule_id] if label == "positive" else [],
+                        "expected_rule_ids": (
+                            list(template.get("expected_rule_ids")
+                                 or [rule_id])
+                            if label == "positive" else []
+                        ),
                         "record": record,
                         "synthetic": True,
                     }
@@ -337,6 +711,47 @@ def _metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "f1": round(f1, 4),
+    }
+
+
+def _dataset_hash(cases: list[dict]) -> str:
+    canonical = [
+        {
+            "case_id": case["case_id"],
+            "label": case["label"],
+            "technique": case.get("technique"),
+            "expected_rule_ids": sorted(case.get("expected_rule_ids") or []),
+            "record": case["record"],
+        }
+        for case in cases
+    ]
+    return hashlib.sha256(
+        json.dumps(canonical, sort_keys=True,
+                   separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _per_technique(per_rule: dict[str, dict]) -> dict[str, dict]:
+    """Roll per-rule counts up by rule technique (see module notes)."""
+    grouped: dict[str, dict] = {}
+    for rule_id, entry in per_rule.items():
+        technique = entry.get("technique")
+        if not technique:
+            continue
+        bucket = grouped.setdefault(
+            technique,
+            {"rule_ids": [], "tp": 0, "fp": 0, "fn": 0, "tn": 0},
+        )
+        bucket["rule_ids"].append(rule_id)
+        for key in ("tp", "fp", "fn", "tn"):
+            bucket[key] += entry[key]
+    return {
+        technique: {
+            "rule_ids": sorted(bucket["rule_ids"]),
+            **_metrics(bucket["tp"], bucket["fp"],
+                       bucket["fn"], bucket["tn"]),
+        }
+        for technique, bucket in sorted(grouped.items())
     }
 
 
@@ -439,7 +854,8 @@ def validate_rules(
     have. Duplicate rule IDs are rejected here; use
     :func:`compare_rule_versions` to compare two versions of one
     rule. When ``dataset`` is None the seeded built-in dataset is
-    generated.
+    generated. The result carries ``dataset_hash`` and
+    ``per_technique`` as defined in the module notes.
     """
     if not isinstance(rules, list) or not rules:
         raise ValueError("rules must be a non-empty list of rule objects")
@@ -520,9 +936,11 @@ def validate_rules(
             1 for case in cases if case["label"] == "negative"
         ),
         "seed": seed if dataset is None else None,
+        "dataset_hash": _dataset_hash(cases),
         "synthetic": True,
         "rule_ids": [rule["rule_id"] for rule in rules],
         "per_rule": per_rule,
+        "per_technique": _per_technique(per_rule),
         "totals": _metrics(
             totals["tp"], totals["fp"], totals["fn"], totals["tn"]
         ),

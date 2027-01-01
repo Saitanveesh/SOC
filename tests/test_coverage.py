@@ -90,11 +90,16 @@ class StatusTests(CoverageTestCase):
         # No records supplied: telemetry unknown, not missing.
         self.assertEqual(auth["telemetry_state"], "unknown")
         self.assertFalse(auth["telemetry_missing"])
-        self.assertEqual(row(analysis, "T1486")["status"], "blind")
-        self.assertEqual(analysis["summary"]["configured"], 6)
+        self.assertEqual(row(analysis, "T1486")["status"], "configured")
+        # T1497 alone stays blind, with its gap reason stated.
+        blind = row(analysis, "T1497")
+        self.assertEqual(blind["status"], "blind")
+        self.assertIn("no normalized telemetry", blind["gap_reason"])
+        self.assertIsNone(auth["gap_reason"])
+        self.assertEqual(analysis["summary"]["configured"], 20)
         self.assertEqual(analysis["summary"]["validated"], 0)
-        self.assertEqual(analysis["summary"]["blind"], 15)
-        self.assertEqual(analysis["summary"]["configured_percent"], 28.6)
+        self.assertEqual(analysis["summary"]["blind"], 1)
+        self.assertEqual(analysis["summary"]["configured_percent"], 95.2)
         self.assertEqual(analysis["false_positive"]["status"], "unknown")
         self.assertIsNone(analysis["false_positive"]["false_positives"])
 
@@ -107,8 +112,9 @@ class StatusTests(CoverageTestCase):
         self.assertEqual(auth["status"], "validated")
         self.assertEqual(auth["validated_by"], "validation")
         self.assertIn("synthetic", auth["evidence_basis"])
-        self.assertEqual(analysis["summary"]["validated"], 6)
-        self.assertEqual(analysis["summary"]["validated_percent"], 28.6)
+        self.assertEqual(analysis["summary"]["validated"], 20)
+        self.assertEqual(analysis["summary"]["validated_percent"], 95.2)
+        self.assertEqual(analysis["summary"]["blind"], 1)
         self.assertEqual(
             analysis["false_positive"]["status"],
             "measured_on_synthetic_dataset",
@@ -303,13 +309,14 @@ class CompareCoverageTests(unittest.TestCase):
             rules=copy.deepcopy(BUILTIN_RULES), validation_run=run
         )
         comparison = compare_coverage(before, after)
-        self.assertEqual(comparison["summary"]["gained"], 6)
+        self.assertEqual(comparison["summary"]["gained"], 20)
         self.assertEqual(comparison["summary"]["lost"], 0)
-        self.assertEqual(comparison["summary"]["validated_delta"], 6)
+        self.assertEqual(comparison["summary"]["validated_delta"], 20)
         gained = {item["technique"] for item in comparison["gained"]}
         self.assertIn("T1110", gained)
+        self.assertNotIn("T1497", gained)
         reverse = compare_coverage(after, before)
-        self.assertEqual(reverse["summary"]["lost"], 6)
+        self.assertEqual(reverse["summary"]["lost"], 20)
         self.assertEqual(reverse["summary"]["gained"], 0)
 
     def test_compare_rejects_bad_input(self):

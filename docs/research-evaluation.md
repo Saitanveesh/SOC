@@ -84,6 +84,33 @@ frame slice (`frame_offset`/`frame_limit`, default 1,000) with the
 full frame count and consistency hash. Very large exercises should
 be replayed by exercise/incident window, not whole-database.
 
+## Continuous validation extension (2027-01-01, same machine)
+
+Detection coverage and rule validation after expanding the
+built-in rule pack from 6 to 20 rules over the bundled
+21-technique subset. Labelled synthetic dataset: 110 cases
+(70 positive, 40 negative), hash
+`c3d3ae1d86aad2df1da2d54e890e0bebfbb0ae1ec12c84b73a46a50391167de0`,
+seed 42. Per-technique and per-rule precision/recall/F1,
+false positives/negatives and latency are reported by
+`validate_rules` (`per_technique`, `per_rule`).
+
+| Measure | Before | After |
+| --- | --- | --- |
+| Configured coverage | 6/21 (28.6%) | 20/21 (95.2%) |
+| Validated coverage | 6/21 (28.6%) | 20/21 (95.2%) |
+| Blind techniques | 15 | 1 (T1497, no plausible telemetry) |
+| Rule validation | TP 23, FP 0, FN 0, TN 187 (35 cases) | TP 74, FP 0, FN 0, TN 2126 (110 cases) |
+| Precision / recall / F1 | 1.0 / 1.0 / 1.0 | 1.0 / 1.0 / 1.0 |
+| Per-rule validation latency | — | median about 5.9 ms, max about 9.5 ms |
+
+Coverage improvement is technique coverage, not recall: the old
+6 rules also score FN 0 on the new dataset because expected
+alerts only cover their own cases. Perfect synthetic scores do
+not prove detection quality against real tool output; see
+continuous-validation.md for campaign/simulation benchmarks
+(campaign 44.2 ms, cached rerun 0.8 ms, 20/20 simulations pass).
+
 ## Limits
 
 - One small synthetic story; ground truth known by construction.

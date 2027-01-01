@@ -55,3 +55,11 @@ recommendations with human approval, read-only replay and a
 synthetic research-evaluation framework) is built and
 automated-tested; see digital-twin.md and research-evaluation.md.
 Twin accuracy against the real range is unproven until lab testing.
+
+Continuous-security-validation software (expanded detection
+coverage, control validation, campaigns, benign simulations, gap
+analysis, rule lifecycle, assessment reports and approval-gated
+autonomous validation of predefined non-destructive tests) is
+built and automated-tested on synthetic data; see
+continuous-validation.md. It does not make the range operational
+and needs the same lab acceptance before any live use.

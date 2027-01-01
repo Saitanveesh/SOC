@@ -77,6 +77,18 @@ TECHNIQUE_TELEMETRY: dict[str, list[str]] = {
     "T1486": ["sysmon", "wazuh", "linux"],
 }
 
+# Techniques deliberately left blind, with the honest reason. A
+# gap reason explains a known blind spot; it never upgrades the
+# status. Techniques not listed here get ``gap_reason`` None.
+TECHNIQUE_GAP_REASONS: dict[str, str] = {
+    "T1497": (
+        "no normalized telemetry from the current parsers plausibly "
+        "reports virtualization/sandbox evasion checks, so no "
+        "built-in rule is claimed for it; it stays blind until a "
+        "telemetry source actually reports such checks"
+    ),
+}
+
 ENDPOINT_SOURCES = ("wazuh", "sysmon", "linux")
 NETWORK_SOURCES = ("suricata", "zeek")
 # A role whose newest endpoint record is older than this, relative
@@ -713,6 +725,7 @@ def analyze_coverage(
                 "configured_telemetry": configured_here,
                 "missing_telemetry": missing,
                 "telemetry_state": telemetry_state,
+                "gap_reason": TECHNIQUE_GAP_REASONS.get(technique),
             }
         )
 

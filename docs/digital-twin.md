@@ -148,7 +148,8 @@ flowchart LR
 ## Console and API
 
 New pages: Digital Twin, Reconstruction, Coverage, Posture,
-Adaptive Defense, Replay (26 pages total). Main endpoints:
+Adaptive Defense, Replay (26 pages then; the Validation page
+added later makes 27 — see continuous-validation.md). Main endpoints:
 `GET /api/twin`, `POST|GET /api/twin/snapshots`,
 `GET /api/twin/snapshots/diff`, `GET /api/reconstruction`,
 `GET /api/coverage`, `POST /api/coverage/compare`,

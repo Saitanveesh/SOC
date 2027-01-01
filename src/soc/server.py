@@ -660,6 +660,9 @@ class Domain:
     validation_store: Any = None
     adaptive: Any = None
     replay_annotations: Any = None
+    campaign_store: Any = None
+    rule_lifecycle: Any = None
+    autonomous: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -751,6 +754,17 @@ def load_domain(
     adaptive = AdaptiveService(db_path)
     replay_annotations = ReplayAnnotations(db_path)
 
+    from .rule_lifecycle import RuleLifecycle
+    from .validation_engine import CampaignStore
+
+    campaign_store = CampaignStore(db_path)
+    rule_lifecycle = RuleLifecycle(db_path, detection)
+    rule_lifecycle.seed_builtin_lifecycle()
+    autonomous = None
+    autonomous_module = _try_import("autonomous_validation")
+    if autonomous_module is not None:
+        autonomous = autonomous_module.AutonomousValidation(db_path)
+
     from .adapters import build_adapters
     from .mode import resolve_config
 
@@ -779,6 +793,9 @@ def load_domain(
         validation_store=validation_store,
         adaptive=adaptive,
         replay_annotations=replay_annotations,
+        campaign_store=campaign_store,
+        rule_lifecycle=rule_lifecycle,
+        autonomous=autonomous,
         mock_services=mocks,
     )
 
@@ -1774,6 +1791,358 @@ class SOCApplication:
         return 200, result, None
 
 
+    # -- continuous security validation ------------------------------
+    # Campaigns/simulations run on labelled synthetic records in
+    # isolated stores; controls/gaps/assessment judge supplied
+    # stored state only. Nothing here executes against the range.
+
+    def _validation_context(self, query: dict) -> dict:
+        from .controls import evaluate_controls
+        from .gaps import analyze_gaps
+
+        instance_id = query.get("instance_id") or "PTI-01"
+        exercise_id = query.get("exercise_id") or None
+        twin = self._twin_state(query)
+        coverage = self._coverage_state(query)
+        posture = self._posture_state(query)
+        ingestion = None
+        adapters = getattr(self.domain, "adapters", None)
+        service = getattr(adapters, "ingestion", None) if adapters else None
+        if service is not None:
+            try:
+                ingestion = service.health()
+            except Exception:
+                ingestion = None
+        records = self.domain.store.query(
+            exercise_id=exercise_id, instance_id=instance_id,
+            limit=1000, offset=0)
+        controls = evaluate_controls(
+            twin=twin, coverage=coverage,
+            platform=self.domain.platform, store=self.domain.store,
+            config=self._lab_config_dict(), mode=self.mode,
+            ingestion_status=ingestion, records=records)
+        validation_run = self._latest_validation_run()
+        gaps = analyze_gaps(
+            coverage=coverage, controls=controls, twin=twin,
+            records=records, validation_run=validation_run)
+        return {
+            "instance_id": instance_id, "exercise_id": exercise_id,
+            "twin": twin, "coverage": coverage, "posture": posture,
+            "controls": controls, "gaps": gaps, "records": records,
+            "rules": self.domain.detection.list_rules(),
+            "validation_run": validation_run,
+        }
+
+    def _validation_controls(self, ctx: _Context):
+        context = self._validation_context(ctx.query)
+        result = context["controls"]
+        result["mode"] = self.mode
+        return 200, result, None
+
+    def _validation_gaps(self, ctx: _Context):
+        context = self._validation_context(ctx.query)
+        result = context["gaps"]
+        result["mode"] = self.mode
+        return 200, result, None
+
+    def _validation_campaigns(self, ctx: _Context):
+        from .validation_engine import CHECK_DESCRIPTIONS, list_campaigns
+
+        items = list_campaigns(self.domain.campaign_store)
+        return 200, {"items": items, "checks": CHECK_DESCRIPTIONS,
+                     "mode": self.mode}, None
+
+    def _validation_campaign_create(self, ctx: _Context):
+        from .validation_engine import create_campaign
+
+        definition = dict(ctx.body)
+        definition.setdefault("instance_id", "PTI-01")
+        record = self._mutate(
+            ctx, "validation_campaign_create",
+            str(definition.get("name", "")),
+            lambda: create_campaign(
+                self.domain.campaign_store, definition, ctx.actor))
+        return 201, record, None
+
+    def _campaign_id(self, ctx: _Context) -> int:
+        try:
+            return int(ctx.params["id"])
+        except (KeyError, ValueError):
+            raise ApiError(
+                400, "campaign id must be a whole number") from None
+
+    def _validation_campaign_runs(self, ctx: _Context):
+        from .validation_engine import list_runs
+
+        items = list_runs(
+            self.domain.campaign_store, self._campaign_id(ctx))
+        return 200, _page(list(items), ctx.query), None
+
+    def _validation_campaign_run(self, ctx: _Context):
+        from .validation_engine import run_campaign
+
+        campaign_id = self._campaign_id(ctx)
+        query = dict(ctx.query)
+        for key in ("instance_id", "exercise_id"):
+            if ctx.body.get(key):
+                query[key] = str(ctx.body[key])
+        context = self._validation_context(query)
+        if ctx.body.get("live_exercise"):
+            context["live_exercise"] = True
+            context["instructor_approval"] = ctx.body.get(
+                "instructor_approval")
+        record = self._mutate(
+            ctx, "validation_campaign_run", str(campaign_id),
+            lambda: run_campaign(
+                self.domain.campaign_store, campaign_id, context,
+                force=bool(ctx.body.get("force"))))
+        return 200, record, None
+
+    def _validation_run_due(self, ctx: _Context):
+        from .validation_engine import due_campaigns, run_campaign
+
+        context = self._validation_context(ctx.query)
+        due = due_campaigns(self.domain.campaign_store)
+        results = []
+        for campaign in due:
+            results.append(self._mutate(
+                ctx, "validation_campaign_run", str(campaign["id"]),
+                lambda campaign=campaign: run_campaign(
+                    self.domain.campaign_store, campaign["id"],
+                    context)))
+        return 200, {"due": len(due), "runs": results}, None
+
+    def _validation_simulations(self, ctx: _Context):
+        from .bas import list_simulations
+
+        return 200, {"items": list_simulations(), "mode": self.mode,
+                     "note": "labelled synthetic records in an "
+                             "isolated store; not real-world proof"}, None
+
+    def _validation_simulation_run(self, ctx: _Context):
+        from .bas import run_simulation
+
+        simulation_id = str(ctx.body.get("simulation_id") or "")
+        if not simulation_id:
+            raise ApiError(400, "simulation_id is required")
+        result = self._mutate(
+            ctx, "validation_simulation_run", simulation_id,
+            lambda: run_simulation(
+                simulation_id,
+                self.domain.detection.list_rules(),
+                seed=int(ctx.body.get("seed", 42)),
+                instructor_approval=ctx.body.get(
+                    "instructor_approval"),
+                live_exercise=bool(ctx.body.get("live_exercise"))))
+        return 200, result, None
+
+    def _validation_compare(self, ctx: _Context):
+        from .validation_engine import compare_validation_states
+
+        before, after = ctx.body.get("before"), ctx.body.get("after")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ApiError(
+                400, "before and after state objects are required")
+        return 200, compare_validation_states(before, after), None
+
+    def _validation_state(self, ctx: _Context):
+        """Current validation state, for before/after comparison."""
+        context = self._validation_context(ctx.query)
+        return 200, {
+            "coverage": context["coverage"],
+            "controls": context["controls"],
+            "posture": context["posture"],
+            "gaps": context["gaps"],
+            "mode": self.mode,
+        }, None
+
+    def _validation_assessment(self, ctx: _Context):
+        from .assessment import assessment_markdown, build_assessment
+
+        context = self._validation_context(ctx.query)
+        try:
+            evidence = self.domain.platform.list_evidence()
+        except Exception:
+            evidence = []
+        report = build_assessment(
+            ctx.query.get("scope") or "range",
+            asset_id=ctx.query.get("asset_id") or None,
+            exercise_id=ctx.query.get("exercise_id") or None,
+            instance_id=context["instance_id"],
+            coverage=context["coverage"],
+            controls=context["controls"],
+            posture=context["posture"], gaps=context["gaps"],
+            twin=context["twin"],
+            validation_history=self.domain.validation_store.list_runs(
+                limit=20),
+            evidence=evidence, mode=self.mode)
+        report["markdown"] = assessment_markdown(report)
+        return 200, report, None
+
+    # -- approval-gated autonomous validation --------------------------
+    # Predefined non-destructive catalogue tests only. The
+    # orchestrator executes nothing on the victim: development runs
+    # isolated synthetic simulations, laboratory runs collect and
+    # analyse genuine records around instructor-run pack steps.
+
+    def _autonomous(self):
+        service = getattr(self.domain, "autonomous", None)
+        if service is None:
+            raise ApiError(
+                503, "autonomous validation is unavailable")
+        return service
+
+    def _authorized_victims(self) -> list[dict]:
+        try:
+            assets = self.domain.platform.list_assets()
+        except Exception:
+            assets = []
+        return [a for a in assets if a.get("role") == "victim"]
+
+    def _approved_pack_ids(self) -> list[str]:
+        try:
+            from .profiles import load_exercise_packs
+
+            packs = load_exercise_packs(
+                _REPO_ROOT / "scenarios" / "packs")
+            return [str(p.get("scenario_id") or p.get("pack_id")
+                        or p.get("id"))
+                    for p in packs
+                    if p.get("scenario_id") or p.get("pack_id")
+                    or p.get("id")]
+        except Exception:
+            return []
+
+    def _autonomous_catalogue(self, ctx: _Context):
+        service = self._autonomous()
+        return 200, {
+            "items": service.catalogue(),
+            "authorized_victims": [
+                {"asset_id": a.get("asset_id") or a.get("id"),
+                 "name": a.get("name"),
+                 "instance_id": a.get("instance_id")}
+                for a in self._authorized_victims()],
+            "mode": self.mode,
+            "note": "approval-gated autonomous validation of "
+                    "predefined non-destructive tests; the "
+                    "orchestrator executes nothing on the victim",
+        }, None
+
+    def _autonomous_requests(self, ctx: _Context):
+        service = self._autonomous()
+        items = service.list_requests(
+            status=ctx.query.get("status") or None)
+        return 200, _page(list(items), ctx.query), None
+
+    def _autonomous_request_create(self, ctx: _Context):
+        service = self._autonomous()
+        fields = dict(ctx.body)
+        fields.setdefault("instance_id", "PTI-01")
+        record = self._mutate(
+            ctx, "autonomous_validation_request",
+            str(fields.get("victim_asset_id", "")),
+            lambda: service.create_request(
+                ctx.actor,
+                authorized_victims=self._authorized_victims(),
+                approved_packs=self._approved_pack_ids() or None,
+                **fields))
+        return 201, record, None
+
+    def _autonomous_action(self, action: str):
+        def handler(ctx: _Context):
+            service = self._autonomous()
+            request_id = ctx.params["id"]
+            role = (ctx.user or {}).get("role", "")
+            if action == "approve":
+                operation = lambda: service.approve(
+                    request_id, ctx.actor, role)
+            elif action == "reject":
+                operation = lambda: service.reject(
+                    request_id, ctx.actor, role)
+            elif action == "stop":
+                operation = lambda: service.stop(
+                    request_id, ctx.actor, role)
+            elif action == "run":
+                def run_request():
+                    return service.run(
+                        request_id, actor=ctx.actor,
+                        mode=self.domain.lab_config or self.mode,
+                        rules=self.domain.detection.list_rules(),
+                        authorized_victims=self._authorized_victims(),
+                        approved_packs=(
+                            self._approved_pack_ids() or None),
+                        store=self.domain.store,
+                        platform=self.domain.platform,
+                        remediation_recorded=bool(
+                            ctx.body.get("remediation_recorded")))
+                operation = run_request
+            elif action == "report":
+                report = service.report(request_id)
+                report["markdown"] = service.report_markdown(
+                    request_id)
+                return 200, report, None
+            else:  # pragma: no cover - routes fix the action set
+                raise ApiError(404, "no such autonomous action")
+            record = self._mutate(
+                ctx, f"autonomous_validation_{action}",
+                request_id, operation)
+            return 200, record, None
+
+        return handler
+
+    # -- detection rule lifecycle --------------------------------------
+
+    def _lifecycle_list(self, ctx: _Context):
+        items = self.domain.rule_lifecycle.list_lifecycle()
+        return 200, _page(list(items), ctx.query), None
+
+    def _lifecycle_register(self, ctx: _Context):
+        rule = ctx.body.get("rule") or ctx.body
+        if not isinstance(rule, dict):
+            raise ApiError(400, "rule object is required")
+        record = self._mutate(
+            ctx, "rule_lifecycle_register",
+            str(rule.get("rule_id", "")),
+            lambda: self.domain.rule_lifecycle.register_rule(
+                rule, ctx.actor))
+        return 201, record, None
+
+    def _lifecycle_action(self, action: str):
+        def handler(ctx: _Context):
+            rule_id = ctx.params["id"]
+            lifecycle = self.domain.rule_lifecycle
+            if action == "validate":
+                def validate_and_attach():
+                    from .rule_validation import validate_rules
+
+                    rule = self.domain.detection.get_rule(rule_id)
+                    if rule is None:
+                        raise ValueError(f"rule {rule_id!r} does not exist")
+                    run = validate_rules([rule], seed=42)
+                    run_id = self.domain.validation_store.save_run(
+                        run, label=f"lifecycle:{rule_id}")
+                    return lifecycle.attach_validation(
+                        rule_id, run, run_id=run_id)
+                operation = validate_and_attach
+            elif action == "approve":
+                operation = lambda: lifecycle.approve(rule_id, ctx.actor)
+            elif action == "prepare-deployment":
+                operation = lambda: lifecycle.prepare_deployment(
+                    rule_id, ctx.actor)
+            elif action == "rollback":
+                operation = lambda: lifecycle.rollback(rule_id, ctx.actor)
+            elif action == "retire":
+                operation = lambda: lifecycle.retire(rule_id, ctx.actor)
+            elif action == "bundle":
+                return 200, lifecycle.export_bundle(rule_id), None
+            else:  # pragma: no cover - routes fix the action set
+                raise ApiError(404, "no such lifecycle action")
+            record = self._mutate(
+                ctx, f"rule_lifecycle_{action}", rule_id, operation)
+            return 200, record, None
+
+        return handler
+
     def _ai_evaluate_full(self, ctx: _Context):
         from .ai_eval import report_markdown, run_evaluation
 
@@ -2132,6 +2501,63 @@ class SOCApplication:
             allowed=("admin", "faculty", "analyst"))
         add("GET", r"/api/research/evaluate", "viewer",
             self._research_evaluate)
+        # Continuous security validation
+        add("GET", r"/api/validation/controls", "viewer",
+            self._validation_controls)
+        add("GET", r"/api/validation/gaps", "viewer",
+            self._validation_gaps)
+        add("GET", r"/api/validation/state", "viewer",
+            self._validation_state)
+        add("GET", r"/api/validation/campaigns", "viewer",
+            self._validation_campaigns)
+        add("POST", r"/api/validation/campaigns", "analyst",
+            self._validation_campaign_create)
+        add("POST", r"/api/validation/campaigns/run-due", "analyst",
+            self._validation_run_due)
+        add("GET", r"/api/validation/campaigns/(?P<id>[^/]+)/runs",
+            "viewer", self._validation_campaign_runs)
+        add("POST", r"/api/validation/campaigns/(?P<id>[^/]+)/run",
+            "analyst", self._validation_campaign_run)
+        add("GET", r"/api/validation/simulations", "viewer",
+            self._validation_simulations)
+        add("POST", r"/api/validation/simulations/run", "analyst",
+            self._validation_simulation_run)
+        add("POST", r"/api/validation/compare", "analyst",
+            self._validation_compare)
+        add("GET", r"/api/validation/assessment", "viewer",
+            self._validation_assessment)
+        # Approval-gated autonomous validation: student none,
+        # viewer read, analyst request/run, admin approve/reject,
+        # admin or faculty emergency stop.
+        add("GET", r"/api/autonomous/catalogue", "viewer",
+            self._autonomous_catalogue)
+        add("GET", r"/api/autonomous/requests", "viewer",
+            self._autonomous_requests)
+        add("POST", r"/api/autonomous/requests", "analyst",
+            self._autonomous_request_create)
+        add("POST", r"/api/autonomous/requests/(?P<id>[^/]+)/approve",
+            "admin", self._autonomous_action("approve"))
+        add("POST", r"/api/autonomous/requests/(?P<id>[^/]+)/reject",
+            "admin", self._autonomous_action("reject"))
+        add("POST", r"/api/autonomous/requests/(?P<id>[^/]+)/run",
+            "analyst", self._autonomous_action("run"))
+        add("POST", r"/api/autonomous/requests/(?P<id>[^/]+)/stop",
+            None, self._autonomous_action("stop"),
+            allowed=("admin", "faculty"))
+        add("GET", r"/api/autonomous/requests/(?P<id>[^/]+)/report",
+            "viewer", self._autonomous_action("report"))
+        # Detection rule lifecycle
+        add("GET", r"/api/detection/lifecycle", "viewer",
+            self._lifecycle_list)
+        add("POST", r"/api/detection/lifecycle/register", "analyst",
+            self._lifecycle_register)
+        for action in ("validate", "approve", "prepare-deployment",
+                       "rollback", "retire"):
+            add("POST",
+                rf"/api/detection/lifecycle/(?P<id>[^/]+)/{action}",
+                "analyst", self._lifecycle_action(action))
+        add("GET", r"/api/detection/lifecycle/(?P<id>[^/]+)/bundle",
+            "viewer", self._lifecycle_action("bundle"))
         # SOAR
         add("GET", r"/api/soar/playbooks", "viewer", self._soar_playbooks)
         add("POST", r"/api/soar/playbooks", "analyst", self._soar_add_playbook)

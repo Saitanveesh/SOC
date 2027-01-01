@@ -22,13 +22,15 @@ HTML = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
 JS = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
 SERVER = (ROOT / "src" / "soc" / "server.py").read_text(encoding="utf-8")
 
+# Grouped navigation order (docs/ui-standards.md): Operations,
+# Infrastructure, Security Monitoring, Investigations, Digital
+# Twin, Validation, Automation, Training, Administration.
 EXPECTED_PAGES = [
     "overview", "assets", "vms", "network", "events", "alerts",
-    "incidents", "exercises", "sandbox", "automation", "detection",
-    "forensics", "intel", "topology", "twin", "reconstruction",
-    "coverage", "posture", "adaptive", "replay", "soar", "faculty",
-    "ai",
-    "reports", "health", "settings",
+    "incidents", "sandbox", "topology", "health", "detection",
+    "intel", "coverage", "forensics", "reconstruction", "replay",
+    "reports", "twin", "posture", "validation", "automation",
+    "soar", "adaptive", "ai", "exercises", "faculty", "settings",
 ]
 
 # Primary GET calls each page makes on load (from app.js renderers).
@@ -43,7 +45,8 @@ PAGE_ENDPOINTS = {
     "exercises": ["/api/exercises", "/api/scenarios"],
     "sandbox": ["/api/sandbox"],
     "automation": ["/api/automation", "/api/automation/responses"],
-    "detection": ["/api/detection/rules", "/api/detection/mitre"],
+    "detection": ["/api/detection/rules", "/api/detection/mitre",
+                  "/api/detection/lifecycle"],
     "forensics": ["/api/forensics/timeline", "/api/forensics/report"],
     "intel": ["/api/threat-intel/iocs"],
     "topology": ["/api/topology"],
@@ -59,6 +62,12 @@ PAGE_ENDPOINTS = {
            "/api/ai/simulations"],
     "reports": ["/api/exercises", "/api/evidence"],
     "health": ["/api/health"],
+    "validation": ["/api/validation/campaigns",
+                   "/api/validation/controls",
+                   "/api/validation/gaps",
+                   "/api/validation/simulations",
+                   "/api/autonomous/catalogue",
+                   "/api/autonomous/requests"],
     "settings": ["/api/mfa/status", "/api/sessions"],
 }
 
@@ -93,6 +102,9 @@ def server_routes():
                                             "result"),
         "/api/adaptive/recommendations/{id}/": (
             "approve", "reject", "remediate", "evaluate"),
+        "/api/detection/lifecycle/{id}/": (
+            "validate", "approve", "prepare-deployment",
+            "rollback", "retire"),
     }
     for method, pattern in re.findall(
         r'add\("([A-Z]+)",\s*rf"([^"]+)"', SERVER
@@ -116,7 +128,7 @@ def js_endpoints():
 
 
 class StaticContractTests(unittest.TestCase):
-    def test_twentysix_pages_nav_render_and_titles(self):
+    def test_twentyseven_pages_nav_render_and_titles(self):
         nav = re.findall(r'data-page="([a-z]+)"', HTML)
         self.assertEqual(nav, EXPECTED_PAGES)
         pages_block = re.search(r"const PAGES = \{(.*?)\};", JS, re.S)
@@ -138,7 +150,7 @@ class StaticContractTests(unittest.TestCase):
         page_bodies = {
             bodies[i]: bodies[i + 1] for i in range(1, len(bodies) - 1, 2)
         }
-        self.assertEqual(len(page_bodies), 26, sorted(page_bodies))
+        self.assertEqual(len(page_bodies), 27, sorted(page_bodies))
         for name, body in page_bodies.items():
             self.assertIn("No ", body, f"{name} has no empty-state text")
 
