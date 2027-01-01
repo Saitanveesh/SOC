@@ -1,0 +1,85 @@
+{
+  "description": "One slot per installer or media file supplied from an official source. Copy this file locally, fill every CONFIGURE value, and never commit the filled copy or the files themselves.",
+  "slots": [
+    {
+      "slot_id": "wazuh",
+      "name": "Wazuh manager, indexer, dashboard and agent installers",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "suricata",
+      "name": "Suricata installer and approved rule set",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "zeek",
+      "name": "Zeek installer (later phase, if CPU and storage allow)",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "sysmon",
+      "name": "Sysmon installer and reviewed configuration",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "windows-media",
+      "name": "Windows 11 official installation media",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "ubuntu-iso",
+      "name": "Ubuntu official installation image",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "windows-server-media",
+      "name": "Windows Server official installation media",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    },
+    {
+      "slot_id": "approved-apps",
+      "name": "Approved desktop and training applications",
+      "required": true,
+      "source": "CONFIGURE",
+      "filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "local_path": "CONFIGURE",
+      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
+    }
+  ]
+}

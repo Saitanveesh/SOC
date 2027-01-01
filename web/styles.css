@@ -119,3 +119,6 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #4d9de0; outline-
   #main-nav a::first-letter { font-size: 13px; }
   .sidebar-foot { display: none; }
 }
+
+.lab-banner { background: #123524; color: #d7f5e3; border-color: #1e8449; font-weight: 700; }
+.badge.lab { background: #123524; color: #d7f5e3; }

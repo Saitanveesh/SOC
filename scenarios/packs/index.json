@@ -1,0 +1,108 @@
+{
+  "description": "Non-destructive exercise packs for the isolated laboratory. Each pack needs instructor approval and a clean snapshot before it runs.",
+  "packs": [
+    {
+      "scenario_id": "win-failed-logon",
+      "title": "Windows failed logons for a fictional account",
+      "platform": "Windows VM",
+      "pack_file": "win-failed-logon.md",
+      "expected_signals": [
+        "endpoint authentication failure events",
+        "repeated-failure security alert"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "win-suspicious-process",
+      "title": "Unusual approved program creating a marker file",
+      "platform": "Windows VM",
+      "pack_file": "win-suspicious-process.md",
+      "expected_signals": [
+        "endpoint process creation event",
+        "file creation event in a training folder",
+        "process alert or dashboard record"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "win-file-change",
+      "title": "Change to a synthetic document",
+      "platform": "Windows VM",
+      "pack_file": "win-file-change.md",
+      "expected_signals": [
+        "file integrity or file change event",
+        "endpoint event naming the changed synthetic file"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "win-new-local-user",
+      "title": "New local user created and removed by the instructor",
+      "platform": "Windows VM",
+      "pack_file": "win-new-local-user.md",
+      "expected_signals": [
+        "account creation event",
+        "account deletion event",
+        "dashboard alert or record for the new account"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "win-service-stop-start",
+      "title": "Approved harmless service stopped and started",
+      "platform": "Windows VM",
+      "pack_file": "win-service-stop-start.md",
+      "expected_signals": [
+        "service stop event",
+        "service start event",
+        "endpoint event naming the service"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "net-dns-internal",
+      "title": "Internal DNS lookup for a training name",
+      "platform": "Network",
+      "pack_file": "net-dns-internal.md",
+      "expected_signals": [
+        "network DNS event for the training name",
+        "sensor record of the internal query"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "net-http-training-app",
+      "title": "Request to the internal training web application",
+      "platform": "Network",
+      "pack_file": "net-http-training-app.md",
+      "expected_signals": [
+        "network HTTP event for the training application",
+        "sensor record of the internal request"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "linux-sudo-failure",
+      "title": "Linux sudo failure for a fictional account",
+      "platform": "Linux VM",
+      "pack_file": "linux-sudo-failure.md",
+      "expected_signals": [
+        "endpoint authentication failure events",
+        "sudo failure record in the system log"
+      ],
+      "non_destructive": true
+    },
+    {
+      "scenario_id": "linux-ssh-failed-login",
+      "title": "SSH failed login to the Linux victim",
+      "platform": "Linux VM",
+      "pack_file": "linux-ssh-failed-login.md",
+      "expected_signals": [
+        "sshd failed password events",
+        "repeated-failure security alert",
+        "network connection record to the Linux victim"
+      ],
+      "non_destructive": true
+    }
+  ]
+}

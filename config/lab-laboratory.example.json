@@ -1,0 +1,44 @@
+{
+  "mode": "laboratory",
+  "instance_id": "PTI-01",
+  "exercise_id": "CONFIGURE",
+  "bind_host": "127.0.0.1",
+  "allow_remote_management": false,
+  "proxmox": {
+    "base_url": "https://CONFIGURE.local:8006",
+    "node": "CONFIGURE",
+    "token_env": "SOC_PROXMOX_TOKEN",
+    "ca_bundle": "CONFIGURE",
+    "verify_tls": true,
+    "allow_insecure_dev": false
+  },
+  "wazuh": {
+    "base_url": "https://CONFIGURE.local:55000",
+    "username": "CONFIGURE",
+    "password_env": "SOC_WAZUH_PASSWORD",
+    "token_env": "SOC_WAZUH_TOKEN",
+    "ca_bundle": "CONFIGURE",
+    "verify_tls": true
+  },
+  "ingestion": {
+    "poll_seconds": 5,
+    "sources": [
+      {"name": "wazuh-alerts", "format": "wazuh", "path": "CONFIGURE"},
+      {"name": "suricata-eve", "format": "suricata", "path": "CONFIGURE"},
+      {"name": "zeek-logs", "format": "zeek", "path": "CONFIGURE"},
+      {"name": "sysmon-export", "format": "sysmon", "path": "CONFIGURE"},
+      {"name": "linux-auth", "format": "linux", "path": "CONFIGURE"}
+    ]
+  },
+  "isolation": {
+    "verified_by": "",
+    "verified_at": "",
+    "checks": {
+      "exercise_network_isolated": false,
+      "no_internet_route": false,
+      "no_campus_route": false,
+      "management_restricted": false,
+      "firewall_rules_checked": false
+    }
+  }
+}

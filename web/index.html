@@ -48,11 +48,15 @@
     <header class="topbar">
       <h1 id="page-title">Overview</h1>
       <div class="topbar-right">
+        <span id="mode-badge" class="badge">Mode: checking…</span>
         <span id="mock-badge" class="badge warn" hidden>Mock services — not connected</span>
         <span id="health-badge" class="badge">Checking…</span>
         <button id="refresh-btn" class="btn" type="button">Refresh</button>
       </div>
     </header>
+    <div id="lab-banner" class="demo-banner lab-banner" hidden>
+      LABORATORY MODE — real infrastructure only. Unavailable tools show as down; demo and synthetic data are refused.
+    </div>
     <div id="demo-banner" class="demo-banner" hidden>
       Demo data: this console is showing synthetic / demo records for training and evaluation.
       They are not real lab evidence.
@@ -60,7 +64,7 @@
     <div id="flash" class="flash" role="status" hidden></div>
     <main id="content" class="content"></main>
     <footer class="foot muted small">
-      SOC training platform · offline · role names only · mock / not-connected services are labelled ·
+      SOC training platform · offline · role names only · laboratory mode never substitutes mocks or synthetic data ·
       synthetic data is labelled · faculty approval required for live exercises
     </footer>
   </div>

@@ -23,6 +23,24 @@ Usage:
     python -m soc backup --db soc.db --out soc-backup.db
     python -m soc restore --db soc.db --in soc-backup.db
     python -m soc verify-install --db soc.db
+    python -m soc serve --db soc.db --mode laboratory \
+        --config private/lab-config.json
+    python -m soc create-admin --db soc.db --username lead \
+        --mode laboratory
+    python -m soc isolation-attest --config private/lab-config.json \
+        --by "Lab administrator" \
+        --checks exercise_network_isolated,no_internet_route,\
+no_campus_route,management_restricted,firewall_rules_checked
+    python -m soc ingestion run --db soc.db \
+        --config private/lab-config.json --mode laboratory
+    python -m soc ingestion status --db soc.db \
+        --config private/lab-config.json
+    python -m soc proxmox-health --config private/lab-config.json
+    python -m soc wazuh-health --config private/lab-config.json
+
+Laboratory mode is fail-closed: demo seed/credentials, mock
+adapters and synthetic records are refused; unavailable real
+infrastructure is reported down, never faked.
 
 Exit codes: 0 = success, 1 = validation problems or rejected log
 entries, 2 = file problem. Everything is local and offline; the
@@ -49,6 +67,17 @@ from .storage import EventStore
 # zeek/linux parsers arrive with the platform modules; accept the
 # names now so scripts do not break when they land.
 IMPORT_FORMATS = tuple(dict.fromkeys((*FORMATS, "zeek", "linux")))
+
+
+def _add_mode(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode", choices=("development", "laboratory"),
+        help="development (demo/mock labelled) or laboratory "
+             "(fail-closed, real infrastructure only)",
+    )
+    parser.add_argument(
+        "--config", help="private lab configuration JSON file"
+    )
 
 
 def _add_db(parser: argparse.ArgumentParser) -> None:
@@ -89,6 +118,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--role-map",
         help="JSON file mapping addresses/hostnames to role names",
     )
+    _add_mode(import_logs)
     import_logs.add_argument(
         "--synthetic",
         action="store_true",
@@ -145,6 +175,7 @@ def _build_parser() -> argparse.ArgumentParser:
                        help="bind address (default 127.0.0.1, this machine only)")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--web-dir", help="folder with index.html/app.js/styles.css")
+    _add_mode(serve)
 
     init_db = subparsers.add_parser("init-db", help="create the platform database")
     _add_db(init_db)
@@ -161,10 +192,22 @@ def _build_parser() -> argparse.ArgumentParser:
              "(default SOC_USER_PASSWORD, else prompt)",
     )
 
+    _add_mode(create_user)
+    create_admin = subparsers.add_parser(
+        "create-admin",
+        help="create the unique laboratory administrator (strong "
+             "password policy in laboratory mode)",
+    )
+    _add_db(create_admin)
+    create_admin.add_argument("--username", required=True)
+    create_admin.add_argument("--password-env")
+    _add_mode(create_admin)
+
     seed_demo = subparsers.add_parser(
         "seed-demo", help="seed labelled synthetic demo data and demo users"
     )
     _add_db(seed_demo)
+    _add_mode(seed_demo)
 
     backup = subparsers.add_parser("backup", help="back up the platform database")
     _add_db(backup)
@@ -180,10 +223,46 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("--db", help="optional platform database to check")
     verify.add_argument("--web-dir", help="folder with the web interface files")
+    _add_mode(verify)
+
+    attest = subparsers.add_parser(
+        "isolation-attest",
+        help="record network isolation attestation in the lab config",
+    )
+    attest.add_argument("--config", required=True)
+    attest.add_argument("--by", required=True, help="who verified isolation")
+    attest.add_argument(
+        "--checks", required=True,
+        help="comma-separated verified check names",
+    )
+
+    ingestion = subparsers.add_parser(
+        "ingestion", help="continuous log ingestion service"
+    )
+    ingestion_sub = ingestion.add_subparsers(
+        dest="ingestion_command", required=True
+    )
+    for name, help_text in (
+        ("run", "run ingestion in the foreground"),
+        ("poll", "poll every source once and print the report"),
+        ("status", "print ingestion source status as JSON"),
+    ):
+        sub = ingestion_sub.add_parser(name, help=help_text)
+        _add_db(sub)
+        _add_mode(sub)
+
+    for name, help_text in (
+        ("proxmox-health", "check the real Proxmox API connection"),
+        ("wazuh-health", "check the real Wazuh manager API connection"),
+    ):
+        sub = subparsers.add_parser(name, help=help_text)
+        _add_mode(sub)
     return parser
 
 
-def _verify_install(db_path: str | None, web_dir: str | None) -> int:
+def _verify_install(db_path: str | None, web_dir: str | None,
+                    mode: str | None = None,
+                    config_path: str | None = None) -> int:
     """Print PASS/FAIL lines; exit 0 only when every check passes."""
     checks: list[tuple[str, bool, str]] = []
 
@@ -199,7 +278,9 @@ def _verify_install(db_path: str | None, web_dir: str | None) -> int:
         "soc.ai.analysis", "soc.ai.catalogue", "soc.ai.evaluation",
         "soc.ai_service", "soc.server", "soc.demo",
         "soc.platform", "soc.vm", "soc.exercises",
-        "soc.automation", "soc.correlation",
+        "soc.automation", "soc.correlation", "soc.mode",
+        "soc.proxmox", "soc.wazuh", "soc.ingestion_service",
+        "soc.adapters", "soc.profiles",
     ):
         try:
             __import__(module_name)
@@ -237,6 +318,46 @@ def _verify_install(db_path: str | None, web_dir: str | None) -> int:
     except Exception as exc:
         checks.append(("config example validates", False, str(exc)))
 
+    from .mode import resolve_config
+
+    try:
+        lab_config = resolve_config(cli_mode=mode, config_path=config_path)
+        checks.append(("mode", True, lab_config.mode))
+    except Exception as exc:
+        lab_config = None
+        checks.append(("mode", False, str(exc)))
+    if lab_config is not None and lab_config.mode == "laboratory":
+        if db_path:
+            try:
+                from .mode import lab_start_errors
+                from .server import load_domain
+
+                domain = load_domain(db_path, config=lab_config)
+                errors = lab_start_errors(
+                    domain.platform, lab_config, "127.0.0.1"
+                )
+                checks.append((
+                    "laboratory start rules", not errors,
+                    "; ".join(errors) or "demo-free, attested, admin set",
+                ))
+                adapters = domain.adapters
+                health = adapters.health() if adapters else {}
+                for name in ("proxmox", "wazuh", "ingestion"):
+                    state = health.get(name, {})
+                    checks.append((
+                        f"adapter {name}",
+                        state.get("status") in ("healthy", "ok"),
+                        f"{state.get('status', 'unavailable')}: "
+                        f"{state.get('detail', 'not configured')}",
+                    ))
+            except Exception as exc:
+                checks.append(("laboratory start rules", False, str(exc)))
+        else:
+            checks.append((
+                "laboratory start rules", False,
+                "laboratory verification needs --db",
+            ))
+
     all_ok = True
     for name, ok, detail in checks:
         all_ok = all_ok and ok
@@ -267,6 +388,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "import-logs":
+        from .mode import resolve_config
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        if lab_config.mode == "laboratory" and args.synthetic:
+            print(
+                "laboratory mode refuses synthetic log records; "
+                "import genuine lab logs without --synthetic"
+            )
+            return 1
         try:
             role_map = load_role_map(args.role_map) if args.role_map else {}
             ctx = IngestContext(
@@ -361,6 +497,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "seed-demo":
+        from .mode import resolve_config
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        if lab_config.mode == "laboratory":
+            print(
+                "laboratory mode refuses demo seed data and demo "
+                "credentials; create a unique administrator with "
+                "create-admin instead"
+            )
+            return 1
         from .demo import seed_demo
 
         summary = seed_demo(args.db)
@@ -371,8 +523,22 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if args.command == "create-user":
+    if args.command in ("create-user", "create-admin"):
+        from .mode import resolve_config
         from .server import load_domain
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        if args.command == "create-admin":
+            args.role = "admin"
+            if lab_config.mode != "laboratory":
+                lab_config = resolve_config(cli_mode="laboratory",
+                                            config_path=args.config)
 
         env_name = args.password_env or "SOC_USER_PASSWORD"
         password = os.environ.get(env_name)
@@ -385,8 +551,11 @@ def main(argv: list[str] | None = None) -> int:
             print("password must not be empty")
             return 1
         try:
-            user = load_domain(args.db).platform.create_user(
-                args.username, password, args.role
+            user = load_domain(
+                args.db, config=lab_config
+            ).platform.create_user(
+                args.username, password, args.role,
+                strong_password=lab_config.mode == "laboratory",
             )
         except ValueError as exc:
             print(str(exc))
@@ -396,9 +565,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "serve":
+        from .mode import resolve_config
         from .server import SOCApplication, make_server
 
-        app = SOCApplication(args.db, web_dir=args.web_dir)
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+            app = SOCApplication(
+                args.db, web_dir=args.web_dir, config=lab_config,
+                host=args.host,
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        print(f"mode: {lab_config.mode}")
         server = make_server(args.host, args.port, app)
         print(f"SOC platform on http://{args.host}:{args.port}/ "
               f"(database {args.db}); Ctrl+C to stop")
@@ -440,7 +621,98 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "verify-install":
-        return _verify_install(args.db, args.web_dir)
+        return _verify_install(args.db, args.web_dir, args.mode, args.config)
+
+    if args.command == "isolation-attest":
+        from datetime import datetime, timezone
+
+        from .mode import REQUIRED_ISOLATION_CHECKS
+
+        checks = [c.strip() for c in args.checks.split(",") if c.strip()]
+        unknown = [c for c in checks if c not in REQUIRED_ISOLATION_CHECKS]
+        if unknown:
+            print(
+                "unknown isolation checks: " + ", ".join(unknown)
+                + "; required: " + ", ".join(REQUIRED_ISOLATION_CHECKS)
+            )
+            return 1
+        missing = [c for c in REQUIRED_ISOLATION_CHECKS if c not in checks]
+        if missing:
+            print(
+                "isolation attestation incomplete; missing: "
+                + ", ".join(missing)
+            )
+            return 1
+        try:
+            data = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"cannot read lab config: {exc}")
+            return 2
+        if not isinstance(data, dict):
+            print("lab config must be a JSON object")
+            return 1
+        data["isolation"] = {
+            "verified_by": args.by,
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+            "checks": {name: True for name in REQUIRED_ISOLATION_CHECKS},
+        }
+        Path(args.config).write_text(
+            json.dumps(data, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        print(f"isolation attested by {args.by} in {args.config}")
+        return 0
+
+    if args.command == "ingestion":
+        from .mode import resolve_config
+        from .server import load_domain
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+            domain = load_domain(args.db, config=lab_config)
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        service = getattr(domain.adapters, "ingestion", None)
+        if service is None:
+            print(
+                "continuous ingestion is not configured in the lab "
+                "config (ingestion.sources is empty)"
+            )
+            return 1
+        if args.ingestion_command == "status":
+            print(json.dumps(service.status(), indent=2, sort_keys=True,
+                             default=str))
+            return 0
+        if args.ingestion_command == "poll":
+            report = service.poll_once()
+            print(json.dumps(report, indent=2, sort_keys=True, default=str))
+            return 0
+        print("ingestion running; Ctrl+C to stop")
+        try:
+            service.run_forever()
+        except KeyboardInterrupt:
+            print("stopped")
+        return 0
+
+    if args.command in ("proxmox-health", "wazuh-health"):
+        from .adapters import build_adapters
+        from .mode import resolve_config
+
+        try:
+            lab_config = resolve_config(
+                cli_mode=args.mode, config_path=args.config
+            )
+        except ValueError as exc:
+            print(str(exc))
+            return 1
+        adapters = build_adapters(lab_config, ":memory:")
+        key = "proxmox" if args.command == "proxmox-health" else "wazuh"
+        health = adapters.health().get("services", {}).get(key, {})
+        print(json.dumps(health, indent=2, sort_keys=True, default=str))
+        return 0 if health.get("status") in ("healthy", "ok") else 1
 
     return 2  # pragma: no cover - argparse enforces the choices
 

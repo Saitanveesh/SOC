@@ -1,0 +1,325 @@
+"""Real Wazuh manager API client (read-only).
+
+Authentication is either a bearer token supplied directly, or a
+username/password pair exchanged at ``POST
+/security/user/authenticate`` for a token that is cached and
+refreshed once on an HTTP 401. Credentials come from environment
+variables named in the config (see :mod:`soc.mode`); they are never
+stored, logged, or included in errors or ``repr``.
+
+The same transport injection and SSRF/TLS guards as the Proxmox
+client apply: HTTPS only, loopback/private or ``.local``/``.lan``/
+``.internal`` hosts (or an explicit allowlist), TLS verification on
+unless ``allow_insecure=True`` is passed explicitly for development.
+
+This client only reads: agents and manager status. Alert ingestion
+is file-based (see :mod:`soc.ingestion_service`), matching how the
+manager exports ``alerts.json``.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import ssl
+from pathlib import Path
+from typing import Any
+
+from .proxmox import (
+    Transport,
+    make_https_transport,
+    parse_lab_https_url,
+    sanitize_secret_text,
+)
+
+
+class WazuhError(Exception):
+    """A Wazuh request failed. Messages never contain credentials."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class WazuhAuthError(WazuhError):
+    """HTTP 401/403: credentials or token were refused."""
+
+
+class WazuhNotFound(WazuhError):
+    """HTTP 404: the requested resource does not exist."""
+
+
+class WazuhUnavailable(WazuhError):
+    """The Wazuh manager could not be reached."""
+
+
+class WazuhValidationError(ValueError):
+    """A request was refused locally before anything was sent."""
+
+
+class WazuhClient:
+    """HTTPS client for one Wazuh manager API (usually port 55000)."""
+
+    name = "wazuh"
+    mock = False
+
+    def __init__(
+        self,
+        base_url: str,
+        username: str | None = None,
+        password: str | None = None,
+        token: str | None = None,
+        ca_bundle: str | None = None,
+        verify_tls: bool = True,
+        timeout: float = 10.0,
+        transport: Transport | None = None,
+        allow_insecure: bool = False,
+        allowlist: tuple[str, ...] = (),
+    ) -> None:
+        host, port, path = parse_lab_https_url(
+            base_url, service="wazuh", allowlist=tuple(allowlist)
+        )
+        if token is not None and (not isinstance(token, str)
+                                  or not token.strip()):
+            raise WazuhValidationError("wazuh token must be non-empty text")
+        if username is not None and (
+            not isinstance(username, str) or not username.strip()
+        ):
+            raise WazuhValidationError("wazuh username must be non-empty text")
+        if not token and not (username and password):
+            raise WazuhValidationError(
+                "wazuh credentials are missing; set a token, or a "
+                "username plus the password environment variable named "
+                "in the config"
+            )
+        if not verify_tls and not allow_insecure:
+            raise WazuhValidationError(
+                "verify_tls=False is refused unless allow_insecure=True "
+                "is passed explicitly (development only, never in the "
+                "laboratory)"
+            )
+        if ca_bundle and not Path(ca_bundle).is_file():
+            raise WazuhValidationError(
+                f"wazuh ca_bundle file not found: {ca_bundle}"
+            )
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            raise WazuhValidationError(
+                "timeout must be a number of seconds above zero"
+            )
+        self.host = host
+        self.port = port
+        self.base_url = f"https://{host}:{port}{path}"
+        self.username = username.strip() if username else None
+        self.verify_tls = bool(verify_tls)
+        self.timeout = float(timeout)
+        self._password = password
+        self._token = token.strip() if token else None
+        self._token_from_password = False
+        self._transport = transport or make_https_transport(
+            timeout=self.timeout,
+            ca_bundle=ca_bundle,
+            verify_tls=self.verify_tls,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"WazuhClient(base_url={self.base_url!r}, "
+            f"username={self.username!r}, verify_tls={self.verify_tls})"
+        )
+
+    def _secrets(self) -> tuple[str, ...]:
+        return tuple(
+            secret for secret in (self._password, self._token) if secret
+        )
+
+    def _send(
+        self, method: str, path: str, headers: dict, body: bytes = b""
+    ) -> tuple[int, str]:
+        url = self.base_url + path
+        sent = {"Accept": "application/json", **headers}
+        try:
+            status, _headers, raw = self._transport(method, url, sent, body)
+        except (TimeoutError, ConnectionError, OSError, ssl.SSLError) as exc:
+            raise WazuhUnavailable(
+                "could not reach the Wazuh manager at "
+                f"https://{self.host}:{self.port}: "
+                + sanitize_secret_text(exc, self._secrets())
+            ) from None
+        return status, raw.decode("utf-8", errors="replace") if raw else ""
+
+    def _parse(self, method: str, path: str, status: int, text: str) -> Any:
+        if status in (401, 403):
+            raise WazuhAuthError(
+                "the Wazuh manager refused the credentials (HTTP "
+                f"{status}); check the username, password or token",
+                status=status,
+            )
+        if status == 404:
+            raise WazuhNotFound(
+                f"the Wazuh manager reported not found (HTTP 404) for "
+                f"{method} {path}",
+                status=status,
+            )
+        if status >= 400:
+            detail = ""
+            try:
+                parsed = json.loads(text) if text else {}
+                if isinstance(parsed, dict):
+                    detail = str(
+                        parsed.get("detail") or parsed.get("title")
+                        or parsed.get("message") or ""
+                    )
+            except json.JSONDecodeError:
+                detail = text
+            message = (
+                f"the Wazuh manager returned HTTP {status} for "
+                f"{method} {path}"
+            )
+            detail = sanitize_secret_text(detail, self._secrets())
+            if detail:
+                message += f": {detail}"
+            raise WazuhError(message, status=status)
+        if not text.strip():
+            return None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            raise WazuhError(
+                f"Wazuh reply to {method} {path} was not valid JSON",
+                status=status,
+            ) from None
+        if isinstance(parsed, dict) and "data" in parsed:
+            return parsed["data"]
+        return parsed
+
+    def authenticate(self) -> str:
+        """Exchange username/password for a bearer token (cached)."""
+        if not (self.username and self._password):
+            raise WazuhValidationError(
+                "username and password are needed to authenticate"
+            )
+        basic = base64.b64encode(
+            f"{self.username}:{self._password}".encode("utf-8")
+        ).decode("ascii")
+        path = "/security/user/authenticate"
+        status, text = self._send(
+            "POST", path, {"Authorization": f"Basic {basic}"}
+        )
+        data = self._parse("POST", path, status, text)
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token:
+            raise WazuhError(
+                "the Wazuh manager did not return an authentication token"
+            )
+        self._token = token
+        self._token_from_password = True
+        return token
+
+    def _request(self, method: str, path: str) -> Any:
+        if not self._token:
+            self.authenticate()
+        status, text = self._send(
+            method, path, {"Authorization": f"Bearer {self._token}"}
+        )
+        if status == 401 and self._token_from_password and self._password:
+            # Cached token expired: authenticate once more and retry.
+            self._token = None
+            self.authenticate()
+            status, text = self._send(
+                method, path, {"Authorization": f"Bearer {self._token}"}
+            )
+        return self._parse(method, path, status, text)
+
+    # -- read methods ----------------------------------------------
+
+    def agents(self, limit: int = 500) -> list[dict]:
+        """Agent records from the manager (id, name, status, ip...)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (
+            1 <= limit <= 100000
+        ):
+            raise WazuhValidationError(
+                "limit must be a whole number from 1 to 100000"
+            )
+        data = self._request(
+            "GET", f"/agents?limit={limit}&select=id,name,status,ip,os.name"
+        )
+        if isinstance(data, dict):
+            items = data.get("affected_items")
+            if isinstance(items, list):
+                return [item for item in items if isinstance(item, dict)]
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return []
+
+    def agent_health(self) -> dict:
+        """Counts by agent status, plus a trimmed agent list."""
+        agents = self.agents()
+        counts: dict[str, int] = {}
+        trimmed = []
+        for agent in agents:
+            status = str(agent.get("status") or "unknown").lower()
+            counts[status] = counts.get(status, 0) + 1
+            os_info = agent.get("os") if isinstance(agent.get("os"), dict) else {}
+            trimmed.append({
+                "id": agent.get("id"),
+                "name": agent.get("name"),
+                "status": status,
+                "ip": agent.get("ip"),
+                "os": os_info.get("name") if os_info else None,
+            })
+        return {
+            "name": self.name,
+            "mock": False,
+            "connected": True,
+            "total": len(agents),
+            "active": counts.get("active", 0),
+            "disconnected": counts.get("disconnected", 0),
+            "pending": counts.get("pending", 0),
+            "never_connected": counts.get("never_connected", 0),
+            "counts": counts,
+            "agents": trimmed,
+        }
+
+    def manager_status(self) -> Any:
+        """Daemon status from ``GET /manager/status``."""
+        return self._request("GET", "/manager/status")
+
+    def manager_info(self) -> Any:
+        return self._request("GET", "/manager/info")
+
+    def health(self) -> dict:
+        """Reachability summary; never raises."""
+        try:
+            status = self.manager_status()
+        except Exception as exc:
+            return {
+                "name": self.name,
+                "status": "down",
+                "detail": sanitize_secret_text(exc, self._secrets()),
+                "mock": False,
+                "connected": False,
+                "base_url": self.base_url,
+            }
+        daemons = ""
+        if isinstance(status, dict) and status:
+            running = sum(
+                1 for value in status.values()
+                if str(value).lower() == "running"
+            )
+            daemons = f" {running} of {len(status)} daemons running."
+        return {
+            "name": self.name,
+            "status": "healthy",
+            "detail": (
+                "Connected to the Wazuh manager at "
+                f"https://{self.host}:{self.port}." + daemons
+            ),
+            "mock": False,
+            "connected": True,
+            "base_url": self.base_url,
+            "manager_status": status if isinstance(status, dict) else None,
+        }

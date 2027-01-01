@@ -5,12 +5,14 @@ to 127.0.0.1 by default: the platform is a local lab tool, not an
 internet service. ``SOCApplication.handle`` is deliberately testable
 without sockets; ``make_server`` wraps it in a ThreadingHTTPServer.
 
-Domain logic lives in the part A modules (``platform``, ``vm``,
+Domain logic lives in the platform modules (``platform``, ``vm``,
 ``exercises``, ``automation``, ``correlation``) and the existing
-event store. They are imported lazily and defensively: if a part A
-module is not present yet, a clearly labelled in-file fallback with
-the same contract is used and named in ``mock_services`` so the UI
-never presents fallback behaviour as the real thing.
+event store. Real infrastructure adapters (Proxmox, Wazuh,
+continuous ingestion) come from ``soc.adapters`` selected by mode:
+development mode may use labelled mocks for tests/demo;
+laboratory mode is fail-closed — unavailable infrastructure is
+reported down, demo credentials and synthetic records are refused,
+and state-changing VM operations need admin approval.
 
 Security rules enforced here: session cookie (HttpOnly,
 SameSite=Strict), role-based access (viewer read-only, analyst may
@@ -31,6 +33,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -648,6 +651,9 @@ class Domain:
     correlation: Callable | None = None
     workflow: Any = None
     mock_services: list[str] = field(default_factory=list)
+    mode: str = "development"
+    lab_config: Any = None
+    adapters: Any = None
 
 
 def _try_import(name: str) -> Any:
@@ -657,8 +663,13 @@ def _try_import(name: str) -> Any:
         return None
 
 
-def load_domain(db_path: str | Path) -> Domain:
-    """Build the domain, preferring real part A modules when present."""
+def load_domain(
+    db_path: str | Path,
+    mode: str | None = None,
+    config_path: str | Path | None = None,
+    config: Any = None,
+) -> Domain:
+    """Build the domain and mode-selected infrastructure adapters."""
     db_path = str(db_path)
     store = EventStore(db_path)
     if db_path != ":memory:":
@@ -707,8 +718,18 @@ def load_domain(db_path: str | Path) -> Domain:
     else:
         mocks.append("correlation")
 
+    from .adapters import build_adapters
+    from .mode import resolve_config
+
+    lab_config = config or resolve_config(cli_mode=mode, config_path=config_path)
+    adapters = build_adapters(
+        lab_config, db_path, platform=platform, store=store
+    )
     return Domain(
         db_path=db_path,
+        mode=lab_config.mode,
+        lab_config=lab_config,
+        adapters=adapters,
         store=store,
         platform=platform,
         vms=vms,
@@ -792,9 +813,28 @@ class SOCApplication:
         db_path: str | Path,
         web_dir: str | Path | None = None,
         domain: Domain | None = None,
+        mode: str | None = None,
+        config_path: str | Path | None = None,
+        config: Any = None,
+        host: str = DEFAULT_HOST,
     ) -> None:
         self.db_path = str(db_path)
-        self.domain = domain or load_domain(db_path)
+        self.domain = domain or load_domain(
+            db_path, mode=mode, config_path=config_path, config=config
+        )
+        self.mode = getattr(self.domain, "mode", "development")
+        self._login_failures: dict[str, list[float]] = {}
+        if self.mode == "laboratory":
+            from .mode import lab_start_errors
+
+            errors = lab_start_errors(
+                self.domain.platform, self.domain.lab_config, host
+            )
+            if errors:
+                raise ValueError(
+                    "laboratory mode refused to start: "
+                    + "; ".join(errors)
+                )
         if web_dir is not None:
             self.web_dir = Path(web_dir)
         elif os.environ.get("SOC_WEB_DIR"):
@@ -925,6 +965,195 @@ class SOCApplication:
 
     # -- shared helpers ----------------------------------------------
 
+    @property
+    def laboratory(self) -> bool:
+        return getattr(self, "mode", "development") == "laboratory"
+
+    def _adapter_health(self) -> dict:
+        adapters = getattr(self.domain, "adapters", None)
+        if adapters is None:
+            return {}
+        try:
+            health = adapters.health()
+            if isinstance(health, dict) and isinstance(
+                health.get("services"), dict
+            ):
+                flat = dict(health["services"])
+                flat["overall"] = {
+                    "status": health.get("status"),
+                    "mode": health.get("mode"),
+                    "mock": health.get("mock", False),
+                }
+                return flat
+            return health
+        except Exception as exc:
+            return {"adapters": {"status": "down", "detail": str(exc),
+                                 "mock": False}}
+
+    def _external_health(self) -> dict:
+        health = self._adapter_health()
+        mapping = {
+            "proxmox": "proxmox",
+            "wazuh": "wazuh-manager",
+            "ingestion": "suricata",
+        }
+        external = {}
+        for key, service in mapping.items():
+            if isinstance(health.get(key), dict):
+                external[service] = health[key]
+        return external
+
+    def _refuse_synthetic(self, synthetic: bool, what: str) -> None:
+        if synthetic and self.laboratory:
+            raise ApiError(
+                403,
+                f"laboratory mode refuses synthetic {what}; "
+                "use genuine lab data",
+            )
+
+    def _mode_info(self, ctx: _Context):
+        config = getattr(self.domain, "lab_config", None)
+        isolation = {}
+        if config is not None:
+            raw = getattr(config, "isolation", {}) or {}
+            if isinstance(raw, dict):
+                isolation = raw
+            else:
+                isolation = {
+                    "verified_by": getattr(raw, "verified_by", None),
+                    "verified_at": getattr(raw, "verified_at", None),
+                    "checks": getattr(raw, "checks", {}),
+                    "complete": bool(getattr(raw, "complete", False)),
+                }
+        return 200, {
+            "mode": self.mode,
+            "laboratory": self.laboratory,
+            "demo_data": self._demo_data() if not self.laboratory else False,
+            "mock_services": [] if self.laboratory else self._mock_services(),
+            "adapters": self._adapter_health(),
+            "isolation": isolation,
+        }, None
+
+    def _ingestion_status(self, ctx: _Context):
+        adapters = getattr(self.domain, "adapters", None)
+        service = getattr(adapters, "ingestion", None) if adapters else None
+        if service is None:
+            return 200, {
+                "status": "unavailable" if self.laboratory else "not_configured",
+                "mock": False,
+                "detail": "continuous ingestion is not configured",
+                "sources": [],
+            }, None
+        return 200, service.status(), None
+
+    def _ingestion_poll(self, ctx: _Context):
+        adapters = getattr(self.domain, "adapters", None)
+        service = getattr(adapters, "ingestion", None) if adapters else None
+        if service is None:
+            raise ApiError(503, "continuous ingestion is not configured")
+        result = self._mutate(ctx, "ingestion_poll", "", service.poll_once)
+        return 200, result, None
+
+    def _proxmox_health(self, ctx: _Context):
+        health = self._adapter_health().get("proxmox")
+        if not isinstance(health, dict):
+            health = {"name": "proxmox", "status": "unavailable",
+                      "detail": "Proxmox is not configured", "mock": False}
+        return 200, health, None
+
+    def _proxmox_vms(self, ctx: _Context):
+        adapters = getattr(self.domain, "adapters", None)
+        client = getattr(adapters, "proxmox", None) if adapters else None
+        if client is None:
+            return 200, {
+                "items": [], "status": "unavailable", "mock": False,
+                "detail": "Proxmox is not configured",
+            }, None
+        try:
+            items = client.list_vms()
+        except Exception as exc:
+            raise ApiError(503, f"Proxmox unavailable: {exc}") from None
+        return 200, {"items": items, "status": "healthy",
+                     "mock": False}, None
+
+    def _proxmox_ops(self):
+        adapters = getattr(self.domain, "adapters", None)
+        ops = getattr(adapters, "proxmox_ops", None) if adapters else None
+        client = getattr(adapters, "proxmox", None) if adapters else None
+        if ops is None or client is None:
+            raise ApiError(
+                503,
+                "Proxmox operations unavailable: real Proxmox "
+                "integration is not configured",
+            )
+        return ops
+
+    def _proxmox_operations(self, ctx: _Context):
+        adapters = getattr(self.domain, "adapters", None)
+        ops = getattr(adapters, "proxmox_ops", None) if adapters else None
+        if ops is None:
+            return 200, {"items": [], "status": "unavailable",
+                         "mock": False}, None
+        return 200, _page(list(ops.list_requests()), ctx.query), None
+
+    def _proxmox_request(self, ctx: _Context):
+        ops = self._proxmox_ops()
+        action = str(ctx.body.get("action", ""))
+        params = ctx.body.get("params", {})
+        if not action or not isinstance(params, dict):
+            raise ApiError(400, "operation needs an action and params object")
+        result = self._mutate(
+            ctx, "proxmox_request", action,
+            lambda: ops.request(action, params, ctx.actor),
+        )
+        return 202, result, None
+
+    def _proxmox_approve(self, ctx: _Context):
+        ops = self._proxmox_ops()
+        result = self._mutate(
+            ctx, "proxmox_approve", ctx.params["id"],
+            lambda: ops.approve(ctx.params["id"], ctx.actor),
+        )
+        return 200, result, None
+
+    def _proxmox_reject(self, ctx: _Context):
+        ops = self._proxmox_ops()
+        result = self._mutate(
+            ctx, "proxmox_reject", ctx.params["id"],
+            lambda: ops.reject(ctx.params["id"], ctx.actor),
+        )
+        return 200, result, None
+
+    def _wazuh_health(self, ctx: _Context):
+        health = self._adapter_health().get("wazuh")
+        if not isinstance(health, dict):
+            health = {"name": "wazuh", "status": "unavailable",
+                      "detail": "Wazuh is not configured", "mock": False}
+        return 200, health, None
+
+    def _profiles(self, ctx: _Context):
+        try:
+            from .profiles import load_vm_profiles, load_workstation_template
+
+            root = _REPO_ROOT / "automation" / "templates"
+            return 200, {
+                "vm_profiles": load_vm_profiles(root / "vm-profiles"),
+                "workstation": load_workstation_template(
+                    root / "workstation" / "employee-template.json"
+                ),
+            }, None
+        except Exception as exc:
+            raise ApiError(503, f"profiles unavailable: {exc}") from None
+
+    def _exercise_packs(self, ctx: _Context):
+        try:
+            from .profiles import load_exercise_packs
+
+            items = load_exercise_packs(_REPO_ROOT / "scenarios" / "packs")
+        except Exception as exc:
+            raise ApiError(503, f"exercise packs unavailable: {exc}") from None
+        return 200, {"items": items}, None
+
     def _demo_data(self) -> bool:
         try:
             return _truthy(self.domain.platform.get_setting("demo_data", False))
@@ -1051,9 +1280,25 @@ class SOCApplication:
         add("GET", r"/api/ai/simulations", "viewer",
             lambda ctx: (200, {"items": ai_service.simulation_suggestions()}, None))
         add("GET", r"/api/reports/(?P<id>[^/]+)", "viewer", self._report)
+        add("GET", r"/api/mode", "viewer", self._mode_info)
+        add("GET", r"/api/ingestion", "viewer", self._ingestion_status)
+        add("POST", r"/api/ingestion/poll", "analyst", self._ingestion_poll)
+        add("GET", r"/api/proxmox/health", "viewer", self._proxmox_health)
+        add("GET", r"/api/proxmox/vms", "viewer", self._proxmox_vms)
+        add("GET", r"/api/proxmox/operations", "viewer",
+            self._proxmox_operations)
+        add("POST", r"/api/proxmox/operations", "analyst",
+            self._proxmox_request)
+        add("POST", r"/api/proxmox/operations/(?P<id>[^/]+)/approve",
+            "admin", self._proxmox_approve)
+        add("POST", r"/api/proxmox/operations/(?P<id>[^/]+)/reject",
+            "admin", self._proxmox_reject)
+        add("GET", r"/api/wazuh/health", "viewer", self._wazuh_health)
+        add("GET", r"/api/profiles", "viewer", self._profiles)
+        add("GET", r"/api/exercise-packs", "viewer", self._exercise_packs)
         add("GET", r"/api/settings", "admin", self._get_settings)
         add("PUT", r"/api/settings", "admin", self._put_settings)
-        add("GET", r"/api/audit", "viewer", self._list_audit)
+        add("GET", r"/api/audit", "admin", self._list_audit)
         add("GET", r"/api/evidence", "viewer", self._list_evidence)
         add("POST", r"/api/evidence", "analyst", self._create_evidence)
         add("GET", r"/api/users", "admin",
@@ -1067,14 +1312,26 @@ class SOCApplication:
 
     def _login(self, ctx: _Context):
         username = ctx.body.get("username", "")
+        now = time.monotonic()
+        failures = [
+            t for t in self._login_failures.get(str(username), [])
+            if now - t < 300
+        ]
+        self._login_failures[str(username)] = failures
+        if len(failures) >= 10:
+            raise ApiError(
+                429, "too many failed logins; wait five minutes"
+            )
         password = ctx.body.get("password", "")
         if not isinstance(username, str) or not isinstance(password, str):
             raise ApiError(400, "username and password must be text")
         token = self.domain.platform.authenticate(username, password)
         if token is None:
+            self._login_failures.setdefault(str(username), []).append(now)
             ctx.user = {"username": username or "unknown"}
             self._audit(ctx, "login", username or "unknown", "failure")
             raise ApiError(401, "invalid username or password")
+        self._login_failures.pop(str(username), None)
         user = self.domain.platform.user_for_token(token) or {"username": username}
         ctx.user = user
         self._audit(ctx, "login", username, "success")
@@ -1092,6 +1349,10 @@ class SOCApplication:
     def _overview(self, ctx: _Context):
         stats = self.domain.store.stats()
         try:
+            health = self.domain.platform.check_health(
+                self._external_health()
+            )
+        except TypeError:
             health = self.domain.platform.check_health()
         except Exception as exc:
             health = {"status": "error", "detail": str(exc)}
@@ -1111,8 +1372,10 @@ class SOCApplication:
             "counts": counts,
             "stats": stats,
             "health": health,
-            "demo_data": self._demo_data(),
-            "mock_services": self._mock_services(),
+            "mode": self.mode,
+            "adapters": self._adapter_health(),
+            "demo_data": self._demo_data() if not self.laboratory else False,
+            "mock_services": [] if self.laboratory else self._mock_services(),
         }, None
 
     def _health(self, ctx: _Context):
@@ -1125,10 +1388,16 @@ class SOCApplication:
         except Exception as exc:
             integrity = {"ok": False, "result": str(exc)}
         try:
+            health = self.domain.platform.check_health(
+                self._external_health()
+            )
+        except TypeError:
             health = self.domain.platform.check_health()
         except Exception as exc:
             health = {"status": "error", "detail": str(exc)}
         return 200, {
+            "mode": self.mode,
+            "adapters": self._adapter_health(),
             "services": services,
             "health": health,
             "integrity": integrity,
@@ -1186,6 +1455,13 @@ class SOCApplication:
         return 200, _page(list(vms), ctx.query), None
 
     def _create_vm(self, ctx: _Context):
+        if self.laboratory:
+            ops = self._proxmox_ops()
+            result = self._mutate(
+                ctx, "proxmox_request", "clone_vm",
+                lambda: ops.request("clone_vm", dict(ctx.body), ctx.actor),
+            )
+            return 202, result, None
         if not (ctx.body.get("name") or ctx.body.get("template")):
             raise ApiError(400, "VM needs at least a name or a template")
         vm = self._mutate(
@@ -1206,6 +1482,27 @@ class SOCApplication:
     def _vm_action(self, action: str):
         def handler(ctx: _Context):
             vm_id = ctx.params["id"]
+            if self.laboratory:
+                ops = self._proxmox_ops()
+                params = {"vmid": int(vm_id) if str(vm_id).isdigit() else vm_id}
+                if ctx.body.get("node"):
+                    params["node"] = ctx.body["node"]
+                snap = (ctx.body.get("snapname") or ctx.body.get("name")
+                        or ctx.body.get("snapshot")
+                        or ctx.body.get("snapshot_id"))
+                if snap:
+                    params["snapname"] = str(snap)
+                result = self._mutate(
+                    ctx, "proxmox_request", action,
+                    lambda: ops.request(
+                        {"start": "start_vm", "stop": "stop_vm",
+                         "delete": "delete_vm",
+                         "snapshot": "create_snapshot",
+                         "restore": "rollback_snapshot"}[action],
+                        params, ctx.actor,
+                    ),
+                )
+                return 202, result, None
             operations = {
                 "start": lambda: self.domain.vms.start_vm(vm_id, ctx.actor),
                 "stop": lambda: self.domain.vms.stop_vm(vm_id, ctx.actor),
@@ -1313,6 +1610,9 @@ class SOCApplication:
                 role_map = self.domain.platform.role_map(instance_id)
             except Exception:
                 role_map = {}
+        self._refuse_synthetic(
+            _truthy(ctx.body.get("synthetic", False)), "log records"
+        )
         context = IngestContext(
             instance_id=instance_id,
             exercise_id=exercise_id,
@@ -1320,6 +1620,12 @@ class SOCApplication:
             synthetic=_truthy(ctx.body.get("synthetic", False)),
         )
         parsed = parse_log_text(text, log_format, context)
+        if self.laboratory and any(
+            record.get("synthetic") for record in parsed.records
+        ):
+            raise ApiError(
+                403, "laboratory mode refuses synthetic log records"
+            )
 
         def operation():
             outcome = self.domain.store.insert_many(parsed.records)
@@ -1367,6 +1673,9 @@ class SOCApplication:
         for field_name in ("exercise_id", "instance_id", "alert_id", "summary"):
             if not ctx.body.get(field_name):
                 raise ApiError(400, f"incident needs {field_name}")
+        self._refuse_synthetic(
+            _truthy(ctx.body.get("synthetic", False)), "incidents"
+        )
         incident_id = str(
             ctx.body.get("incident_id") or f"INC-{uuid.uuid4().hex[:8]}"
         )
@@ -1403,6 +1712,9 @@ class SOCApplication:
         return 200, _page(list(items), ctx.query), None
 
     def _create_exercise(self, ctx: _Context):
+        self._refuse_synthetic(
+            _truthy(ctx.body.get("synthetic", False)), "exercises"
+        )
         if not (ctx.body.get("name") or ctx.body.get("title")
                 or ctx.body.get("exercise_id")):
             raise ApiError(400, "exercise needs a name or an exercise_id")
@@ -1575,7 +1887,9 @@ class SOCApplication:
         model_client = None
         endpoint_note = None
         if ai_enabled:
-            endpoint = ctx.body.get("model_endpoint")
+            endpoint = None if self.laboratory else ctx.body.get(
+                "model_endpoint"
+            )
             if not endpoint:
                 try:
                     endpoint = platform.get_setting("ai_endpoint", None)
@@ -1617,6 +1931,21 @@ class SOCApplication:
         settings = ctx.body.get("settings", ctx.body)
         if not isinstance(settings, dict) or not settings:
             raise ApiError(400, "settings must be a non-empty JSON object")
+        allowed = {
+            "ai_enabled", "ai_endpoint", "lab_config", "instance_id",
+            "exercise_id", "retention_days", "demo_data",
+        }
+        for key in settings:
+            lowered = str(key).lower()
+            if any(word in lowered for word in
+                   ("password", "token", "secret", "credential")):
+                raise ApiError(400, f"setting {key!r} may not hold secrets")
+            if self.laboratory and key == "demo_data":
+                raise ApiError(
+                    403, "laboratory mode cannot enable demo data"
+                )
+            if key not in allowed:
+                raise ApiError(400, f"unknown setting {key!r}")
 
         def operation():
             for key, value in settings.items():
@@ -1658,15 +1987,25 @@ class SOCApplication:
         result = self._mutate(
             ctx, "create_user", str(username),
             lambda: self.domain.platform.create_user(
-                str(username), str(password), str(role)
+                str(username), str(password), str(role),
+                strong_password=self.laboratory,
             ),
         )
         return 201, result or {"username": username, "role": role}, None
+
+    def _safe_backup_path(self, raw: Any) -> str:
+        name = Path(str(raw)).name
+        if not name or name in (".", "..") or not name.endswith(".db"):
+            raise ApiError(400, "backup file name must end in .db")
+        base = Path(self.db_path).resolve().parent / "backups"
+        base.mkdir(parents=True, exist_ok=True)
+        return str(base / name)
 
     def _backup(self, ctx: _Context):
         dest = ctx.body.get("path") or ctx.body.get("dest")
         if not dest:
             raise ApiError(400, "backup needs a destination path")
+        dest = self._safe_backup_path(dest)
         result = self._mutate(
             ctx, "backup", str(dest),
             lambda: self.domain.platform.backup(str(dest)),
@@ -1677,6 +2016,7 @@ class SOCApplication:
         src = ctx.body.get("path") or ctx.body.get("src")
         if not src:
             raise ApiError(400, "restore needs a source path")
+        src = self._safe_backup_path(src)
         result = self._mutate(
             ctx, "restore", str(src),
             lambda: self.domain.platform.restore(str(src)),
@@ -1699,7 +2039,18 @@ def make_server(
         protocol_version = "HTTP/1.1"
 
         def _handle(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                data = b'{"error": "invalid or oversized request body"}'
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             body = self.rfile.read(length) if length > 0 else b""
             status, headers, data = application.handle(
                 method, self.path, dict(self.headers.items()), body

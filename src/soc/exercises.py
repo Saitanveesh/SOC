@@ -197,7 +197,13 @@ class ExerciseManager:
     # -- catalogue -----------------------------------------------------
 
     def catalogue(self) -> list[dict]:
-        """Available and planned scenarios, linked to SIM catalogue IDs."""
+        """Scenarios: instructor packs on real OSes plus SIM replays.
+
+        Instructor packs (scenarios/packs/) are non-destructive
+        exercises for the actual victim operating systems and are
+        not synthetic. SIM entries are labelled synthetic replays
+        for development only.
+        """
         result = []
         for entry in _CATALOGUE:
             record = dict(entry)
@@ -205,9 +211,32 @@ class ExerciseManager:
                 id=entry["scenario_id"],
                 name=entry["title"],
                 roles=dict(_DEFAULT_ROLES),
-                synthetic=True,
+                synthetic=entry["scenario_id"].startswith("SIM-"),
             )
             result.append(record)
+        try:
+            from .profiles import load_exercise_packs
+
+            packs_dir = (
+                Path(__file__).resolve().parents[2]
+                / "scenarios" / "packs"
+            )
+            known = {r["scenario_id"] for r in result}
+            for pack in load_exercise_packs(packs_dir):
+                if pack.get("scenario_id") in known:
+                    continue
+                record = dict(pack)
+                record.update(
+                    id=pack.get("scenario_id"),
+                    name=pack.get("title"),
+                    status="available",
+                    roles=dict(_DEFAULT_ROLES),
+                    synthetic=False,
+                    non_destructive=True,
+                )
+                result.append(record)
+        except Exception:
+            pass  # packs are additive; built-in catalogue still works
         return result
 
     # -- exercise records ------------------------------------------------
