@@ -57,9 +57,13 @@ only; that file is ignored by Git. See
 | `src/soc/config.py` | Checks a lab configuration file and explains problems in plain English |
 | `src/soc/monitoring.py` | Shared record formats for events, alerts, assets, health, exercises and incidents, plus a mock (fake) in-memory store for tests |
 | `src/soc/ai/` | Optional AI foundation: approved simulation catalogue, rule-based analyser, output checking, human approval, accuracy scoring |
-| `src/soc/cli.py` | The small `validate-config` command |
+| `src/soc/ingest.py` | Offline parsers turning exported Wazuh, Suricata and Sysmon logs into the shared record formats |
+| `src/soc/storage.py` | Persistent local SQLite event store: duplicate detection, filtering, incident records |
+| `src/soc/cli.py` | Commands: `validate-config`, `import-logs`, `list-events`, `stats`, `incidents` |
 | `config/` | Blank template and fictional example configuration |
 | `monitoring/samples.synthetic.json` | Made-up sample records in the shared formats |
+| `monitoring/samples/` | Synthetic Wazuh/Suricata/Sysmon log samples and a role-map example |
+| `benchmarks/benchmark_pipeline.py` | Measures import speed, memory and query latency on synthetic logs |
 | `ai/` | Catalogue example, labelled synthetic cases, AI design notes |
 | `automation/templates/` | Planning templates for Proxmox, VMs, Wazuh, Suricata, Zeek, Sysmon, OPNsense, Ansible and offline packages |
 | `tests/` | Automated tests (synthetic) and lab acceptance checks (not run) |
@@ -77,7 +81,10 @@ other. Nothing talks to a network.
 flowchart TD
     CFG[config/lab.local.json<br/>real values, never in Git] --> CV[soc.config<br/>validate]
     CV -->|valid settings| CORE[Core foundation]
-    TOOLS[Wazuh / Suricata / Zeek<br/>future lab tools] -.->|later: real records| MON[soc.monitoring<br/>record formats + adapter]
+    TOOLS[Wazuh / Suricata / Sysmon<br/>exported log files] --> ING[soc.ingest<br/>offline parsers]
+    ING -->|normalized records| STORE[(soc.storage<br/>SQLite event store)]
+    STORE --> BLUE
+    MON[soc.monitoring<br/>record formats + adapter]
     SAMPLES[monitoring/samples.synthetic.json] --> MON
     MON -->|events and alerts| BLUE[Blue team review]
     MON -->|synthetic events only| AI[soc.ai<br/>optional]
@@ -171,8 +178,10 @@ Monitoring records require non-empty text fields, explicit time zone offsets and
 
 - No lab hardware has been surveyed, installed or tested. All
   infrastructure files are templates with placeholders.
-- No real Wazuh, Suricata or Zeek integration exists yet; the monitor
-  adapter is an in-memory mock.
+- No live Wazuh, Suricata or Zeek connection exists yet. The
+  pipeline imports exported log files offline (see
+  [monitoring-pipeline.md](monitoring-pipeline.md)); the in-memory
+  adapter remains a mock for tests.
 - No AI model is selected or integrated. Only the interface, the
   rule-based baseline, validation, approval and scoring exist.
 - The rule-based analyser only recognises the labelled synthetic

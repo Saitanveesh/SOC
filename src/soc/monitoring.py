@@ -35,6 +35,14 @@ from typing import Any, Protocol
 
 ROLES = ("attacker", "victim", "monitor", "blue_team")
 SEVERITIES = ("info", "low", "medium", "high", "critical")
+# Where a normalized record came from. "synthetic" and "manual" cover
+# made-up samples and records a person typed; the rest are the real
+# tools whose exported logs soc.ingest can read.
+SOURCES = ("wazuh", "suricata", "sysmon", "synthetic", "manual")
+# Log text is untrusted and can be huge; cap stored text so one bad
+# record cannot bloat local storage or a report.
+MAX_TEXT_LENGTH = 2000
+MAX_ID_LENGTH = 256
 RECORD_KINDS = (
     "endpoint_event",
     "network_event",
@@ -96,16 +104,34 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
         "summary",
     ),
 }
-# Optional fields that are allowed when present.
+# Optional fields that are allowed when present. "source",
+# "source_event_id" and "fingerprint" are provenance added by the
+# offline import pipeline (soc.ingest): which tool produced the
+# record, that tool's own ID when it has one, and a SHA-256
+# fingerprint of the original log entry used for duplicate detection.
+_PROVENANCE = ("source", "source_event_id", "fingerprint")
 _OPTIONAL: dict[str, tuple[str, ...]] = {
-    "endpoint_event": ("user", "process_name", "synthetic"),
-    "network_event": ("destination_port", "synthetic"),
-    "security_alert": ("synthetic",),
+    "endpoint_event": ("user", "process_name", "synthetic", *_PROVENANCE),
+    "network_event": ("destination_port", "synthetic", *_PROVENANCE),
+    "security_alert": ("synthetic", *_PROVENANCE),
     "asset": ("synthetic",),
     "monitoring_health": ("synthetic",),
     "exercise": ("started_at", "ended_at", "synthetic"),
     "incident": ("assigned_to", "resolution", "synthetic"),
 }
+_ALLOWED = {
+    kind: {"kind", *_REQUIRED[kind], *_OPTIONAL[kind]} for kind in RECORD_KINDS
+}
+_ID_FIELDS = (
+    "event_id",
+    "alert_id",
+    "asset_id",
+    "exercise_id",
+    "incident_id",
+    "instance_id",
+    "scenario_id",
+    "source_event_id",
+)
 _STATUSES = {
     "security_alert": ("open", "acknowledged", "closed"),
     "monitoring_health": ("healthy", "degraded", "down", "unknown"),
@@ -136,10 +162,10 @@ def validate_record(record: Any) -> list[str]:
             f"kind: must be one of {', '.join(RECORD_KINDS)} (got {kind!r})"
         ]
     errors: list[str] = []
-    allowed = {"kind", *_REQUIRED[kind], *_OPTIONAL[kind]}
     if any(not isinstance(key, str) for key in record):
         return ["record: all field names must be text"]
-    for key in sorted(set(record) - allowed):
+    unknown = set(record) - _ALLOWED[kind]
+    for key in sorted(unknown):
         errors.append(f"{key}: unknown field for a {kind} record")
     for field in _REQUIRED[kind]:
         if field not in record:
@@ -153,6 +179,35 @@ def validate_record(record: Any) -> list[str]:
             errors.append(f"{field}: must be text")
     if "synthetic" in record and type(record["synthetic"]) is not bool:
         errors.append("synthetic: must be true or false")
+    if "source" in record and record["source"] not in SOURCES:
+        errors.append(f"source: must be one of {', '.join(SOURCES)}")
+    if "source_event_id" in record and (
+        not isinstance(record["source_event_id"], str)
+        or not record["source_event_id"].strip()
+    ):
+        errors.append("source_event_id: must be non-empty text")
+    if "fingerprint" in record:
+        fingerprint = record["fingerprint"]
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(c not in "0123456789abcdef" for c in fingerprint)
+        ):
+            errors.append(
+                "fingerprint: must be a 64-character lowercase hex SHA-256"
+            )
+    for field, value in record.items():
+        if isinstance(value, str) and len(value) > MAX_TEXT_LENGTH:
+            errors.append(
+                f"{field}: text is too long (over {MAX_TEXT_LENGTH} "
+                "characters); shorten it before storing"
+            )
+    for field in _ID_FIELDS:
+        value = record.get(field)
+        if isinstance(value, str) and len(value) > MAX_ID_LENGTH:
+            errors.append(
+                f"{field}: ID is too long (over {MAX_ID_LENGTH} characters)"
+            )
 
     for field in ("timestamp", "started_at", "ended_at"):
         if field in record and isinstance(record[field], str) and record[field].strip():
@@ -178,6 +233,8 @@ def validate_record(record: Any) -> list[str]:
             errors.append(
                 "evidence_event_ids: must be a list of event ID texts"
             )
+        elif len(set(evidence)) != len(evidence):
+            errors.append("evidence_event_ids: contains duplicate event IDs")
     if kind == "network_event" and "destination_port" in record:
         port = record["destination_port"]
         if not isinstance(port, int) or isinstance(port, bool) or not (

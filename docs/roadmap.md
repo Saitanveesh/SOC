@@ -40,7 +40,7 @@ macOS is not a dependency of any phase. FreeBSD or Android emulation can be expl
 
 ## Current work
 
-Local foundation development (configuration, monitoring formats, synthetic-only AI, templates, automated tests) supports phase 0 and AI-A. The next milestone is still the hardware and network survey and approval of the revised design; see the checklist in [infrastructure.md](infrastructure.md). No live installation or lab test results have been recorded.
+Local foundation development (configuration, monitoring formats, offline log import pipeline with persistent local event storage, synthetic-only AI, templates, automated tests) supports phase 0 and AI-A. The pipeline is benchmarked on synthetic logs; see [monitoring-pipeline.md](monitoring-pipeline.md). The next milestone is still the hardware and network survey and approval of the revised design; see the checklist in [infrastructure.md](infrastructure.md). No live installation or lab test results have been recorded.
 
 ## Long-term tools
 

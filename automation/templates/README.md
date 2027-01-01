@@ -20,6 +20,8 @@ infrastructure folder.
 | opnsense | Firewall planning placeholders (no importable config) |
 | ansible | Example inventory and harmless playbook skeleton |
 | offline | Offline package process and manifest template |
+| windows-victim | PowerShell setup plan for the Windows victim VM (dry-run default) |
+| central-soc | Bash setup plan for the monitor role (dry-run default) |
 
 See [docs/infrastructure.md](../../docs/infrastructure.md) for the
 hardware survey checklist that must be completed first.

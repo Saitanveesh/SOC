@@ -153,5 +153,43 @@ class MockAdapterTests(unittest.TestCase):
         self.assertNotEqual(adapter.records()[0]["summary"], "tampered")
 
 
+class ProvenanceAndLimitTests(unittest.TestCase):
+    """Review fixes: import provenance fields and text size caps."""
+
+    def test_provenance_fields_accepted(self):
+        event = endpoint_event(
+            source="sysmon",
+            source_event_id="1",
+            fingerprint="a" * 64,
+        )
+        self.assertEqual(validate_record(event), [])
+
+    def test_bad_source_and_fingerprint_rejected(self):
+        errors = validate_record(
+            endpoint_event(source="carrier-pigeon", fingerprint="xyz")
+        )
+        self.assertTrue(any(e.startswith("source:") for e in errors))
+        self.assertTrue(any(e.startswith("fingerprint:") for e in errors))
+
+    def test_oversized_text_rejected(self):
+        errors = validate_record(endpoint_event(summary="x" * 5000))
+        self.assertTrue(any("too long" in e for e in errors))
+
+    def test_duplicate_evidence_ids_rejected(self):
+        alert = {
+            "kind": "security_alert",
+            "alert_id": "ALERT-1",
+            "exercise_id": "EX-1",
+            "instance_id": "PTI-01",
+            "timestamp": "2026-01-01T10:00:00+00:00",
+            "title": "Synthetic alert",
+            "severity": "high",
+            "evidence_event_ids": ["EVT-1", "EVT-1"],
+            "status": "open",
+        }
+        errors = validate_record(alert)
+        self.assertTrue(any("duplicate" in e for e in errors))
+
+
 if __name__ == "__main__":
     unittest.main()

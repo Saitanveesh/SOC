@@ -25,6 +25,8 @@ tested. Automation repeats a verified setup; it does not invent one.
 | OPNsense | Planning placeholders only | Interfaces, switch design, approved traffic matrix |
 | Ansible | Example inventory, harmless playbook | Everything real; added after the manual pilot |
 | Offline packages | Process and manifest template | Official versions, checksums, licences |
+| Windows victim setup | PowerShell plan, dry-run default | Licence, approved apps, Sysmon/Wazuh versions |
+| Central SOC setup | Bash plan, dry-run default | Monitor sizing, capture interface, Wazuh/Suricata versions |
 
 ## Hardware survey checklist
 
