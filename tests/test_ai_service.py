@@ -60,8 +60,14 @@ class EndpointRefusalTests(unittest.TestCase):
             "http://1.1.1.1:11434/analyse",
             "http://example.com/analyse",
             "http://models.example.invalid/analyse",
-            "https://127.0.0.1/analyse",
             "ftp://127.0.0.1/analyse",
+            # Audit fix: plain HTTP off loopback, and addresses
+            # is_private wrongly admits, are refused.
+            "http://10.0.0.5:8080/analyse",
+            "http://0.0.0.0/analyse",
+            "https://169.254.1.1/analyse",
+            "https://192.0.2.1/analyse",
+            "https://[2001:db8::1]/analyse",
             "not a url",
             "",
         ):
@@ -78,7 +84,8 @@ class EndpointRefusalTests(unittest.TestCase):
             ai_service.LocalHTTPModelClient("http://localhost/analyse").host,
             "127.0.0.1",
         )
-        ai_service.LocalHTTPModelClient("http://10.0.0.5:8080/analyse")
+        ai_service.LocalHTTPModelClient("https://10.0.0.5:8080/analyse")
+        ai_service.LocalHTTPModelClient("https://127.0.0.1/analyse")
         ai_service.LocalHTTPModelClient("http://[::1]:11434/analyse")
 
 

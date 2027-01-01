@@ -333,3 +333,6 @@ shared development VM, Python 3.12.3: 5,000 lines imported as
 10,000 records in 0.54 s (about 9,260 lines/second); a second poll
 with no new data imported nothing. This measures software only;
 lab throughput depends on monitor hardware and real log rates.
+
+
+Enterprise twin acceptance: verify entity identity against real VMID/agent/hostname records, check sync reconciliation conflicts, confirm exposure findings against the range, and run one what-if simulation before any approved change. Predictions are not verified outcomes.

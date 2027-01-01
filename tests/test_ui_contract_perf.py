@@ -154,11 +154,20 @@ class StaticContractTests(unittest.TestCase):
         for name, body in page_bodies.items():
             self.assertIn("No ", body, f"{name} has no empty-state text")
 
+    # Endpoints the UI calls defensively before the backend lands:
+    # the twin what-if section posts {changes: [...]} and renders a
+    # graceful unavailable state on 404. Remove from this set once
+    # POST /api/twin/whatif is registered in server.py.
+    PENDING_ENDPOINTS = set()  # whatif route registered
+
     def test_every_js_endpoint_exists_in_server_routes(self):
         routes = server_routes()
         templates = {template for _, template in routes}
         for endpoint in sorted(js_endpoints()):
             if endpoint in templates:
+                continue
+            if endpoint in self.PENDING_ENDPOINTS:
+                self.assertIn("What-if prediction unavailable", JS)
                 continue
             # Dynamic suffix: "/api/reports/" + encodeURIComponent(id)
             if endpoint.endswith("/") and any(
@@ -228,9 +237,11 @@ class StaticContractTests(unittest.TestCase):
         self.assertIn("r.alert_id || r.id", JS)
         # Exercise start confirms the clean snapshot.
         self.assertIn("snapshot_confirmed: true", JS)
-        # SOAR approver is the signed-in user, never typed in.
+        # SOAR approval is two-phase: a second signed-in person
+        # records approval via the approve endpoint, never typed in.
         self.assertNotIn('prompt("Approver', JS)
-        self.assertIn("approved_by: needsApproval ? currentUser.username", JS)
+        self.assertIn('"/approve"', JS)
+        self.assertNotIn("approved_by: needsApproval", JS)
         # Students are kept on faculty/settings plus own replay.
         self.assertIn(
             'STUDENT_PAGES = ["faculty", "settings", "replay"]', JS)
@@ -318,6 +329,8 @@ class RolePageStatusTests(unittest.TestCase):
     def test_static_files_and_login_page(self):
         for path, marker in (
             ("/", 'data-page="overview"'),
+            ("/", 'id="inspector"'),
+            ("/", 'id="status-bar"'),
             ("/index.html", 'id="login-form"'),
             ("/app.js", "const PAGES"),
             ("/styles.css", ".sidebar"),

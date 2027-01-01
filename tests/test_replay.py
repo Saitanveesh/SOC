@@ -154,12 +154,16 @@ class TestBuildReplay(ReplayTestCase):
              for e in first_edges],
             [("attacker", "victim", "observed")],
         )
-        final_edges = {
+        # Both edges are active at the second network event...
+        at_log = {
             (e["source_role"], e["target_role"])
-            for e in replay["after"]["active_edges"]
+            for e in by_id["EVT-LOG-1"]["active_edges"]
         }
-        self.assertEqual(final_edges,
+        self.assertEqual(at_log,
                          {("attacker", "victim"), ("victim", "monitor")})
+        # ...but audit fix: edges expire after last_seen + window,
+        # so by the final (much later) frame none is still active.
+        self.assertEqual(replay["after"]["active_edges"], [])
 
     def test_before_after_and_state_summary(self):
         replay = self.build()

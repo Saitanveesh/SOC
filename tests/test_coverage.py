@@ -143,7 +143,7 @@ class StatusTests(CoverageTestCase):
             analysis["summary"]["telemetry_missing"], 1
         )
 
-    def test_observed_alert_validates_and_latency_measured(self):
+    def test_observed_alert_does_not_validate_and_latency_unknown(self):
         self.store.insert_many([
             endpoint("EVT-1", timestamp="2026-01-01T10:00:00+00:00"),
             {
@@ -167,14 +167,18 @@ class StatusTests(CoverageTestCase):
             rules=copy.deepcopy(BUILTIN_RULES), store=self.store
         )
         auth = row(analysis, "T1110")
-        self.assertEqual(auth["status"], "validated")
-        self.assertEqual(auth["validated_by"], "observed_alert")
+        # Audit fix: an alert (here synthetic) is evidence, not a
+        # clean validation run, so it never validates.
+        self.assertNotEqual(auth["status"], "validated")
+        self.assertFalse(auth["validated"])
+        self.assertIsNone(auth["validated_by"])
+        self.assertEqual(auth["observed_alerts"], 1)
         self.assertIn("synthetic", auth["evidence_basis"])
+        # No alert creation time separate from event time: latency
+        # is unknown, not the tautological alert-minus-evidence gap.
         latency = analysis["detection_latency"]
-        self.assertEqual(latency["samples"], 1)
-        self.assertEqual(latency["mean_seconds"], 60.0)
-        self.assertEqual(latency["p50"], 60.0)
-        self.assertEqual(latency["p95"], 60.0)
+        self.assertEqual(latency["samples"], 0)
+        self.assertIsNone(latency["mean_seconds"])
 
     def test_latency_unknown_without_alerts(self):
         analysis = analyze_coverage(rules=copy.deepcopy(BUILTIN_RULES))

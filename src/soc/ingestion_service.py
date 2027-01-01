@@ -12,6 +12,11 @@ Behaviour that matters in a lab:
   would dedupe anyway, but offsets keep it cheap).
 - A missing file is ``unavailable`` with a plain reason. It is never
   reported as healthy and no data is invented for it.
+- ``ok`` requires a fresh heartbeat: a recent poll AND a source
+  file modified (or records imported) within
+  ``heartbeat_max_age_seconds``. A merely readable but long-quiet
+  file is ``stale``, and a future file timestamp is clock skew,
+  not health.
 - Rotation is detected by inode change or the file shrinking below
   the stored offset; reading then restarts from the beginning.
 - A partial last line is held until its newline arrives, so a
@@ -74,6 +79,18 @@ def _now_text() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _source_dict(source: Any) -> dict:
     if isinstance(source, dict):
         data = dict(source)
@@ -124,6 +141,7 @@ class IngestionService:
         default_instance_id: str | None = None,
         default_exercise_id: str | None = None,
         max_chunk_bytes: int = MAX_CHUNK_BYTES,
+        heartbeat_max_age_seconds: float = 900,
     ) -> None:
         if store is None or not hasattr(store, "insert_many"):
             raise ValueError(
@@ -148,6 +166,12 @@ class IngestionService:
         self.correlation = correlation
         self.default_instance_id = default_instance_id
         self.default_exercise_id = default_exercise_id
+        if (isinstance(heartbeat_max_age_seconds, bool)
+                or not isinstance(heartbeat_max_age_seconds, (int, float))
+                or heartbeat_max_age_seconds <= 0):
+            raise ValueError(
+                "heartbeat_max_age_seconds must be a positive number")
+        self.heartbeat_max_age_seconds = float(heartbeat_max_age_seconds)
         self.max_chunk_bytes = max_chunk_bytes
         self._lock = threading.RLock()
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -224,6 +248,9 @@ class IngestionService:
             "total_rejected": 0,
             "detail": "not polled yet",
             "mock": False,
+            "last_heartbeat": None,
+            "heartbeat_age_seconds": None,
+            "clock_skew": False,
         }
         if row is not None:
             status.update({
@@ -273,10 +300,51 @@ class IngestionService:
                 ),
             )
 
+    def _effective_status(self, source: dict) -> dict:
+        """Stored status with heartbeat freshness applied now."""
+        status = dict(self._status[source["name"]])
+        now = datetime.now(timezone.utc)
+        heartbeat = _parse_time(status.get("last_heartbeat"))
+        try:
+            mtime = datetime.fromtimestamp(
+                Path(source["path"]).stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            mtime = None
+        if mtime is not None and (heartbeat is None or mtime > heartbeat):
+            heartbeat = mtime
+        status["last_heartbeat"] = (
+            heartbeat.isoformat() if heartbeat else None)
+        status["heartbeat_age_seconds"] = (
+            round((now - heartbeat).total_seconds(), 1)
+            if heartbeat else None)
+        status["clock_skew"] = bool(heartbeat and heartbeat > now)
+        if status["state"] == "ok":
+            poll_at = _parse_time(status.get("last_poll"))
+            stale_reasons = []
+            if poll_at is None or (now - poll_at).total_seconds() \
+                    > self.heartbeat_max_age_seconds:
+                stale_reasons.append("no fresh poll heartbeat")
+            if heartbeat is None:
+                stale_reasons.append("no source heartbeat")
+            elif heartbeat > now:
+                stale_reasons.append(
+                    "source timestamp is in the future (clock skew)")
+            elif (now - heartbeat).total_seconds() \
+                    > self.heartbeat_max_age_seconds:
+                stale_reasons.append(
+                    "source file has not changed within "
+                    f"{self.heartbeat_max_age_seconds:g} seconds")
+            if stale_reasons:
+                status["state"] = "stale"
+                status["detail"] = (
+                    status.get("detail", "")
+                    + "; stale: " + "; ".join(stale_reasons)).strip("; ")
+        return status
+
     def status(self) -> list[dict]:
         """Per-source status; safe to call from an API handler."""
         with self._lock:
-            return [dict(self._status[s["name"]]) for s in self.sources]
+            return [self._effective_status(s) for s in self.sources]
 
     def health(self) -> dict:
         """Aggregate health; never raises, never claims mock data."""
@@ -293,7 +361,9 @@ class IngestionService:
         states = {source["state"] for source in sources}
         if states == {"ok"}:
             status, connected = "healthy", True
-        elif "ok" in states:
+        elif states & {"ok", "stale"}:
+            # Readable but stale heartbeat is degraded, not healthy
+            # and not fully down.
             status, connected = "degraded", True
         else:
             status, connected = "down", False
@@ -475,7 +545,26 @@ class IngestionService:
             self._save(source, stat.st_ino)
             return result
 
-        status["state"] = "ok"
+        now = datetime.now(timezone.utc)
+        heartbeat = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+        if counts["imported"]:
+            heartbeat = max(heartbeat, now)
+        status["last_heartbeat"] = heartbeat.isoformat()
+        status["clock_skew"] = heartbeat > now
+        heartbeat_age = (now - heartbeat).total_seconds()
+        if heartbeat > now:
+            state = "stale"
+            detail += ("; source timestamp is in the future "
+                       "(clock skew), so health is not claimed")
+        elif heartbeat_age > self.heartbeat_max_age_seconds:
+            state = "stale"
+            detail += (
+                "; file is readable but its heartbeat is stale "
+                f"({int(heartbeat_age)}s old, limit "
+                f"{self.heartbeat_max_age_seconds:g}s)")
+        else:
+            state = "ok"
+        status["state"] = state
         status["offset"] = new_offset
         status["detail"] = detail
         status["last_imported"] = counts["imported"]
@@ -483,7 +572,7 @@ class IngestionService:
         status["total_duplicates"] += counts["duplicates"]
         status["total_rejected"] += counts["rejected"]
         result.update(
-            state="ok", detail=detail, offset=new_offset, **counts
+            state=state, detail=detail, offset=new_offset, **counts
         )
 
         if counts["imported"] and self.correlation:

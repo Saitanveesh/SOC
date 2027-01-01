@@ -188,7 +188,11 @@ class ExtensionsApiTests(unittest.TestCase):
                     {"note": "done by hand", "approved_by": "admin",
                      "approved_by_role": "admin"})
                 self.assertEqual(status, 400, body)
+                # Two-phase: admin records approval, analyst performs.
                 status, body = self.clients["admin"].call(
+                    "POST", f"/api/soar/runs/{run_id}/approve", {})
+                self.assertEqual(status, 200, body)
+                status, body = analyst.call(
                     "POST", f"/api/soar/runs/{run_id}/advance",
                     {"note": "approved and done by hand"})
             else:

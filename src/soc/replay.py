@@ -20,8 +20,16 @@ Honesty rules:
   records (incidents, evidence, audit, responses). Nothing here is
   inferred, and nothing inferred is ever presented as confirmed.
 - ``active_edges`` only accumulate ``network_event`` records that were
-  actually stored. A missing edge means "not observed", not "did not
-  happen".
+  actually stored, and an edge expires ``active_edge_window_seconds``
+  after its last-seen time. A missing edge means "not observed", not
+  "did not happen".
+- ``before`` is the accumulated state at the window start (records
+  before ``since`` included), never a blanket empty state when
+  earlier records exist.
+- Incident status is as-of the frame time: from recorded history
+  when available, otherwise the opening frame is labelled
+  ``unknown_at_time`` with the current status kept separate --
+  today's status is never back-dated to the opening frame.
 - The same stored input always produces the same ``replay_id`` and
   the same ``consistency_hash``. ``generated_at`` is reported for the
   reader but is excluded from the hash.
@@ -97,6 +105,7 @@ def _empty_state() -> dict:
         "events_so_far": 0,
         "alerts_so_far": 0,
         "open_incidents": 0,
+        "unknown_status_incidents": 0,
         "affected_roles": [],
         "last_seen_by_role": {},
         "active_edges": [],
@@ -297,29 +306,68 @@ def _event_frame(record: dict) -> dict:
 
 
 def _incident_frames(incident: dict) -> list[dict]:
-    """One frame for opening, plus a response frame for a later update.
+    """Frames for an incident with status as-of each frame time.
 
-    The store keeps only the current incident status, not a history,
-    so an update frame is shown only when ``updated_at`` differs from
-    ``created_at`` and it reports the current status honestly. It does
-    not invent intermediate steps that were not recorded.
+    With a recorded ``history``/``status_history`` list, each entry
+    becomes a frame carrying the status recorded then. Without
+    history, only the current status is known: if ``updated_at``
+    differs from ``created_at`` the opening status is honestly
+    ``unknown_at_time`` (current status in ``current_status``) and
+    a response frame at ``updated_at`` carries the current status
+    as of that update. If never updated, the current status is the
+    status since creation.
     """
+    history = incident.get("history") or incident.get("status_history")
+    if isinstance(history, list) and history:
+        entries = [h for h in history if isinstance(h, dict)]
+        entries.sort(key=lambda h: _parse_time(
+            h.get("timestamp") or h.get("created_at") or h.get("at"))
+            or datetime.max.replace(tzinfo=timezone.utc))
+        frames = []
+        for index, entry in enumerate(entries):
+            status = entry.get("status") or "unknown_at_time"
+            frames.append(_frame(
+                entry.get("timestamp") or entry.get("created_at")
+                or entry.get("at")
+                or incident.get("created_at"),
+                "incident" if index == 0 else "response",
+                incident.get("summary") or "Incident opened"
+                if index == 0 else f"Incident status: {status}",
+                entry.get("note") or entry.get("summary")
+                or incident.get("summary") or "",
+                None, ["blue_team"],
+                incident.get("incident_id"), "recorded",
+                status=status,
+                status_as_of="recorded_history",
+                current_status=incident.get("status"),
+                alert_id=incident.get("alert_id"),
+                assigned_to=entry.get("assigned_to")
+                or incident.get("assigned_to"),
+                exercise_id=incident.get("exercise_id"),
+                instance_id=incident.get("instance_id"),
+            ))
+        return frames
+    created = incident.get("created_at") or incident.get("timestamp")
+    updated = incident.get("updated_at")
+    changed = bool(updated and created and updated != created)
+    opening_status = "unknown_at_time" if changed else incident.get("status")
     frames = [_frame(
-        incident.get("created_at") or incident.get("timestamp"),
+        created,
         "incident",
         incident.get("summary") or "Incident opened",
         incident.get("summary") or "",
         None, ["blue_team"],
         incident.get("incident_id"), "recorded",
-        status=incident.get("status"),
+        status=opening_status,
+        status_as_of=("unknown_at_time" if changed
+                      else "current_status_never_updated"),
+        current_status=incident.get("status"),
         alert_id=incident.get("alert_id"),
         assigned_to=incident.get("assigned_to"),
         exercise_id=incident.get("exercise_id"),
         instance_id=incident.get("instance_id"),
     )]
-    created = incident.get("created_at")
-    updated = incident.get("updated_at")
-    if updated and created and updated != created:
+    if changed:
         status = incident.get("status") or "updated"
         summary = f"Incident status is now {status}."
         if incident.get("resolution"):
@@ -333,6 +381,8 @@ def _incident_frames(incident: dict) -> list[dict]:
             None, ["blue_team"],
             incident.get("incident_id"), "recorded",
             status=status,
+            status_as_of="current_status_at_last_update",
+            current_status=incident.get("status"),
             alert_id=incident.get("alert_id"),
             exercise_id=incident.get("exercise_id"),
             instance_id=incident.get("instance_id"),
@@ -348,6 +398,7 @@ def build_replay(
     incident_id: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    active_edge_window_seconds: float | None = 900,
 ) -> dict:
     """Build a read-only replay from stored records. Executes nothing.
 
@@ -368,9 +419,12 @@ def build_replay(
 
     Each frame's ``state_summary`` is the state after that frame:
     events and alerts so far, incidents still open (status open or
-    investigating), ``affected_roles`` (endpoint roles and network
-    destination roles seen so far), and ``last_seen_by_role``.
-    ``before`` is the empty state, ``after`` is the final state.
+    investigating as of that frame), ``affected_roles`` and
+    ``last_seen_by_role``. ``before`` is the state accumulated from
+    records before ``since`` (edges expired as of the window
+    start), ``after`` is the final state. Active edges expire
+    ``active_edge_window_seconds`` after last seen (None disables
+    expiry).
     """
     instance_id = _text(instance_id, "instance_id")
     for field, value in (("exercise_id", exercise_id),
@@ -385,6 +439,12 @@ def build_replay(
         raise ValueError("until must be an ISO 8601 timestamp")
     if since_at and until_at and since_at > until_at:
         raise ValueError("since must not be after until")
+    if active_edge_window_seconds is not None and (
+            isinstance(active_edge_window_seconds, bool)
+            or not isinstance(active_edge_window_seconds, (int, float))
+            or active_edge_window_seconds <= 0):
+        raise ValueError(
+            "active_edge_window_seconds must be positive or None")
 
     notes: list[str] = []
     events, incidents = _records_from_store(store, instance_id, exercise_id)
@@ -500,6 +560,7 @@ def build_replay(
     # Time window filter. Frames with no readable timestamp are kept
     # only when no window was asked for; they sort last.
     windowed: list[dict] = []
+    pre_window: list[dict] = []
     undated = 0
     for frame in frames:
         moment = _parse_time(frame.get("timestamp"))
@@ -509,6 +570,7 @@ def build_replay(
                 windowed.append(frame)
             continue
         if since_at and moment < since_at:
+            pre_window.append(frame)
             continue
         if until_at and moment > until_at:
             continue
@@ -521,32 +583,64 @@ def build_replay(
         )
     frames = windowed
 
-    frames.sort(key=lambda frame: (
-        _parse_time(frame.get("timestamp"))
-        or datetime.max.replace(tzinfo=timezone.utc),
-        _KIND_ORDER.get(frame["kind"], len(FRAME_KINDS)),
-        str(frame.get("record_id")),
-        frame["title"],
-    ))
+    def sort_key(frame):
+        return (
+            _parse_time(frame.get("timestamp"))
+            or datetime.max.replace(tzinfo=timezone.utc),
+            _KIND_ORDER.get(frame["kind"], len(FRAME_KINDS)),
+            str(frame.get("record_id")),
+            frame["title"],
+        )
 
-    # Walk the frames once, accumulating the visible state. Edges only
-    # ever come from observed network events.
-    events_so_far = 0
-    alerts_so_far = 0
-    incident_status: dict[Any, str] = {}
-    affected: set[str] = set()
-    last_seen: dict[str, Any] = {}
-    edges: dict[tuple[str, str], dict] = {}
-    for index, frame in enumerate(frames):
-        frame["index"] = index
+    frames.sort(key=sort_key)
+    pre_window.sort(key=sort_key)
+
+    # Accumulate visible state. Edges only ever come from observed
+    # network events and expire after the active-edge window.
+    state = {
+        "events": 0, "alerts": 0,
+        "incident_status": {}, "affected": set(),
+        "last_seen": {}, "edges": {},
+    }
+
+    def active_edges_at(moment):
+        result = []
+        for key in sorted(state["edges"]):
+            edge = state["edges"][key]
+            last = _parse_time(edge.get("last_seen"))
+            if (moment is not None and last is not None
+                    and active_edge_window_seconds is not None
+                    and (moment - last).total_seconds()
+                    > active_edge_window_seconds):
+                continue  # expired: last_seen + window has passed
+            result.append(dict(edge))
+        return result
+
+    def snapshot(moment):
+        statuses = state["incident_status"].values()
+        return {
+            "events_so_far": state["events"],
+            "alerts_so_far": state["alerts"],
+            "open_incidents": sum(
+                1 for status in statuses
+                if status in ("open", "investigating")),
+            "unknown_status_incidents": sum(
+                1 for status in statuses
+                if status == "unknown_at_time"),
+            "affected_roles": sorted(state["affected"]),
+            "last_seen_by_role": dict(sorted(state["last_seen"].items())),
+            "active_edges": active_edges_at(moment),
+        }
+
+    def apply(frame):
         if frame["kind"] == "event":
-            events_so_far += 1
+            state["events"] += 1
             if frame.get("event_type") == "network_event":
                 source = frame.get("source_role")
                 target = frame.get("destination_role")
                 if source and target:
                     key = (source, target)
-                    edge = edges.get(key)
+                    edge = state["edges"].get(key)
                     if edge is None:
                         edge = {
                             "source_role": source,
@@ -556,40 +650,49 @@ def build_replay(
                             "first_seen": frame.get("timestamp"),
                             "last_seen": frame.get("timestamp"),
                         }
-                        edges[key] = edge
+                        state["edges"][key] = edge
                     edge["count"] += 1
                     edge["last_seen"] = frame.get("timestamp")
-                    affected.add(target)
+                    state["affected"].add(target)
             elif frame.get("role"):
-                affected.add(frame["role"])
+                state["affected"].add(frame["role"])
         elif frame["kind"] == "alert":
-            alerts_so_far += 1
+            state["alerts"] += 1
         elif frame["kind"] in ("incident", "response"):
             if frame.get("status") and frame.get("record_id") is not None:
                 # Only incident records change the open count; audit
                 # responses carry a result, not an incident status.
                 if frame["kind"] == "incident" or frame.get("alert_id"):
-                    incident_status[frame["record_id"]] = frame["status"]
+                    state["incident_status"][frame["record_id"]] = \
+                        frame["status"]
         for role in frame["roles"]:
             if frame.get("timestamp") is not None:
-                last_seen[role] = frame["timestamp"]
-        active_edges = [dict(edges[key]) for key in sorted(edges)]
-        frame["active_edges"] = active_edges
-        frame["state_summary"] = {
-            "events_so_far": events_so_far,
-            "alerts_so_far": alerts_so_far,
-            "open_incidents": sum(
-                1 for status in incident_status.values()
-                if status in ("open", "investigating")
-            ),
-            "affected_roles": sorted(affected),
-            "last_seen_by_role": dict(sorted(last_seen.items())),
-        }
+                state["last_seen"][role] = frame["timestamp"]
 
-    before = _empty_state()
+    # Before = state at the window start, from pre-window records.
+    for frame in pre_window:
+        apply(frame)
+    before = snapshot(since_at)
+    if pre_window:
+        notes.append(
+            f"{len(pre_window)} record(s) before the window start "
+            "are reflected in the before state, not shown as frames.")
+
+    for index, frame in enumerate(frames):
+        frame["index"] = index
+        apply(frame)
+        moment = _parse_time(frame.get("timestamp"))
+        summary = snapshot(moment)
+        frame["active_edges"] = summary.pop("active_edges")
+        frame["state_summary"] = summary
+
     if frames:
         after = dict(frames[-1]["state_summary"])
         after["active_edges"] = deepcopy(frames[-1]["active_edges"])
+    elif pre_window:
+        after = deepcopy(before)
+        notes.append("No stored records matched inside the window; "
+                     "the after state equals the before state.")
     else:
         after = _empty_state()
         notes.append("No stored records matched; the replay is empty. "
@@ -621,6 +724,7 @@ def build_replay(
         "incident_id": incident_id,
         "since": since,
         "until": until,
+        "active_edge_window_seconds": active_edge_window_seconds,
         "frames": [
             [f["timestamp"], f["kind"], f["record_id"]] for f in frames
         ],

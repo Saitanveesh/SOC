@@ -239,11 +239,18 @@ def reconstruct(
     since: str | None = None,
     until: str | None = None,
     twin: dict | None = None,
+    now: Any = None,
 ) -> dict:
     """Reconstruct an incident or exercise window from stored records."""
     if not isinstance(instance_id, str) or not instance_id.strip():
         raise ValueError("instance_id must be non-empty text")
     since_m, until_m = _parse_time(since), _parse_time(until)
+    moment = _parse_time(now) or datetime.now(timezone.utc)
+
+    def is_future(value) -> bool:
+        parsed = _parse_time(value)
+        return parsed is not None and parsed > moment
+
     if since is not None and since_m is None:
         raise ValueError("since must be an ISO 8601 timestamp")
     if until is not None and until_m is None:
@@ -273,8 +280,10 @@ def reconstruct(
             f"Incident {incident_id} was not found in the store; the "
             "reconstruction covers the window only.")
 
-    records.sort(key=lambda r: (str(r.get("timestamp") or ""),
-                                str(_record_id(r) or "")))
+    records.sort(key=lambda r: (
+        _parse_time(r.get("timestamp")) is None,
+        _parse_time(r.get("timestamp")) or moment,
+        str(_record_id(r) or "")))
     by_id = {_record_id(r): r for r in records if _record_id(r)}
     events = [r for r in records if r.get("kind") in
               ("endpoint_event", "network_event")]
@@ -305,9 +314,14 @@ def reconstruct(
             "severity": record.get("severity"),
             "source": record.get("source"),
             "user": record.get("user"),
-            "provenance": "observed",
-            "confidence": "high",
-            "basis": "stored record",
+            "provenance": ("unknown" if is_future(record.get("timestamp"))
+                           else "observed"),
+            "confidence": ("low" if is_future(record.get("timestamp"))
+                           else "high"),
+            "clock_skew": is_future(record.get("timestamp")),
+            "basis": ("future-dated stored record; clock skew, not "
+                      "observed" if is_future(record.get("timestamp"))
+                      else "stored record"),
         })
     for item in incidents:
         if incident_id is not None and item.get("incident_id") != incident_id:
@@ -352,7 +366,10 @@ def reconstruct(
             "provenance": "observed", "confidence": "high",
             "basis": "stored audit entry",
         })
-    timeline.sort(key=lambda e: (str(e.get("timestamp") or ""), str(e.get("id") or "")))
+    timeline.sort(key=lambda e: (
+        _parse_time(e.get("timestamp")) is None,
+        _parse_time(e.get("timestamp")) or moment,
+        str(e.get("id") or "")))
 
     # -- affected nodes ----------------------------------------------
     twin_by_role: dict[str, list[dict]] = {}
@@ -365,13 +382,19 @@ def reconstruct(
         for role in _roles_of(record):
             stats = role_stats.setdefault(role, {
                 "count": 0, "first_seen": None, "last_seen": None,
-                "sources": set(), "severities": set()})
+                "sources": set(), "severities": set(),
+                "future_count": 0})
             stats["count"] += 1
             stamp = record.get("timestamp")
-            if stamp:
-                if stats["first_seen"] is None or stamp < stats["first_seen"]:
+            stamp_at = _parse_time(stamp)
+            if stamp_at is not None and stamp_at > moment:
+                stats["future_count"] += 1
+            elif stamp_at is not None:
+                if stats["first_seen"] is None or stamp_at < _parse_time(
+                        stats["first_seen"]):
                     stats["first_seen"] = stamp
-                if stats["last_seen"] is None or stamp > stats["last_seen"]:
+                if stats["last_seen"] is None or stamp_at > _parse_time(
+                        stats["last_seen"]):
                     stats["last_seen"] = stamp
             if record.get("source"):
                 stats["sources"].add(str(record["source"]))
@@ -388,8 +411,13 @@ def reconstruct(
                       else role.replace("_", " ")),
             "asset_id": (twin_nodes[0].get("asset_id")
                          if len(twin_nodes) == 1 else None),
-            "provenance": "observed",
-            "confidence": "high" if len(twin_nodes) <= 1 else "medium",
+            "provenance": ("unknown" if stats["last_seen"] is None
+                           else "observed"),
+            "confidence": ("low" if stats["last_seen"] is None
+                           else "high" if len(twin_nodes) <= 1
+                           else "medium"),
+            "clock_skew": bool(stats["future_count"]),
+            "scope": "role",
             "event_count": stats["count"],
             "first_seen": stats["first_seen"],
             "last_seen": stats["last_seen"],
@@ -414,7 +442,8 @@ def reconstruct(
                 _clean_role(record.get("destination_role")))
         bucket = network_pairs.setdefault(pair, {
             "count": 0, "event_ids": [], "ports": set(),
-            "protocols": set(), "first_seen": None, "last_seen": None})
+            "protocols": set(), "first_seen": None, "last_seen": None,
+            "future_count": 0})
         bucket["count"] += 1
         if _record_id(record):
             bucket["event_ids"].append(_record_id(record))
@@ -423,20 +452,31 @@ def reconstruct(
         if record.get("protocol"):
             bucket["protocols"].add(str(record["protocol"]))
         stamp = record.get("timestamp")
-        if stamp:
-            if bucket["first_seen"] is None or stamp < bucket["first_seen"]:
+        stamp_at = _parse_time(stamp)
+        if stamp_at is not None and stamp_at > moment:
+            bucket["future_count"] += 1
+        elif stamp_at is not None:
+            if bucket["first_seen"] is None or stamp_at < _parse_time(
+                    bucket["first_seen"]):
                 bucket["first_seen"] = stamp
-            if bucket["last_seen"] is None or stamp > bucket["last_seen"]:
+            if bucket["last_seen"] is None or stamp_at > _parse_time(
+                    bucket["last_seen"]):
                 bucket["last_seen"] = stamp
     confirmed_pairs = set()
     for (source_role, dest_role), bucket in sorted(network_pairs.items()):
-        confirmed_pairs.add((source_role, dest_role))
+        future_only = bucket["last_seen"] is None and bucket["future_count"]
+        if not future_only:
+            confirmed_pairs.add((source_role, dest_role))
         edges.append({
             "id": f"role:{source_role}->role:{dest_role}",
             "source": f"role:{source_role}", "target": f"role:{dest_role}",
             "source_role": source_role, "target_role": dest_role,
-            "kind": "network", "provenance": "observed",
-            "confirmed": True, "inferred": False, "confidence": "high",
+            "kind": "network",
+            "provenance": "unknown" if future_only else "observed",
+            "confirmed": not future_only, "inferred": False,
+            "confidence": "low" if future_only else "high",
+            "clock_skew": bool(bucket["future_count"]),
+            "scope": "role",
             "basis": f"{bucket['count']} stored network event(s) name "
                      "both roles",
             "event_ids": bucket["event_ids"],
@@ -486,7 +526,7 @@ def reconstruct(
     # the same user on different roles. Aggregated by ordered role pair.
     endpoint = [r for r in events if r.get("kind") == "endpoint_event"
                 and _parse_time(r.get("timestamp")) is not None]
-    endpoint.sort(key=lambda r: str(r.get("timestamp")))
+    endpoint.sort(key=lambda r: _parse_time(r.get("timestamp")) or moment)
     inferred_pairs: dict[tuple[str, str], dict] = {}
     for index, first in enumerate(endpoint):
         first_role = _clean_role(first.get("role"))
@@ -683,7 +723,9 @@ def reconstruct(
             "Inferred relationships are labelled inferred and are "
             "never confirmed links.")
 
-    stamps = [r.get("timestamp") for r in records if r.get("timestamp")]
+    stamps = [r.get("timestamp") for r in records
+              if _parse_time(r.get("timestamp")) is not None]
+    stamps.sort(key=lambda v: _parse_time(v))
     summary = {
         "record_count": len(records),
         "event_count": len(events),
@@ -713,8 +755,8 @@ def reconstruct(
         "incident_id": incident_id,
         "window": {
             "since": since, "until": until,
-            "first_event_at": min(stamps) if stamps else None,
-            "last_event_at": max(stamps) if stamps else None,
+            "first_event_at": stamps[0] if stamps else None,
+            "last_event_at": stamps[-1] if stamps else None,
         },
         "timeline": timeline,
         "nodes": nodes,

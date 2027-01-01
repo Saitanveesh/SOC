@@ -98,6 +98,18 @@ def _now_text() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _assets_from(platform: Any, instance_id: str) -> list[dict]:
     if platform is None:
         return []
@@ -313,10 +325,15 @@ def build_topology(
         if isinstance(protocol, str) and protocol.strip():
             bucket["protocols"].add(protocol.strip())
         timestamp = record.get("timestamp")
-        if isinstance(timestamp, str) and timestamp:
-            if bucket["first_seen"] is None or timestamp < bucket["first_seen"]:
+        moment = _parse_time(timestamp)
+        if moment is not None:
+            # Compare parsed instants, not text: the same moment in
+            # different UTC offsets must order correctly.
+            if bucket["first_seen"] is None or moment < _parse_time(
+                    bucket["first_seen"]):
                 bucket["first_seen"] = timestamp
-            if bucket["last_seen"] is None or timestamp > bucket["last_seen"]:
+            if bucket["last_seen"] is None or moment > _parse_time(
+                    bucket["last_seen"]):
                 bucket["last_seen"] = timestamp
 
     for source_role, dest_role in sorted(observed):
@@ -395,28 +412,60 @@ def build_topology(
                 "first_seen": None,
                 "last_seen": None,
                 "via": None,
+                "scope": ("role" if "role" in (source["kind"],
+                                                target["kind"])
+                          else "asset"),
             }
         return edges[key]
 
+    def configured_endpoint(role: str) -> str | None:
+        """One endpoint for a configured path.
+
+        Configured paths are role/segment-level design intent, so
+        several assets sharing a role get ONE role-level edge, never
+        the asset cross-product (which grows quadratically and
+        claims a path to every individual asset).
+        """
+        ids = endpoints_for_role(role)
+        if not ids:
+            return None
+        if len(ids) == 1:
+            return ids[0]
+        return add_node(
+            {
+                "id": f"role:{role}",
+                "label": f"{role.replace('_', ' ')} (role)",
+                "kind": "role",
+                "role": role,
+                "segment": segment_for_role(role),
+                "status": "unknown",
+                "address": "",
+                "host": "",
+                "operating_system": "unknown",
+                "source": "configured_role",
+                "observed": False,
+            }
+        )["id"]
+
     for source_role, target_role, label in CONFIGURED_PATHS:
-        for source_id in endpoints_for_role(source_role):
-            for target_id in endpoints_for_role(target_role):
-                if source_id == target_id:
-                    continue
-                edge = edge_for(source_id, target_id)
-                edge["configured"] = True
-                if not edge["label"]:
-                    edge["label"] = label
-                # Cross-segment configured paths pass the boundary
-                # when a firewall node exists.
-                if (
-                    firewall_id
-                    and nodes[source_id]["segment"]
-                    != nodes[target_id]["segment"]
-                    and source_id != firewall_id
-                    and target_id != firewall_id
-                ):
-                    edge["via"] = firewall_id
+        source_id = configured_endpoint(source_role)
+        target_id = configured_endpoint(target_role)
+        if source_id is None or target_id is None or source_id == target_id:
+            continue
+        edge = edge_for(source_id, target_id)
+        edge["configured"] = True
+        if not edge["label"]:
+            edge["label"] = label
+        # Cross-segment configured paths pass the boundary
+        # when a firewall node exists.
+        if (
+            firewall_id
+            and nodes[source_id]["segment"]
+            != nodes[target_id]["segment"]
+            and source_id != firewall_id
+            and target_id != firewall_id
+        ):
+            edge["via"] = firewall_id
 
     for (source_role, dest_role), bucket in sorted(observed.items()):
         source_ids = endpoints_for_role(source_role)
@@ -473,8 +522,10 @@ def build_topology(
             if value is None:
                 continue
             current = edge[field]
+            value_at, current_at = _parse_time(value), _parse_time(current)
             if current is None or (
-                value < current if field == "first_seen" else value > current
+                value_at < current_at if field == "first_seen"
+                else value_at > current_at
             ):
                 edge[field] = value
         nodes[source_ids[0]]["observed"] = True

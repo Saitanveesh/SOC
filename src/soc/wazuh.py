@@ -311,7 +311,14 @@ class WazuhClient:
         return self._request("GET", "/manager/info")
 
     def health(self) -> dict:
-        """Reachability summary; never raises."""
+        """Reachability summary; never raises.
+
+        ``healthy`` requires evidence: every reported daemon
+        running AND at least one active agent with none
+        disconnected/never-connected. Reachable-but-unproven is
+        ``degraded`` (or ``unknown`` when the manager returned no
+        usable daemon/agent evidence at all), never healthy.
+        """
         try:
             status = self.manager_status()
         except Exception as exc:
@@ -323,22 +330,61 @@ class WazuhClient:
                 "connected": False,
                 "base_url": self.base_url,
             }
-        daemons = ""
-        if isinstance(status, dict) and status:
-            running = sum(
-                1 for value in status.values()
-                if str(value).lower() == "running"
-            )
-            daemons = f" {running} of {len(status)} daemons running."
+        daemons = status if isinstance(status, dict) else {}
+        running = sum(
+            1 for value in daemons.values()
+            if str(value).lower() == "running"
+        )
+        agents = None
+        agent_error = ""
+        try:
+            agents = self.agent_health()
+        except Exception as exc:
+            agent_error = sanitize_secret_text(exc, self._secrets())
+        reasons = []
+        if not daemons:
+            reasons.append("manager returned no daemon status evidence")
+        elif running < len(daemons):
+            reasons.append(
+                f"only {running} of {len(daemons)} daemons running")
+        if agents is None:
+            reasons.append(
+                "agent evidence unavailable"
+                + (f": {agent_error}" if agent_error else ""))
+        elif not agents["total"]:
+            reasons.append("no agents are registered with the manager")
+        else:
+            if not agents["active"]:
+                reasons.append("no agent is active")
+            bad = agents["disconnected"] + agents["never_connected"]
+            if bad:
+                reasons.append(
+                    f"{bad} agent(s) disconnected or never connected")
+            if agents["pending"]:
+                reasons.append(f"{agents['pending']} agent(s) pending")
+        if not reasons:
+            health_status = "healthy"
+        elif not daemons and agents is None:
+            health_status = "unknown"
+        else:
+            health_status = "degraded"
+        detail = (
+            "Connected to the Wazuh manager at "
+            f"https://{self.host}:{self.port}. "
+            + (f"{running} of {len(daemons)} daemons running. "
+               if daemons else "")
+            + (f"{agents['active']} of {agents['total']} agents active. "
+               if agents else "")
+            + ("; ".join(reasons) if reasons else "All checks passed.")
+        )
         return {
             "name": self.name,
-            "status": "healthy",
-            "detail": (
-                "Connected to the Wazuh manager at "
-                f"https://{self.host}:{self.port}." + daemons
-            ),
+            "status": health_status,
+            "detail": detail,
             "mock": False,
             "connected": True,
             "base_url": self.base_url,
-            "manager_status": status if isinstance(status, dict) else None,
+            "manager_status": daemons or None,
+            "agents": agents,
+            "healthy_reasons": reasons,
         }

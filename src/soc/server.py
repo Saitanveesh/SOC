@@ -900,7 +900,13 @@ class SOCApplication:
             self.web_dir = Path(os.environ["SOC_WEB_DIR"])
         else:
             self.web_dir = _REPO_ROOT / "web"
-        self._lock = threading.Lock()
+        # No global dispatch lock: platform/store/twin stores hold
+        # their own locks, so a slow request (research evaluation,
+        # twin build) must not block login or health. Only the
+        # in-memory login-throttle map and twin cache need guards.
+        self._login_lock = threading.Lock()
+        self._twin_cache: dict = {}
+        self._twin_cache_lock = threading.Lock()
         self._routes = self._build_routes()
 
     # -- plumbing ---------------------------------------------------
@@ -913,17 +919,16 @@ class SOCApplication:
         body: bytes | str | None = None,
     ) -> tuple[int, dict, bytes]:
         """Dispatch one request; returns (status, headers, body)."""
-        with self._lock:
-            try:
-                return self._dispatch(method.upper(), path, headers or {}, body)
-            except ApiError as exc:
-                return self._json(exc.status, {"error": exc.message})
-            except PermissionError as exc:
-                return self._json(403, {"error": str(exc) or "forbidden"})
-            except ValueError as exc:
-                return self._json(400, {"error": str(exc)})
-            except Exception:  # never leak internals to the client
-                return self._json(500, {"error": "internal server error"})
+        try:
+            return self._dispatch(method.upper(), path, headers or {}, body)
+        except ApiError as exc:
+            return self._json(exc.status, {"error": exc.message})
+        except PermissionError as exc:
+            return self._json(403, {"error": str(exc) or "forbidden"})
+        except ValueError as exc:
+            return self._json(400, {"error": str(exc)})
+        except Exception:  # never leak internals to the client
+            return self._json(500, {"error": "internal server error"})
 
     @staticmethod
     def _json(status: int, payload: Any, extra_headers: dict | None = None):
@@ -1410,10 +1415,19 @@ class SOCApplication:
                 ctx.params["id"], actor=ctx.actor,
                 note=str(ctx.body.get("note") or ""),
                 actor_role=ctx.user.get("role", ""),
-                # Approver is the signed-in caller, never a name
-                # typed into the request body (forgery fix).
-                approved_by=ctx.actor,
-                approved_by_role=ctx.user.get("role", "")))
+                # Approval is recorded beforehand by a different
+                # signed-in approver (approve endpoint), never a
+                # name typed into the request body (forgery fix).
+                approved_by="",
+                approved_by_role=""))
+        return 200, run, None
+
+    def _soar_approve(self, ctx: _Context):
+        run = self._mutate(
+            ctx, "soar_approve", ctx.params["id"],
+            lambda: self.domain.soar.approve_step(
+                ctx.params["id"], approver=ctx.actor,
+                approver_role=ctx.user.get("role", "")))
         return 200, run, None
 
     def _soar_cancel(self, ctx: _Context):
@@ -1453,16 +1467,41 @@ class SOCApplication:
         if not 60 <= stale_seconds <= 86400:
             raise ApiError(
                 400, "stale_after_seconds must be from 60 to 86400")
+        adapter_health = self._adapter_health()
+        # Cache per data watermark: rebuild only when stored records
+        # or assets change, not on every posture/adaptive request.
+        try:
+            watermark = self.domain.store.max_rowid()
+        except Exception:
+            watermark = None
+        try:
+            asset_count = len(self.domain.platform.list_assets())
+        except Exception:
+            asset_count = None
+        cache_key = (
+            query.get("instance_id") or "PTI-01",
+            query.get("exercise_id") or None,
+            stale_seconds, watermark, asset_count,
+            json.dumps(adapter_health, sort_keys=True, default=str),
+        )
+        with self._twin_cache_lock:
+            cached = self._twin_cache.get(cache_key)
+        if cached is not None:
+            return json.loads(json.dumps(cached))
         state = build_twin(
             self.domain.platform, self.domain.store,
             instance_id=query.get("instance_id") or "PTI-01",
             exercise_id=query.get("exercise_id") or None,
             config=self._lab_config_dict(),
             stale_after_seconds=stale_seconds,
-            adapter_health=self._adapter_health())
+            adapter_health=adapter_health)
         state["mode"] = self.mode
         state["demo_data"] = (
             self._demo_data() if not self.laboratory else False)
+        with self._twin_cache_lock:
+            if len(self._twin_cache) > 32:
+                self._twin_cache.clear()
+            self._twin_cache[cache_key] = json.loads(json.dumps(state))
         return state
 
     def _twin(self, ctx: _Context):
@@ -1492,6 +1531,101 @@ class SOCApplication:
         if not a_id or not b_id:
             raise ApiError(400, "query parameters a and b are required")
         return 200, self.domain.twin_store.diff_snapshots(a_id, b_id), None
+
+    # -- enterprise twin: entities, graph, exposure, what-if ------
+    # Read/simulation only. Nothing here modifies infrastructure;
+    # what-if output is labelled prediction, never verified fact.
+
+    def _entity_store(self):
+        from .twin_entities import EntityStore, load_entities_from_assets
+
+        store = EntityStore(self.db_path)
+        try:
+            assets = self.domain.platform.list_assets()
+        except Exception:
+            assets = []
+        load_entities_from_assets(
+            store, assets, self._lab_config_dict())
+        return store
+
+    def _twin_entities(self, ctx: _Context):
+        store = self._entity_store()
+        try:
+            state = store.state()
+            state["mode"] = self.mode
+            return 200, state, None
+        finally:
+            store.close()
+
+    def _twin_graph(self, ctx: _Context):
+        from .knowledge_graph import KnowledgeGraph
+
+        store = self._entity_store()
+        try:
+            graph = KnowledgeGraph(store)
+            node = ctx.query.get("node") or ""
+            if node:
+                depth = min(max(int(ctx.query.get("depth") or 1), 1), 4)
+                result = graph.neighbours(node, depth=depth, limit=200)
+            else:
+                result = graph.summary()
+                state = store.state()
+                result["entities"] = state["entities"][:500]
+                result["relationships"] = state["relationships"][:1000]
+                result["truncated"] = (
+                    len(state["entities"]) > 500
+                    or len(state["relationships"]) > 1000)
+            result["mode"] = self.mode
+            return 200, result, None
+        finally:
+            store.close()
+
+    def _twin_exposure(self, ctx: _Context):
+        from .exposure import analyze_exposure
+
+        store = self._entity_store()
+        try:
+            state = store.state()
+            result = analyze_exposure(
+                state["entities"], state["relationships"])
+            result["mode"] = self.mode
+            return 200, result, None
+        finally:
+            store.close()
+
+    def _twin_whatif(self, ctx: _Context):
+        from .whatif import simulate
+
+        changes = ctx.body.get("changes")
+        if not isinstance(changes, list) or not changes:
+            raise ApiError(
+                400, "changes must be a non-empty list of change objects")
+        if len(changes) > 50:
+            raise ApiError(400, "at most 50 changes per simulation")
+        store = self._entity_store()
+        try:
+            state = store.state()
+            result = simulate(state, changes)
+            result.pop("simulated_state", None)
+            result["mode"] = self.mode
+            return 200, result, None
+        finally:
+            store.close()
+
+    def _twin_sync_status(self, ctx: _Context):
+        from .twin_sync import SyncEngine
+
+        store = self._entity_store()
+        try:
+            engine = SyncEngine(store)
+            result = {
+                "cursor": engine.cursor(),
+                "reconciliation": engine.reconcile(),
+                "mode": self.mode,
+            }
+            return 200, result, None
+        finally:
+            store.close()
 
     def _reconstruction(self, ctx: _Context):
         from .reconstruction import reconstruct, reconstruction_markdown
@@ -2478,6 +2612,11 @@ class SOCApplication:
             self._twin_snapshot_save)
         add("GET", r"/api/twin/snapshots", "viewer", self._twin_snapshots)
         add("GET", r"/api/twin/snapshots/diff", "viewer", self._twin_diff)
+        add("GET", r"/api/twin/entities", "viewer", self._twin_entities)
+        add("GET", r"/api/twin/graph", "viewer", self._twin_graph)
+        add("GET", r"/api/twin/exposure", "viewer", self._twin_exposure)
+        add("POST", r"/api/twin/whatif", "analyst", self._twin_whatif)
+        add("GET", r"/api/twin/sync", "viewer", self._twin_sync_status)
         add("GET", r"/api/reconstruction", "viewer", self._reconstruction)
         add("GET", r"/api/coverage", "viewer", self._coverage)
         add("POST", r"/api/coverage/compare", "analyst",
@@ -2565,6 +2704,8 @@ class SOCApplication:
         add("POST", r"/api/soar/runs", "analyst", self._soar_start)
         add("POST", r"/api/soar/runs/(?P<id>[^/]+)/advance", "analyst",
             self._soar_advance)
+        add("POST", r"/api/soar/runs/(?P<id>[^/]+)/approve", "analyst",
+            self._soar_approve)
         add("POST", r"/api/soar/runs/(?P<id>[^/]+)/cancel", "analyst",
             self._soar_cancel)
         # AI evaluation (full)
@@ -2613,6 +2754,10 @@ class SOCApplication:
     # -- auth / overview / health ------------------------------------
 
     def _login(self, ctx: _Context):
+        with self._login_lock:
+            return self._login_locked(ctx)
+
+    def _login_locked(self, ctx: _Context):
         username = ctx.body.get("username", "")
         now = time.monotonic()
         failures = [

@@ -36,7 +36,8 @@ API_ROUTES = [
     "/api/topology", "/api/soar/playbooks", "/api/soar/runs",
     "/api/faculty/students", "/api/faculty/assignments",
     "/api/faculty/report", "/api/ai/evaluate-full",
-    "/api/twin", "/api/twin/snapshots", "/api/reconstruction",
+    "/api/twin", "/api/twin/snapshots", "/api/twin/whatif",
+    "/api/reconstruction",
     "/api/coverage", "/api/detection/validate",
     "/api/detection/validation-runs", "/api/posture",
     "/api/adaptive/recommendations", "/api/replay",
@@ -138,6 +139,195 @@ class FrontendFilesTest(unittest.TestCase):
     def test_honest_empty_states(self):
         self.assertGreaterEqual(self.js.count("No "), 10)
         self.assertIn("empty", self.css)
+
+
+class ShellAndLayoutTokenTest(unittest.TestCase):
+    """Enterprise shell + docs/ui-standards.md layout tokens."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (WEB / "index.html").read_text(encoding="utf-8")
+        cls.js = (WEB / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB / "styles.css").read_text(encoding="utf-8")
+
+    def test_app_shell_regions(self):
+        for marker in ('class="command-bar"', 'id="page-title"',
+                       'id="mode-badge"', 'id="health-badge"',
+                       'id="refresh-btn"', 'id="user-box"',
+                       'id="logout-btn"', 'id="global-search"',
+                       'id="main-nav"', 'id="content"',
+                       'id="inspector"', 'id="inspector-title"',
+                       'id="inspector-body"', 'id="inspector-close"',
+                       'id="status-bar"', 'id="status-mode"',
+                       'id="status-health"', 'id="status-freshness"',
+                       'id="status-connection"'):
+            self.assertIn(marker, self.html, marker)
+
+    def test_grouped_collapsible_navigation(self):
+        groups = re.findall(r'data-nav-group="([a-z-]+)"', self.html)
+        self.assertEqual(groups, [
+            "operations", "infrastructure", "security-monitoring",
+            "investigations", "digital-twin", "validation",
+            "automation", "training", "administration"])
+        for title in ("Operations", "Infrastructure",
+                      "Security Monitoring", "Investigations",
+                      "Digital Twin", "Validation", "Automation",
+                      "Training", "Administration"):
+            self.assertIn(title, self.html)
+        self.assertIn('aria-expanded="true"', self.html)
+        self.assertIn("data-nav-items=", self.html)
+        self.assertIn("data-nav-group", self.js)  # toggle handler
+
+    def test_design_tokens(self):
+        self.assertIn(":root", self.css)
+        for token in ("--charcoal", "--graphite", "--grey",
+                      "--critical", "--warning", "--verified",
+                      "--unknown", "--border", "--radius"):
+            self.assertIn(token, self.css, token)
+        # Body 13px, tables 13px, page title within 20-24px.
+        self.assertRegex(self.css, r"body \{[^}]*font-size:\s*13px")
+        self.assertRegex(self.css, r"table \{[^}]*font-size:\s*13px")
+        title = re.search(r"h1 \{ font-size: (\d+)px", self.css)
+        self.assertIsNotNone(title)
+        self.assertTrue(20 <= int(title.group(1)) <= 24)
+        # Monospace technical text, system font stack, offline.
+        self.assertIn("Consolas", self.css)
+        self.assertIn("-apple-system", self.css)
+        # Rectangular controls: no radius above 3px anywhere.
+        for radius in re.findall(r"border-radius:\s*(\d+)px", self.css):
+            self.assertLessEqual(int(radius), 3)
+        self.assertNotRegex(self.js, r'rx="([4-9]|\d\d+)"')
+
+    def test_no_decorative_css_or_emoji(self):
+        css = self.css.lower()
+        for banned in ("gradient", "box-shadow", "text-shadow",
+                       "backdrop-filter", "@keyframes", "animation",
+                       "glow", "neon"):
+            self.assertNotIn(banned, css, banned)
+        combined = self.html + self.js + self.css
+        emoji = re.findall(
+            "[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]", combined)
+        self.assertEqual(emoji, [])
+        # No purple/blue decorative palette left in web files.
+        for hexcode in ("#7d3c98", "#4d9de0", "#14509e", "#2e6da4",
+                        "#c9b8e4", "#f0eaf8"):
+            self.assertNotIn(hexcode, combined.lower(), hexcode)
+
+    def test_responsive_breakpoints_and_table_scroll(self):
+        for width in ("2200px", "1500px", "1100px", "760px"):
+            self.assertIn(width, self.css, width)
+        self.assertRegex(self.css,
+                         r"\.table-wrap \{ overflow-x: auto")
+        self.assertIn("min-width: 0", self.css)  # no horizontal overlap
+
+    def test_keyboard_and_states(self):
+        self.assertIn('e.key === "/"', self.js)       # search focus
+        self.assertIn('e.key === "Escape"', self.js)  # close inspector
+        self.assertIn("closeInspector", self.js)
+        self.assertIn(":focus-visible", self.css)
+        for kind in ("loading", "empty", "disconnected", "stale",
+                     "permission"):
+            self.assertIn(".state-" + kind, self.css, kind)
+            self.assertIn('"' + kind + '"', self.js, kind)
+        self.assertIn("disabled title=", self.js)  # disabled + reason
+
+    def test_in_memory_context_no_web_storage(self):
+        self.assertIn("const appState = {", self.js)
+        self.assertIn("selectedAssetId", self.js)
+        self.assertNotIn("localStorage", self.js)
+        self.assertNotIn("sessionStorage", self.js)
+
+
+class DenseTableHelperTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (WEB / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB / "styles.css").read_text(encoding="utf-8")
+
+    def test_generic_helper_features(self):
+        for marker in ("function table(", "function denseTableInner(",
+                       "function mountTable(", "function mountTables(",
+                       "function filterRows(", "function sortRows(",
+                       "function paginateRows(",
+                       "data-dt-search", "data-dt-sort",
+                       "data-dt-prev", "data-dt-next",
+                       "data-dt-pagesize", "data-dt-expand",
+                       "data-dt-from", "data-dt-to",
+                       "aria-sort", "inspectRecord"):
+            self.assertIn(marker, self.js, marker)
+        for cls in (".dense-toolbar", ".dense-pagination",
+                    ".detail-row", ".selected-row"):
+            self.assertIn(cls, self.css, cls)
+
+    def test_helper_applied_to_major_list_pages(self):
+        for table_id in ("events-table", "alerts-table",
+                         "assets-table", "incidents-table",
+                         "validation-campaigns", "validation-controls",
+                         "validation-gaps", "faculty-students",
+                         "faculty-assignments"):
+            self.assertIn('id: "' + table_id + '"', self.js, table_id)
+        # Time-range filters on the time-based lists.
+        self.assertGreaterEqual(self.js.count('timeField: "timestamp"'), 2)
+        self.assertIn('timeField: "created_at"', self.js)
+
+
+class TwinWorkspaceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (WEB / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB / "styles.css").read_text(encoding="utf-8")
+
+    def test_workspace_regions_and_toolbar(self):
+        for marker in ('id="twin-workspace"', 'id="twin-toolbar"',
+                       'id="twin-search"', 'data-twin-view="physical"',
+                       'data-twin-view="logical"', 'id="twin-group"',
+                       'id="twin-snapshot-select"',
+                       'id="twin-sync-status"',
+                       'id="twin-left-panel"', 'id="twin-hierarchy"',
+                       'id="twin-provenance-filters"',
+                       'id="twin-type-filter"',
+                       'id="twin-canvas-wrap"', 'id="twin-legend"',
+                       'id="twin-timeline"', 'id="twin-left-toggle"',
+                       'id="twin-timeline-toggle"',
+                       'data-twin-zoom="in"', 'data-twin-zoom="out"',
+                       'data-twin-zoom="reset"'):
+            self.assertIn(marker, self.js, marker)
+
+    def test_graph_interactions_and_symbols(self):
+        for marker in ("function renderTwinGraph(",
+                       "function twinLayout(",
+                       "function nodeSymbol(",
+                       "function twinNodeType(",
+                       "function selectTwinNode(",
+                       '"wheel"', "pointerdown", "pointermove",
+                       "search-hit", "dimmed"):
+            self.assertIn(marker, self.js, marker)
+        for node_type in ("server", "endpoint", "vm", "switch",
+                          "firewall", "segment", "agent", "service"):
+            self.assertIn(node_type + ":", self.js, node_type)
+        # Deterministic layout, large-graph guard at 500 nodes.
+        self.assertNotIn("Math.random", self.js)
+        self.assertIn("TWIN_NODE_CAP = 500", self.js)
+        self.assertIn("Large graph guard", self.js)
+
+    def test_edge_styles_and_legend(self):
+        for cls in ("edge-observed", "edge-configured",
+                    "edge-inferred", "edge-stale", "edge-incident"):
+            self.assertIn("." + cls, self.css, cls)
+            self.assertIn(cls, self.js, cls)
+        self.assertIn("stroke-dasharray", self.css)
+
+    def test_whatif_prediction_ui(self):
+        for marker in ('id="twin-whatif-form"',
+                       'id="twin-whatif-action"',
+                       'id="twin-whatif-target"',
+                       'id="twin-whatif-add"',
+                       'id="twin-whatif-run"',
+                       '"/api/twin/whatif"',
+                       "{ changes: changes }",
+                       "Prediction", "not observed state",
+                       "What-if prediction unavailable"):
+            self.assertIn(marker, self.js, marker)
 
 
 if __name__ == "__main__":

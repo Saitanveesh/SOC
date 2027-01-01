@@ -22,75 +22,109 @@
 </div>
 
 <div id="app-view" class="layout" hidden>
-  <aside class="sidebar">
+  <header class="command-bar">
     <div class="brand">SOC Platform<span>Training range console</span></div>
-    <nav id="main-nav" aria-label="Main">
-      <div class="nav-group">Operations</div>
-      <a href="#overview" data-page="overview">Overview</a>
-      <a href="#assets" data-page="assets">Assets</a>
-      <a href="#vms" data-page="vms">Virtual Machines</a>
-      <a href="#network" data-page="network">Network</a>
-      <a href="#events" data-page="events">Events</a>
-      <a href="#alerts" data-page="alerts">Alerts</a>
-      <a href="#incidents" data-page="incidents">Incidents</a>
-      <div class="nav-group">Infrastructure</div>
-      <a href="#sandbox" data-page="sandbox">Sandbox</a>
-      <a href="#topology" data-page="topology">Topology</a>
-      <a href="#health" data-page="health">System Health</a>
-      <div class="nav-group">Security Monitoring</div>
-      <a href="#detection" data-page="detection">Detection</a>
-      <a href="#intel" data-page="intel">Threat Intel</a>
-      <a href="#coverage" data-page="coverage">Coverage</a>
-      <div class="nav-group">Investigations</div>
-      <a href="#forensics" data-page="forensics">Forensics</a>
-      <a href="#reconstruction" data-page="reconstruction">Reconstruction</a>
-      <a href="#replay" data-page="replay">Replay</a>
-      <a href="#reports" data-page="reports">Reports</a>
-      <div class="nav-group">Digital Twin</div>
-      <a href="#twin" data-page="twin">Digital Twin</a>
-      <a href="#posture" data-page="posture">Posture</a>
-      <div class="nav-group">Validation</div>
-      <a href="#validation" data-page="validation">Validation</a>
-      <div class="nav-group">Automation</div>
-      <a href="#automation" data-page="automation">Automation</a>
-      <a href="#soar" data-page="soar">SOAR</a>
-      <a href="#adaptive" data-page="adaptive">Adaptive Defense</a>
-      <a href="#ai" data-page="ai">AI Analysis</a>
-      <div class="nav-group">Training</div>
-      <a href="#exercises" data-page="exercises">Exercises</a>
-      <a href="#faculty" data-page="faculty">Faculty</a>
-      <div class="nav-group">Administration</div>
-      <a href="#settings" data-page="settings">Settings</a>
-    </nav>
-    <div class="sidebar-foot">
-      <div id="user-box"></div>
-      <button id="logout-btn" class="btn ghost" type="button">Sign out</button>
+    <h1 id="page-title">Overview</h1>
+    <label class="global-search">Search pages
+      <input id="global-search" type="search" placeholder="Filter navigation ( / )"
+        aria-label="Filter navigation pages">
+    </label>
+    <div class="topbar-right">
+      <span id="mode-badge" class="badge">Mode: checking…</span>
+      <span id="mock-badge" class="badge warn" hidden>Mock services — not connected</span>
+      <span id="health-badge" class="badge">Checking…</span>
+      <button id="refresh-btn" class="btn" type="button">Refresh</button>
+      <span id="user-box" class="user-box"></span>
+      <button id="logout-btn" class="btn" type="button">Sign out</button>
     </div>
-  </aside>
-  <div class="main">
-    <header class="topbar">
-      <h1 id="page-title">Overview</h1>
-      <div class="topbar-right">
-        <span id="mode-badge" class="badge">Mode: checking…</span>
-        <span id="mock-badge" class="badge warn" hidden>Mock services — not connected</span>
-        <span id="health-badge" class="badge">Checking…</span>
-        <button id="refresh-btn" class="btn" type="button">Refresh</button>
-      </div>
-    </header>
-    <div id="lab-banner" class="demo-banner lab-banner" hidden>
-      LABORATORY MODE — real infrastructure only. Unavailable tools show as down; demo and synthetic data are refused.
-    </div>
-    <div id="demo-banner" class="demo-banner" hidden>
-      Demo data: this console is showing synthetic / demo records for training and evaluation.
-      They are not real lab evidence.
-    </div>
-    <div id="flash" class="flash" role="status" hidden></div>
-    <main id="content" class="content"></main>
-    <footer class="foot muted small">
-      SOC training platform · offline · role names only · laboratory mode never substitutes mocks or synthetic data ·
-      synthetic data is labelled · faculty approval required for live exercises
-    </footer>
+  </header>
+  <div id="lab-banner" class="demo-banner lab-banner" hidden>
+    LABORATORY MODE — real infrastructure only. Unavailable tools show as down; demo and synthetic data are refused.
   </div>
+  <div id="demo-banner" class="demo-banner" hidden>
+    Demo data: this console is showing synthetic / demo records for training and evaluation.
+    They are not real lab evidence.
+  </div>
+  <div class="workspace">
+    <aside class="sidebar">
+      <nav id="main-nav" aria-label="Main">
+        <button type="button" class="nav-group" data-nav-group="operations" aria-expanded="true">Operations</button>
+        <div class="nav-group-items" data-nav-items="operations">
+          <a href="#overview" data-page="overview">Overview</a>
+          <a href="#assets" data-page="assets">Assets</a>
+          <a href="#vms" data-page="vms">Virtual Machines</a>
+          <a href="#network" data-page="network">Network</a>
+          <a href="#events" data-page="events">Events</a>
+          <a href="#alerts" data-page="alerts">Alerts</a>
+          <a href="#incidents" data-page="incidents">Incidents</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="infrastructure" aria-expanded="true">Infrastructure</button>
+        <div class="nav-group-items" data-nav-items="infrastructure">
+          <a href="#sandbox" data-page="sandbox">Sandbox</a>
+          <a href="#topology" data-page="topology">Topology</a>
+          <a href="#health" data-page="health">System Health</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="security-monitoring" aria-expanded="true">Security Monitoring</button>
+        <div class="nav-group-items" data-nav-items="security-monitoring">
+          <a href="#detection" data-page="detection">Detection</a>
+          <a href="#intel" data-page="intel">Threat Intel</a>
+          <a href="#coverage" data-page="coverage">Coverage</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="investigations" aria-expanded="true">Investigations</button>
+        <div class="nav-group-items" data-nav-items="investigations">
+          <a href="#forensics" data-page="forensics">Forensics</a>
+          <a href="#reconstruction" data-page="reconstruction">Reconstruction</a>
+          <a href="#replay" data-page="replay">Replay</a>
+          <a href="#reports" data-page="reports">Reports</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="digital-twin" aria-expanded="true">Digital Twin</button>
+        <div class="nav-group-items" data-nav-items="digital-twin">
+          <a href="#twin" data-page="twin">Digital Twin</a>
+          <a href="#posture" data-page="posture">Posture</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="validation" aria-expanded="true">Validation</button>
+        <div class="nav-group-items" data-nav-items="validation">
+          <a href="#validation" data-page="validation">Validation</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="automation" aria-expanded="true">Automation</button>
+        <div class="nav-group-items" data-nav-items="automation">
+          <a href="#automation" data-page="automation">Automation</a>
+          <a href="#soar" data-page="soar">SOAR</a>
+          <a href="#adaptive" data-page="adaptive">Adaptive Defense</a>
+          <a href="#ai" data-page="ai">AI Analysis</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="training" aria-expanded="true">Training</button>
+        <div class="nav-group-items" data-nav-items="training">
+          <a href="#exercises" data-page="exercises">Exercises</a>
+          <a href="#faculty" data-page="faculty">Faculty</a>
+        </div>
+        <button type="button" class="nav-group" data-nav-group="administration" aria-expanded="true">Administration</button>
+        <div class="nav-group-items" data-nav-items="administration">
+          <a href="#settings" data-page="settings">Settings</a>
+        </div>
+      </nav>
+    </aside>
+    <div class="main">
+      <div id="flash" class="flash" role="status" hidden></div>
+      <main id="content" class="content" tabindex="-1"></main>
+    </div>
+    <aside id="inspector" class="inspector" aria-label="Inspection panel" hidden>
+      <div class="inspector-head">
+        <h2 id="inspector-title">Inspector</h2>
+        <button id="inspector-close" class="btn small" type="button"
+          aria-label="Close inspection panel">Close</button>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </div>
+  <footer id="status-bar" class="status-bar" aria-label="Status bar">
+    <span id="status-mode">Mode: unknown</span>
+    <span id="status-health">Health: unknown</span>
+    <span id="status-freshness">Freshness: not refreshed yet</span>
+    <span id="status-connection">Connection: unknown</span>
+    <span class="status-note">Offline · role names only · synthetic data is labelled ·
+      faculty approval required for live exercises</span>
+  </footer>
 </div>
 <script src="app.js"></script>
 </body>

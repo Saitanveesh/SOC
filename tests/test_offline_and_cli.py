@@ -88,14 +88,17 @@ class OfflineCompatibilityTests(unittest.TestCase):
         for endpoint in (
             "http://8.8.8.8:11434/analyse",
             "http://example.com/analyse",
-            "https://127.0.0.1/analyse",
+            # Audit fix: plain HTTP off loopback is refused;
+            # HTTPS on loopback/private is the secure path.
+            "http://192.168.1.50:11434/analyse",
         ):
             with self.assertRaises(ValueError, msg=endpoint):
                 LocalHTTPModelClient(endpoint)
         # Loopback and private lab addresses are accepted.
         LocalHTTPModelClient("http://127.0.0.1:11434/analyse")
         LocalHTTPModelClient("http://localhost:11434/analyse")
-        LocalHTTPModelClient("http://192.168.1.50:11434/analyse")
+        LocalHTTPModelClient("https://127.0.0.1/analyse")
+        LocalHTTPModelClient("https://192.168.1.50:11434/analyse")
 
     def test_server_default_host_is_loopback(self):
         import inspect

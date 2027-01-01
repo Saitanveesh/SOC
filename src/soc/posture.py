@@ -68,20 +68,38 @@ def _round(value: float | None) -> float | None:
     return None if value is None else round(float(value), 1)
 
 
+_PROVENANCE_RANK = {"unknown": 0, "inferred": 1, "configured": 2,
+                    "stale": 3, "observed": 4}
+
+
+def _source_provenance(values) -> str:
+    """Weakest provenance among the actual data sources used.
+
+    Provenance describes where the evidence came from; it is never
+    derived from the confidence number. A component built from a mix
+    of observed and configured inputs is only as well provenanced as
+    its weakest input.
+    """
+    labels = [v for v in values if v in _PROVENANCE_RANK]
+    if not labels:
+        return "unknown"
+    return min(labels, key=lambda v: _PROVENANCE_RANK[v])
+
+
 def _component(name: str, score: float | None, confidence: float,
-               evidence: list[str], unknown_reason: str | None = None) -> dict:
+               evidence: list[str], unknown_reason: str | None = None,
+               provenance: str = "unknown") -> dict:
+    if provenance not in _PROVENANCE_RANK:
+        provenance = "unknown"
     return {
         "weight": WEIGHTS[name],
         "score": _round(max(0.0, min(100.0, score))) if score is not None else None,
         "confidence": _round(max(0.0, min(100.0, confidence))),
         "evidence": evidence,
         "unknown_reason": unknown_reason,
-        "provenance": (
-            "unknown" if score is None
-            else "observed" if confidence >= 70
-            else "inferred" if confidence >= 40
-            else "unknown"
-        ),
+        # Source-derived only: high confidence in a caller-supplied
+        # or configured value never upgrades it to "observed".
+        "provenance": "unknown" if score is None else provenance,
     }
 
 
@@ -148,8 +166,16 @@ def _checks_component(name: str, value: Any, label: str) -> dict:
             return _component(name, None, 0, [],
                               f"no readable {label} results were supplied")
         confidence = 90.0 if len(scores) == len(value) else 60.0
+        provenance = _source_provenance(
+            item.get("provenance") for item in value
+            if isinstance(item, dict))
+        if provenance == "unknown":
+            # Caller-supplied check results with no provenance of
+            # their own are a declared/configured claim, not an
+            # observation made here.
+            provenance = "configured"
         return _component(name, sum(scores) / len(scores), confidence,
-                          evidence[:20])
+                          evidence[:20], provenance=provenance)
     if isinstance(value, dict):
         # Recovery-style flags: verified beats merely configured.
         flags = {k: v for k, v in value.items() if isinstance(v, bool)}
@@ -167,12 +193,18 @@ def _checks_component(name: str, value: Any, label: str) -> dict:
             confidence = confidence * 100
         if not evidence:
             evidence = [f"{label} score supplied by the caller: {score:.0f}/100"]
-        return _component(name, score, float(confidence), evidence)
+        provenance = value.get("provenance")
+        return _component(
+            name, score, float(confidence), evidence,
+            provenance=provenance if provenance in _PROVENANCE_RANK
+            else "configured")
     score = _score_from_value(value)
     if score is None:
         return _component(name, None, 0, [],
                           f"the {label} information could not be read")
-    return _component(name, score, 70, [f"{label} score supplied: {score:.0f}/100"])
+    return _component(name, score, 70,
+                      [f"{label} score supplied: {score:.0f}/100"],
+                      provenance="configured")
 
 
 def _incidents_component(incidents: Any, role: str | None = None,
@@ -184,13 +216,15 @@ def _incidents_component(incidents: Any, role: str | None = None,
         score = _score_from_value(incidents)
         if score is not None:
             return _component("incidents", score, 70,
-                              ["incident score supplied by the caller"])
+                              ["incident score supplied by the caller"],
+                              provenance="configured")
         open_count = incidents.get("open", incidents.get("open_count"))
         if isinstance(open_count, (int, float)):
             penalty = min(80.0, float(open_count) * 15.0)
             return _component(
                 "incidents", 100.0 - penalty, 70,
-                [f"{int(open_count)} open incident(s) reported"])
+                [f"{int(open_count)} open incident(s) reported"],
+                provenance="configured")
         incidents = incidents.get("incidents") or incidents.get("items") or []
     if not isinstance(incidents, (list, tuple)):
         return _component("incidents", None, 0, [],
@@ -207,13 +241,15 @@ def _incidents_component(incidents: Any, role: str | None = None,
             return _component(
                 "incidents", 100.0, 40,
                 ["no supplied incident names this asset or role; "
-                 "incidents may not record the affected role"])
+                 "incidents may not record the affected role"],
+                provenance="inferred")
         items = matched
     if not items:
         return _component(
             "incidents", 100.0, 60,
             ["the caller supplied an empty incident list; absence of "
-             "incidents is only as good as the reporting behind it"])
+             "incidents is only as good as the reporting behind it"],
+            provenance="inferred")
     penalty = 0.0
     evidence = []
     for incident in items:
@@ -230,7 +266,7 @@ def _incidents_component(incidents: Any, role: str | None = None,
             f"incident {incident.get('incident_id') or incident.get('id') or '?'}: "
             f"{status}, severity {severity}")
     return _component("incidents", max(0.0, 100.0 - penalty), 85,
-                      evidence[:20])
+                      evidence[:20], provenance="observed")
 
 
 def _nodes(twin: dict) -> list[dict]:
@@ -258,7 +294,7 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
         confidence = {"observed": 85, "stale": 55, "configured": 45,
                       "inferred": 30, "unknown": 20}.get(provenance, 20)
         return _component("monitoring", sum(parts) / len(parts),
-                          confidence, evidence)
+                          confidence, evidence, provenance=provenance)
     nodes = _nodes(twin)
     services = [s for s in twin.get("services", []) if isinstance(s, dict)]
     controls = [c for c in twin.get("controls", []) if isinstance(c, dict)]
@@ -267,13 +303,17 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
                           "the twin has no nodes, services or controls, "
                           "so monitoring is unknown")
     parts, evidence = [], []
+    source_labels: list[str] = []
     if nodes:
+        source_labels.extend(n.get("provenance", "unknown") for n in nodes)
         parts.append(sum(_PROVENANCE_POINTS.get(n.get("provenance", "unknown"), 0.0)
                          for n in nodes) / len(nodes))
         observed = sum(1 for n in nodes if n.get("provenance") == "observed")
         evidence.append(f"{observed} of {len(nodes)} node(s) are observed")
     known_services = [s for s in services if s.get("provenance") != "unknown"]
     if known_services:
+        source_labels.extend(s.get("provenance", "unknown")
+                             for s in known_services)
         parts.append(sum(
             _STATUS_POINTS.get(str(s.get("status", "")).lower(), 0.0)
             for s in known_services) / len(known_services))
@@ -283,6 +323,7 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
     elif services:
         evidence.append("every service state is unknown or not connected")
     if controls:
+        source_labels.extend(c.get("provenance", "unknown") for c in controls)
         parts.append(sum(_PROVENANCE_POINTS.get(c.get("provenance", "unknown"), 0.0)
                          for c in controls) / len(controls))
         evidence.append(f"{len(controls)} control(s) are known")
@@ -295,7 +336,8 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
         confidence = 50.0
     if services and not known_services:
         confidence = min(confidence, 45.0)
-    return _component("monitoring", sum(parts) / len(parts), confidence, evidence)
+    return _component("monitoring", sum(parts) / len(parts), confidence,
+                      evidence, provenance=_source_provenance(source_labels))
 
 
 def _controls_component(twin: dict, node: dict | None = None) -> dict:
@@ -310,7 +352,10 @@ def _controls_component(twin: dict, node: dict | None = None) -> dict:
                     for c in controls) / len(controls)
         evidence = [f"{c.get('name')}: {c.get('provenance')}" for c in controls]
         confidence = 85 if any(c.get("provenance") == "observed" for c in controls) else 50
-        return _component("controls", score, confidence, evidence)
+        return _component(
+            "controls", score, confidence, evidence,
+            provenance=_source_provenance(
+                c.get("provenance", "unknown") for c in controls))
     nodes = _nodes(twin)
     controls = [c for c in twin.get("controls", []) if isinstance(c, dict)]
     if not controls:
@@ -328,7 +373,10 @@ def _controls_component(twin: dict, node: dict | None = None) -> dict:
         evidence.append(
             f"controls are attached to {len(covered)} of {len(nodes)} node(s)")
         confidence = 40.0 + 45.0 * ratio
-    return _component("controls", score, confidence, evidence)
+    return _component(
+        "controls", score, confidence, evidence,
+        provenance=_source_provenance(
+            c.get("provenance", "unknown") for c in controls))
 
 
 def _freshness_component(twin: dict, now: datetime,
@@ -336,10 +384,23 @@ def _freshness_component(twin: dict, now: datetime,
     stale_after = twin.get("stale_after_seconds") or 900
     nodes = [node] if node is not None else _nodes(twin)
     scores, evidence = [], []
+    source_labels: list[str] = []
+    clock_skew = 0
     for item in nodes:
         last = _parse_time(item.get("last_seen"))
         if last is None:
             continue
+        if last > now:
+            # Future-dated evidence cannot prove freshness now; it
+            # indicates clock skew and is excluded, never scored as
+            # age zero / observed.
+            clock_skew += 1
+            evidence.append(
+                f"{item.get('id')}: last seen is in the future "
+                f"({item.get('last_seen')}); clock skew suspected, "
+                "freshness unknown for this node")
+            continue
+        source_labels.append(item.get("provenance", "unknown"))
         age = max(0.0, (now - last).total_seconds())
         if age <= stale_after:
             scores.append(100.0)
@@ -352,14 +413,22 @@ def _freshness_component(twin: dict, now: datetime,
             f"({item.get('provenance')})")
     if not scores:
         return _component(
-            "freshness", None, 0, [],
-            "no node has a last-seen time, so freshness is unknown")
+            "freshness", None, 0, evidence[:20],
+            "no node has a usable past last-seen time, so freshness "
+            "is unknown" + ("; future-dated records indicate clock "
+                            "skew" if clock_skew else ""))
     confidence = 90.0 * len(scores) / len(nodes) if nodes else 0.0
+    if clock_skew:
+        confidence = min(confidence, 40.0)
     if len(scores) < len(nodes):
         evidence.append(
-            f"{len(nodes) - len(scores)} node(s) have no last-seen time")
-    return _component("freshness", sum(scores) / len(scores),
-                      confidence, evidence[:20])
+            f"{len(nodes) - len(scores)} node(s) have no usable "
+            "last-seen time")
+    component = _component(
+        "freshness", sum(scores) / len(scores), confidence,
+        evidence[:20], provenance=_source_provenance(source_labels))
+    component["clock_skew"] = bool(clock_skew)
+    return component
 
 
 def _coverage_component(twin: dict, coverage: Any,
@@ -398,7 +467,9 @@ def _coverage_component(twin: dict, coverage: Any,
                      f"{summary.get('telemetry_missing', 0)} "
                      f"telemetry-missing, {summary.get('blind', 0)} "
                      f"blind of {int(total)} technique(s); configured "
-                     "is not counted as validated"])
+                     "is not counted as validated"],
+                    provenance=("observed" if summary.get("validated", 0)
+                                else "configured"))
         return _checks_component("coverage", coverage, "detection coverage")
     # Derived fallback: share of known roles that are observed. This is
     # weak evidence about coverage, so confidence is capped low.
@@ -411,7 +482,7 @@ def _coverage_component(twin: dict, coverage: Any,
         return _component(
             "coverage", score, 30,
             ["derived from node provenance only; real detection "
-             "coverage was not supplied"])
+             "coverage was not supplied"], provenance="inferred")
     roles = {}
     for item in nodes:
         role = item.get("role", "unknown")
@@ -420,7 +491,8 @@ def _coverage_component(twin: dict, coverage: Any,
     return _component(
         "coverage", sum(roles.values()) / len(roles), 35,
         [f"derived from observed roles ({', '.join(sorted(roles))}); "
-         "real detection coverage was not supplied"])
+         "real detection coverage was not supplied"],
+        provenance="inferred")
 
 
 def assess_posture(
@@ -515,7 +587,9 @@ def assess_posture(
                     sum(c["score"] for c in known) / len(known),
                     sum(c["confidence"] for c in known) / len(known)
                     * len(known) / max(1, len(members)),
-                    [f"average of {len(known)} asset(s) in this segment"])
+                    [f"average of {len(known)} asset(s) in this segment"],
+                    provenance=_source_provenance(
+                        c.get("provenance", "unknown") for c in known))
             else:
                 seg_components[name] = _component(
                     name, None, 0, [],
@@ -541,7 +615,9 @@ def assess_posture(
             "inferred evidence."
         ),
         "missing_data_rule": "missing data is unknown, never secure",
-        "provenance_rule": "inferred is never counted as confirmed",
+        "provenance_rule": ("provenance comes from the data source, never "
+                           "from confidence; inferred is never counted "
+                           "as confirmed"),
     }
     return {
         "generated_at": moment.astimezone(timezone.utc).isoformat(),
