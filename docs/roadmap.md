@@ -33,14 +33,14 @@ flowchart TD
 | 5 | Add Linux then Windows Server | Each target has its own accepted tests | Deferred |
 | 6 | Simulated company network | Identity, services and monitoring validated | Deferred |
 | 7 | Ansible, VM templates and repeatable recovery | Rebuild reference lab from documented steps | Deferred |
-| 8 | Optional FastAPI, React and PostgreSQL management layer | Integration tests and role access checks | Deferred |
+| 8 | Management interface (stdlib backend + vanilla JS console, decision D14) | Integration tests and role access checks | Platform software built for local/demo use; lab integration deferred to pilot |
 | 9 | Capacity test and staged expansion | Faculty approval and measured capacity | Deferred |
 
 macOS is not a dependency of any phase. FreeBSD or Android emulation can be explored later if resources allow.
 
 ## Current work
 
-Local foundation development (configuration, monitoring formats, offline log import pipeline with persistent local event storage, synthetic-only AI, templates, automated tests) supports phase 0 and AI-A. The pipeline is benchmarked on synthetic logs; see [monitoring-pipeline.md](monitoring-pipeline.md). The next milestone is still the hardware and network survey and approval of the revised design; see the checklist in [infrastructure.md](infrastructure.md). No live installation or lab test results have been recorded.
+Local foundation development (configuration, monitoring formats, offline log import pipeline with persistent local event storage, synthetic-only AI, templates, automated tests) supports phase 0 and AI-A. The platform software (backend API, web console, offline deployment scripts; see [platform.md](platform.md)) now exists for local/demo use with labelled synthetic data and mock hypervisor/monitoring adapters — this pulls phase 8 software forward without changing the lab gates: it does not make the range operational. The pipeline is benchmarked on synthetic logs; see [monitoring-pipeline.md](monitoring-pipeline.md). The next milestone is still the hardware and network survey and approval of the revised design; see the checklist in [infrastructure.md](infrastructure.md). No live installation or lab test results have been recorded.
 
 ## Long-term tools
 

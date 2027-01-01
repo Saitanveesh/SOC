@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOC Platform — Security Operations Console</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="login-view" class="login-wrap" hidden>
+  <form id="login-form" class="login-box">
+    <h1>SOC Platform</h1>
+    <p class="muted">Cybersecurity training range — security operations console.<br>
+    Sign in with the account created by your administrator.</p>
+    <label>Username <input id="login-username" name="username" autocomplete="username" required></label>
+    <label>Password <input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="btn primary">Sign in</button>
+    <p id="login-error" class="error" role="alert"></p>
+    <p class="muted small">Offline lab system. Demo / synthetic data is labelled in the console when present.</p>
+  </form>
+</div>
+
+<div id="app-view" class="layout" hidden>
+  <aside class="sidebar">
+    <div class="brand">SOC Platform<span>Training range console</span></div>
+    <nav id="main-nav" aria-label="Main">
+      <a href="#overview" data-page="overview">Overview</a>
+      <a href="#assets" data-page="assets">Assets</a>
+      <a href="#vms" data-page="vms">Virtual Machines</a>
+      <a href="#network" data-page="network">Network</a>
+      <a href="#events" data-page="events">Events</a>
+      <a href="#alerts" data-page="alerts">Alerts</a>
+      <a href="#incidents" data-page="incidents">Incidents</a>
+      <a href="#exercises" data-page="exercises">Exercises</a>
+      <a href="#sandbox" data-page="sandbox">Sandbox</a>
+      <a href="#automation" data-page="automation">Automation</a>
+      <a href="#ai" data-page="ai">AI Analysis</a>
+      <a href="#reports" data-page="reports">Reports</a>
+      <a href="#health" data-page="health">System Health</a>
+      <a href="#settings" data-page="settings">Settings</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="user-box"></div>
+      <button id="logout-btn" class="btn ghost" type="button">Sign out</button>
+    </div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <h1 id="page-title">Overview</h1>
+      <div class="topbar-right">
+        <span id="mock-badge" class="badge warn" hidden>Mock services — not connected</span>
+        <span id="health-badge" class="badge">Checking…</span>
+        <button id="refresh-btn" class="btn" type="button">Refresh</button>
+      </div>
+    </header>
+    <div id="demo-banner" class="demo-banner" hidden>
+      Demo data: this console is showing synthetic / demo records for training and evaluation.
+      They are not real lab evidence.
+    </div>
+    <div id="flash" class="flash" role="status" hidden></div>
+    <main id="content" class="content"></main>
+    <footer class="foot muted small">
+      SOC training platform · offline · role names only · mock / not-connected services are labelled ·
+      synthetic data is labelled · faculty approval required for live exercises
+    </footer>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

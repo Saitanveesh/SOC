@@ -13,6 +13,7 @@ config/lab.local.*
 *.pcapng
 *.evtx
 *.log
+!monitoring/samples/*.synthetic.log
 *.qcow2
 *.vmdk
 *.vdi

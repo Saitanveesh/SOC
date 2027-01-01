@@ -297,7 +297,7 @@ class SysmonTests(unittest.TestCase):
 class GuardTests(unittest.TestCase):
     def test_unknown_format_and_missing_file(self):
         with self.assertRaises(ValueError):
-            parse_log_text("{}", "zeek", ctx())
+            parse_log_text("{}", "not-a-format", ctx())
         with self.assertRaises(ValueError):
             parse_log_file(SAMPLES / "nope.jsonl", "wazuh", ctx())
 

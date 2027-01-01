@@ -4,6 +4,13 @@ The offline test is a source check: foundation code must not import
 network or shell facilities at all. It proves the code cannot make
 external calls, not that a future lab is isolated (that is a lab
 acceptance test).
+
+Two precise relaxations exist for the platform server: ``http.server``
+may be imported only by ``src/soc/server.py`` (the local web server,
+loopback by default) and ``http.client`` only by
+``src/soc/ai_service.py`` (the local-model client, which refuses
+non-loopback/non-private endpoints). Everything else network- or
+shell-shaped stays banned everywhere.
 """
 
 import ast
@@ -15,14 +22,29 @@ from soc.cli import main
 BANNED_MODULES = {
     "socket",
     "urllib",
-    "http",
     "requests",
     "subprocess",
     "ftplib",
     "smtplib",
     "telnetlib",
 }
+# The only allowed http imports, keyed by the one file allowed each.
+ALLOWED_HTTP_IMPORTS = {
+    "server.py": {"http.server"},
+    "ai_service.py": {"http.client"},
+}
 BANNED_CALLS = {"system", "popen", "eval", "exec"}
+
+
+def _import_problems(path, module_name):
+    top = module_name.split(".")[0]
+    if top in BANNED_MODULES:
+        return [f"{path.name}: imports {module_name}"]
+    if top == "http" and module_name not in ALLOWED_HTTP_IMPORTS.get(
+        path.name, set()
+    ):
+        return [f"{path.name}: imports {module_name}"]
+    return []
 
 
 class OfflineCompatibilityTests(unittest.TestCase):
@@ -35,17 +57,40 @@ class OfflineCompatibilityTests(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name.split(".")[0] in BANNED_MODULES:
-                            problems.append(f"{path.name}: imports {alias.name}")
+                        problems.extend(_import_problems(path, alias.name))
                 elif isinstance(node, ast.ImportFrom):
-                    if (node.module or "").split(".")[0] in BANNED_MODULES:
-                        problems.append(f"{path.name}: imports {node.module}")
+                    if node.level == 0 and node.module:
+                        problems.extend(_import_problems(path, node.module))
                 elif isinstance(node, ast.Call) and isinstance(
                     node.func, ast.Attribute
                 ):
                     if node.func.attr in BANNED_CALLS:
                         problems.append(f"{path.name}: calls .{node.func.attr}()")
         self.assertEqual(problems, [])
+
+    def test_model_client_refuses_public_endpoint(self):
+        from soc.ai_service import LocalHTTPModelClient
+
+        for endpoint in (
+            "http://8.8.8.8:11434/analyse",
+            "http://example.com/analyse",
+            "https://127.0.0.1/analyse",
+        ):
+            with self.assertRaises(ValueError, msg=endpoint):
+                LocalHTTPModelClient(endpoint)
+        # Loopback and private lab addresses are accepted.
+        LocalHTTPModelClient("http://127.0.0.1:11434/analyse")
+        LocalHTTPModelClient("http://localhost:11434/analyse")
+        LocalHTTPModelClient("http://192.168.1.50:11434/analyse")
+
+    def test_server_default_host_is_loopback(self):
+        import inspect
+
+        from soc import server
+
+        self.assertEqual(server.DEFAULT_HOST, "127.0.0.1")
+        default = inspect.signature(server.make_server).parameters["host"].default
+        self.assertEqual(default, "127.0.0.1")
 
     def test_no_runtime_dependencies_declared(self):
         pyproject = (helpers.ROOT / "pyproject.toml").read_text(encoding="utf-8")

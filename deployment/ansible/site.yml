@@ -1,0 +1,37 @@
+---
+# SOC Platform Ansible TEMPLATE. Check mode is the default in the wrapper
+# command documented in README.md; this playbook only reports and creates
+# directories. It contains no real hosts and must not be pointed at lab
+# machines until the hardware survey and faculty approval are done.
+- name: SOC Platform host preparation (template, check first)
+  hosts: soc_platform
+  gather_facts: true
+  vars:
+    soc_install_dir: "{{ soc_install_dir | default('/opt/soc-platform') }}"
+    soc_data_dir: "{{ soc_data_dir | default('/var/lib/soc-platform') }}"
+  tasks:
+    - name: Report host facts (no changes)
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ ansible_distribution }}
+          {{ ansible_distribution_version }}, python check follows.
+
+    - name: Check Python 3.11 or newer is present (nothing is installed)
+      ansible.builtin.command: python3 -c "import sys; print(sys.version)"
+      register: soc_python
+      changed_when: false
+      failed_when: soc_python.rc != 0
+
+    - name: Ensure data directory exists
+      ansible.builtin.file:
+        path: "{{ soc_data_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Remind operator of the manual steps
+      ansible.builtin.debug:
+        msg: >-
+          Copy the verified repository to {{ soc_install_dir }}, run
+          deployment/install-linux.sh --check, review soc.env, create the
+          admin account, then enable the systemd unit. See
+          docs/deployment.md. No packages are downloaded by this playbook.

@@ -38,7 +38,9 @@ SEVERITIES = ("info", "low", "medium", "high", "critical")
 # Where a normalized record came from. "synthetic" and "manual" cover
 # made-up samples and records a person typed; the rest are the real
 # tools whose exported logs soc.ingest can read.
-SOURCES = ("wazuh", "suricata", "sysmon", "synthetic", "manual")
+SOURCES = (
+    "wazuh", "suricata", "sysmon", "zeek", "linux", "synthetic", "manual",
+)
 # Log text is untrusted and can be huge; cap stored text so one bad
 # record cannot bloat local storage or a report.
 MAX_TEXT_LENGTH = 2000

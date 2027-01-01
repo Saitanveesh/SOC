@@ -1,4 +1,4 @@
-"""Offline import of exported Wazuh, Suricata and Sysmon logs.
+"""Offline import of exported Wazuh, Suricata, Sysmon, Zeek and Linux logs.
 
 The real tools collect the logs in the lab. This module only reads
 log *files* that were exported from them (or synthetic samples in the
@@ -35,12 +35,19 @@ Formats understood:
 - Sysmon: JSON lines (Winlogbeat/Wazuh-style ``winlog`` fields or
   flat fields) and Windows Event XML exports. Sysmon ``UtcTime``
   has no time zone; it is UTC by definition and is read as UTC.
+- Zeek: JSON lines (conn, dns, http, notice) and classic TSV logs
+  with a ``#fields`` header. Epoch ``ts`` values are read as UTC.
+- Linux: auth.log-style lines (sshd failed/accepted password,
+  sudo) with ISO or syslog timestamps, and auditd key=value lines.
+  Syslog timestamps carry no year or time zone; they are read as
+  UTC in the current year, so prefer ISO timestamps in exports.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -49,7 +56,7 @@ from typing import Any
 
 from .monitoring import MAX_TEXT_LENGTH, ROLES, validate_record
 
-FORMATS = ("wazuh", "suricata", "sysmon")
+FORMATS = ("wazuh", "suricata", "sysmon", "zeek", "linux")
 MAX_LINE_LENGTH = 65_536
 MAX_RECORDS_PER_FILE = 100_000
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -678,9 +685,456 @@ def parse_sysmon_xml(text: str, ctx: IngestContext) -> ImportResult:
     return result
 
 
+def _epoch_timestamp(value: Any) -> str | None:
+    """Zeek/auditd epoch seconds (number or text) to ISO 8601 UTC."""
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _zeek_record(
+    ctx: IngestContext, entry: dict, log_type: str
+) -> dict | str:
+    """Build one network_event from a Zeek entry, or a rejection reason."""
+    timestamp = (
+        _epoch_timestamp(entry.get("ts"))
+        or _parse_timestamp(entry.get("timestamp"))
+        or _parse_timestamp(entry.get("@timestamp"))
+    )
+    if timestamp is None:
+        return "missing or unreadable timestamp (ts)"
+    nested = entry.get("id") if isinstance(entry.get("id"), dict) else {}
+    orig = (
+        entry.get("id.orig_h") or nested.get("orig_h")
+        or entry.get("orig_h") or entry.get("src_ip")
+    )
+    resp = (
+        entry.get("id.resp_h") or nested.get("resp_h")
+        or entry.get("resp_h") or entry.get("dest_ip")
+    )
+    if not isinstance(orig, str) or not isinstance(resp, str):
+        return "missing originator/responder address (id.orig_h/id.resp_h)"
+    source_role = ctx.role_for(orig)
+    destination_role = ctx.role_for(resp)
+    if source_role is None or destination_role is None:
+        unknown = orig if source_role is None else resp
+        return (
+            f"address {unknown} is not in the role map; "
+            "add it instead of guessing a role"
+        )
+    severity = "info"
+    if log_type == "dns":
+        query = entry.get("query") or entry.get("qname") or ""
+        summary = f"Zeek DNS query {query}".strip()
+    elif log_type == "http":
+        method = str(entry.get("method") or "GET").upper()
+        host = entry.get("host") or ""
+        uri = entry.get("uri") or ""
+        status = entry.get("status_code")
+        summary = f"Zeek HTTP {method} {host}{uri}".strip()
+        if status is not None:
+            summary = f"{summary} -> {status}"
+    elif log_type == "notice":
+        severity = "medium"
+        note = entry.get("note") or entry.get("msg") or "notice"
+        summary = f"Zeek notice: {note}"
+    elif log_type == "conn":
+        service = entry.get("service") or ""
+        state = entry.get("conn_state") or ""
+        summary = "Zeek connection"
+        if service and service != "-":
+            summary = f"{summary} service={service}"
+        if state and state != "-":
+            summary = f"{summary} state={state}"
+    else:
+        summary = f"Zeek {log_type} event"
+    uid = entry.get("uid")
+    record = _base_record(
+        ctx,
+        source="zeek",
+        raw=entry,
+        timestamp=timestamp,
+        severity=severity,
+        summary=summary,
+        source_event_id=str(uid) if uid else f"zeek-{log_type}",
+    )
+    record["event_id"] = f"EVT-ZEEK-{record['fingerprint'][:16]}"
+    record.update(
+        kind="network_event",
+        source_role=source_role,
+        destination_role=destination_role,
+        protocol=str(entry.get("proto") or "tcp").lower(),
+    )
+    resp_port = (
+        entry.get("id.resp_p") or nested.get("resp_p")
+        or entry.get("resp_p") or entry.get("dest_port")
+    )
+    try:
+        port = int(resp_port)
+    except (TypeError, ValueError):
+        port = None
+    if port is not None and 0 <= port <= 65535:
+        record["destination_port"] = port
+    return record
+
+
+def _zeek_log_type(entry: dict) -> str:
+    declared = entry.get("_path") or entry.get("log_type") or entry.get("path")
+    if isinstance(declared, str) and declared.strip():
+        return declared.strip().lower()
+    if entry.get("query") or entry.get("qtype_name"):
+        return "dns"
+    if entry.get("host") or entry.get("uri") or entry.get("method"):
+        return "http"
+    if entry.get("note") or entry.get("msg"):
+        return "notice"
+    return "conn"
+
+
+def parse_zeek(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize Zeek JSON lines or TSV logs into network events."""
+    result = ImportResult()
+    stripped = text.lstrip()
+    if stripped.startswith("#") or (
+        "\t" in stripped.splitlines()[0] if stripped else False
+    ):
+        return _parse_zeek_tsv(text, ctx, result)
+    for line, entry in _json_entries(text, result):
+        if not isinstance(entry, dict):
+            result.rejected.append(
+                RejectedEntry(line, "entry is not a JSON object")
+            )
+            continue
+        log_type = _zeek_log_type(entry)
+        record = _zeek_record(ctx, entry, log_type)
+        if isinstance(record, str):
+            result.rejected.append(RejectedEntry(line, record))
+            continue
+        records = [record]
+        if log_type == "notice":
+            records.append(_alert_companion(ctx, record, record["summary"]))
+        _finish(result, line, records)
+    return result
+
+
+def _parse_zeek_tsv(
+    text: str, ctx: IngestContext, result: ImportResult
+) -> ImportResult:
+    """Classic Zeek TSV: #separator/#path/#fields header, then rows."""
+    fields: list[str] | None = None
+    log_type = "conn"
+    entries = 0
+    for line, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        if raw_line.startswith("#"):
+            parts = raw_line[1:].split(None, 1)
+            directive = parts[0].lower() if parts else ""
+            value = parts[1].strip() if len(parts) > 1 else ""
+            if directive == "fields":
+                fields = value.split("\t") if "\t" in value else value.split()
+            elif directive == "path" and value:
+                log_type = value.split()[0].lower()
+            continue
+        if len(raw_line) > MAX_LINE_LENGTH:
+            result.rejected.append(
+                RejectedEntry(
+                    line,
+                    f"line is too long (over {MAX_LINE_LENGTH} characters)",
+                )
+            )
+            continue
+        if fields is None:
+            result.rejected.append(
+                RejectedEntry(
+                    line, "Zeek TSV data before a #fields header line"
+                )
+            )
+            continue
+        entries += 1
+        if entries > MAX_RECORDS_PER_FILE:
+            result.rejected.append(
+                RejectedEntry(
+                    line,
+                    f"file has more than {MAX_RECORDS_PER_FILE} entries; "
+                    "split it and import in parts",
+                )
+            )
+            break
+        values = raw_line.split("\t")
+        if len(values) != len(fields):
+            result.rejected.append(
+                RejectedEntry(
+                    line,
+                    f"expected {len(fields)} tab-separated fields from "
+                    f"#fields, got {len(values)}",
+                )
+            )
+            continue
+        entry = {
+            field: (None if value in ("-", "(empty)") else value)
+            for field, value in zip(fields, values, strict=True)
+        }
+        record = _zeek_record(ctx, entry, log_type)
+        if isinstance(record, str):
+            result.rejected.append(RejectedEntry(line, record))
+            continue
+        records = [record]
+        if log_type == "notice":
+            records.append(_alert_companion(ctx, record, record["summary"]))
+        _finish(result, line, records)
+    if fields is None and not result.records and not result.rejected:
+        result.rejected.append(
+            RejectedEntry(1, "no #fields header found in Zeek TSV log")
+        )
+    return result
+
+
+_LINUX_ISO_LINE = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+"
+    r"(?P<host>\S+)\s+(?P<program>[A-Za-z0-9_.\-]+)"
+    r"(?:\[\d+\])?:\s*(?P<message>.*)$"
+)
+_LINUX_SYSLOG_LINE = re.compile(
+    r"^(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+    r"(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
+    r"(?P<host>\S+)\s+(?P<program>[A-Za-z0-9_.\-]+)"
+    r"(?:\[\d+\])?:\s*(?P<message>.*)$"
+)
+_SSHD_RESULT = re.compile(
+    r"^(?P<result>Failed|Accepted) (?:password|publickey) for "
+    r"(?:invalid user )?(?P<user>\S+) from (?P<address>\S+) "
+    r"port \d+"
+)
+_SUDO_COMMAND = re.compile(
+    r"^(?P<user>\S+)\s*:\s+.*?\bUSER=(?P<target>\S+)\s*;\s*"
+    r"COMMAND=(?P<command>.*)$"
+)
+_AUDIT_LINE = re.compile(
+    r"^type=(?P<type>[A-Z_]+)\s+msg=audit\((?P<epoch>[0-9.]+):\d+\):\s*"
+    r"(?P<rest>.*)$"
+)
+_AUDIT_FIELD = re.compile(r'(\w+)=("[^"]*"|\S+)')
+
+
+def _linux_syslog_timestamp(month: str, day: str, time: str) -> str | None:
+    """Syslog time has no year/zone; read as UTC in the current year."""
+    year = datetime.now(timezone.utc).year
+    try:
+        parsed = datetime.strptime(
+            f"{year} {month} {int(day)} {time}", "%Y %b %d %H:%M:%S"
+        ).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def _linux_endpoint(
+    ctx: IngestContext,
+    *,
+    raw: str,
+    timestamp: str,
+    host: str,
+    event_type: str,
+    severity: str,
+    summary: str,
+    source_event_id: str,
+    user: str | None = None,
+) -> dict | str:
+    role = ctx.role_for(host)
+    if role is None:
+        return (
+            f"host {host!r} is not in the role map; "
+            "add it instead of guessing a role"
+        )
+    record = _base_record(
+        ctx,
+        source="linux",
+        raw=raw,
+        timestamp=timestamp,
+        severity=severity,
+        summary=summary,
+        source_event_id=source_event_id,
+    )
+    record["event_id"] = f"EVT-LINUX-{record['fingerprint'][:16]}"
+    record.update(kind="endpoint_event", role=role, event_type=event_type)
+    if user:
+        record["user"] = user[:256]
+    return record
+
+
+def _parse_linux_line(
+    ctx: IngestContext, line_text: str
+) -> dict | str:
+    audit = _AUDIT_LINE.match(line_text)
+    if audit:
+        timestamp = _epoch_timestamp(audit.group("epoch"))
+        if timestamp is None:
+            return "missing or unreadable audit timestamp"
+        fields = {
+            key: value.strip("\"'")
+            for key, value in _AUDIT_FIELD.findall(audit.group("rest"))
+        }
+        host = fields.get("hostname") or ""
+        if not host:
+            return (
+                "auditd line has no hostname to map to a role; "
+                "add hostname= to the export instead of guessing"
+            )
+        audit_type = audit.group("type")
+        user = fields.get("acct") or fields.get("auid") or None
+        if audit_type in ("USER_AUTH", "USER_LOGIN"):
+            if fields.get("res") == "failed":
+                event_type, severity = "authentication_failure", "low"
+                summary = f"Linux audit {audit_type} failed for {user}"
+            else:
+                event_type, severity = "authentication_success", "info"
+                summary = f"Linux audit {audit_type} succeeded for {user}"
+        elif audit_type == "USER_CMD":
+            event_type, severity = "sudo_command", "medium"
+            summary = (
+                f"Linux audit USER_CMD by {user}: "
+                f"{fields.get('cmd') or fields.get('exe') or ''}".strip()
+            )
+        else:
+            event_type = f"audit_{audit_type.lower()}"
+            severity = "info"
+            summary = f"Linux audit {audit_type} event"
+        return _linux_endpoint(
+            ctx,
+            raw=line_text,
+            timestamp=timestamp,
+            host=host,
+            event_type=event_type,
+            severity=severity,
+            summary=summary,
+            source_event_id=f"auditd-{audit_type}",
+            user=user,
+        )
+
+    iso = _LINUX_ISO_LINE.match(line_text)
+    syslog = None if iso else _LINUX_SYSLOG_LINE.match(line_text)
+    match = iso or syslog
+    if match is None:
+        return (
+            "unrecognized Linux log line; expected auth.log style "
+            "(sshd/sudo) or an auditd key=value line"
+        )
+    if iso:
+        timestamp = _parse_timestamp(iso.group("timestamp"))
+    else:
+        timestamp = _linux_syslog_timestamp(
+            syslog.group("month"), syslog.group("day"), syslog.group("time")
+        )
+    if timestamp is None:
+        return "missing or unreadable timestamp"
+    host = match.group("host")
+    program = match.group("program").lower()
+    message = match.group("message").strip()
+
+    sshd = _SSHD_RESULT.match(message) if program == "sshd" else None
+    if sshd:
+        failed = sshd.group("result") == "Failed"
+        return _linux_endpoint(
+            ctx,
+            raw=line_text,
+            timestamp=timestamp,
+            host=host,
+            event_type=(
+                "authentication_failure" if failed
+                else "authentication_success"
+            ),
+            severity="low" if failed else "info",
+            summary=(
+                f"Linux SSH {'failed' if failed else 'accepted'} "
+                f"password for {sshd.group('user')} "
+                f"from {sshd.group('address')}"
+            ),
+            source_event_id="sshd",
+            user=sshd.group("user"),
+        )
+    sudo = _SUDO_COMMAND.match(message) if program == "sudo" else None
+    if sudo:
+        target = sudo.group("target")
+        return _linux_endpoint(
+            ctx,
+            raw=line_text,
+            timestamp=timestamp,
+            host=host,
+            event_type="sudo_command",
+            severity="medium" if target == "root" else "low",
+            summary=(
+                f"Linux sudo: {sudo.group('user')} ran a command as "
+                f"{target}: {sudo.group('command').strip()}"
+            ),
+            source_event_id="sudo",
+            user=sudo.group("user"),
+        )
+    if program == "sudo" and "session opened for user" in message:
+        return _linux_endpoint(
+            ctx,
+            raw=line_text,
+            timestamp=timestamp,
+            host=host,
+            event_type="sudo_session",
+            severity="low",
+            summary=f"Linux sudo session: {message}",
+            source_event_id="sudo",
+        )
+    return (
+        f"unrecognized {program} log line; only sshd password results "
+        "and sudo commands are imported from Linux auth logs"
+    )
+
+
+def parse_linux(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize Linux auth.log / auditd lines into endpoint events."""
+    result = ImportResult()
+    entries = 0
+    for line, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        if len(raw_line) > MAX_LINE_LENGTH:
+            result.rejected.append(
+                RejectedEntry(
+                    line,
+                    f"line is too long (over {MAX_LINE_LENGTH} characters)",
+                )
+            )
+            continue
+        entries += 1
+        if entries > MAX_RECORDS_PER_FILE:
+            result.rejected.append(
+                RejectedEntry(
+                    line,
+                    f"file has more than {MAX_RECORDS_PER_FILE} entries; "
+                    "split it and import in parts",
+                )
+            )
+            break
+        record = _parse_linux_line(ctx, raw_line.strip())
+        if isinstance(record, str):
+            result.rejected.append(RejectedEntry(line, record))
+        else:
+            _finish(result, line, [record])
+    if entries == 0 and not result.rejected:
+        result.rejected.append(RejectedEntry(1, "file is empty"))
+    return result
+
+
 _PARSERS = {
     "wazuh": parse_wazuh,
     "suricata": parse_suricata,
+    "zeek": parse_zeek,
+    "linux": parse_linux,
 }
 
 
