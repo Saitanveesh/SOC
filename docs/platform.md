@@ -55,7 +55,7 @@ flowchart LR
   persistence, rotation handling and duplicate detection. Offline
   import of exported files still works for development.
 
-## The twenty console pages
+## The twenty-six console pages
 
 | Page | What it does |
 | --- | --- |
@@ -79,6 +79,12 @@ flowchart LR
 | SOAR | Reviewed defensive playbooks, approval-gated manual steps |
 | Faculty | Students, assignments, rubric results, class report |
 | Settings | Platform settings, user accounts, audit log |
+| Digital Twin | Provenance-labelled range state, snapshots, before/after diff |
+| Reconstruction | Confirmed vs inferred incident activity, missing telemetry |
+| Coverage | MITRE matrix, configured vs validated, rule validation |
+| Posture | Explainable score, confidence and range per asset/network/range |
+| Adaptive Defense | Evidence-backed recommendations, approval, remediation evaluation |
+| Replay | Read-only frame playback, faculty annotations, student own-exercise only |
 
 ## Module map
 

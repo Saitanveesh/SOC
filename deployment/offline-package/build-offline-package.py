@@ -33,7 +33,7 @@ from pathlib import Path
 # and media are never committed; they arrive through the slots.
 INCLUDE_DIRS = (
     "src", "web", "config", "deployment", "automation",
-    "scenarios", "docs", "monitoring",
+    "scenarios", "docs", "monitoring", "benchmarks",
 )
 INCLUDE_FILES = (
     "README.md", "AGENTS.md", "CONTRIBUTING.md", "pyproject.toml",

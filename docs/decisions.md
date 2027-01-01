@@ -28,6 +28,8 @@ This file records the proposed shared design for approval by the project lead. O
 | D20 | Console security: TLS required for non-loopback laboratory access (loopback-only exception documented), TOTP MFA with recovery codes, idle/absolute session timeouts; faculty/student roles added without weakening admin/analyst/viewer | Agreed development direction |
 | D21 | Incremental watermark processing for correlation/detection with lookback overlap; full reprocess only on explicit request; retention archives before deleting and never auto-deletes evidence/audit/incidents; backups carry a verified manifest | Agreed development direction |
 
+| D22 | Cyber Digital Twin is a provenance-labelled view over existing records (observed/configured/inferred/stale/unknown), never a source of invented state; inferred activity is never confirmed; configured detection coverage is separate from validated coverage; adaptive recommendations are approval-gated and manual/recorded only; replay is read-only and executes nothing | Agreed development direction |
+
 ## Open questions
 
 - Exact hardware, RAM, storage, switch models and capture interfaces.

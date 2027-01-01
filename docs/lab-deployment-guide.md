@@ -307,6 +307,11 @@ Expected: signed acceptance record and a tested restore.
 - [ ] First exercise pack approved by instructor
 - [ ] Acceptance T01–T17 recorded with private evidence
 - [ ] Database backup taken and restore tested
+- [ ] Digital twin checked against the real range: every node/edge
+      label (observed/configured/inferred/stale/unknown) matches
+      reality; snapshot saved before first exercise; coverage
+      matrix reviewed (configured is not validated); replay of the
+      first exercise checked frame by frame
 
 ## Measured software performance (development machine)
 
