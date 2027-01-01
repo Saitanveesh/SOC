@@ -43,11 +43,22 @@ targeted tests for each finding, full automated suite.
 
 ## Remaining risks and limits
 
-- No TLS termination in the platform server itself: keep it on
-  loopback or behind the management network; do not expose it to
-  campus or internet. A reverse proxy with TLS is a lab decision.
+- Console TLS is now supported (lab CA script in deployment/);
+  laboratory mode on a non-loopback address refuses plain HTTP.
+  Loopback-only access without TLS is the documented exception.
+  Certificate distribution to instructor browsers is a lab task.
+- MFA (TOTP + hashed recovery codes) is available; enrolment is
+  required when security.mfa_required_roles is configured, and a
+  confirmed enrolment always requires a code. TOTP secrets live in
+  the local database, protected by file permissions (0600) and host
+  security. A code can be replayed inside its short validity
+  window; this is accepted for the isolated lab and recorded here.
+- Sessions have idle (30 min) and absolute (12 h) timeouts,
+  revocation and listing; the cookie gains Secure under TLS.
+- Authorization matrix tests cover admin/analyst/viewer/faculty/
+  student against mutating endpoints, including student isolation.
 - No password complexity policy in development mode (laboratory
-  mode enforces one). No multi-factor authentication.
+  mode enforces one).
 - Login throttling is per-process and per-username; a distributed
   attempt is out of scope for an isolated lab.
 - Real Proxmox/Wazuh behaviour is tested against fake transports,

@@ -55,7 +55,7 @@ flowchart LR
   persistence, rotation handling and duplicate detection. Offline
   import of exported files still works for development.
 
-## The fourteen console pages
+## The twenty console pages
 
 | Page | What it does |
 | --- | --- |
@@ -72,6 +72,12 @@ flowchart LR
 | AI Analysis | Read-only analysis, synthetic evaluation, approved simulations |
 | Reports | Markdown exercise report (view + download), evidence notes |
 | System Health | Backend and per-service health, mock labels |
+| Detection | Defensive rules, MITRE ATT&CK mapping, rule evaluation |
+| Forensics | Merged timeline, investigation report, evidence integrity |
+| Threat Intel | Offline IOC list, add/match indicators |
+| Topology | Configured vs observed network diagram (SVG) |
+| SOAR | Reviewed defensive playbooks, approval-gated manual steps |
+| Faculty | Students, assignments, rubric results, class report |
 | Settings | Platform settings, user accounts, audit log |
 
 ## Module map
@@ -117,6 +123,8 @@ action is written to the audit log.
 | `admin` | Full access, user management, settings |
 | `analyst` | Exercises, events, alerts, incidents, responses, approvals (blue team / instructor) |
 | `viewer` | Read-only viewing |
+| `faculty` | Analyst access plus student/assignment/assessment management |
+| `student` | Own assignments and results only |
 
 Separation rules that the design keeps:
 

@@ -70,7 +70,7 @@ REQUIRED_ISOLATION_CHECKS = (
 _TOP_KEYS = {
     "mode", "instance_id", "exercise_id", "bind_host",
     "allow_remote_management", "proxmox", "wazuh", "ingestion",
-    "isolation",
+    "isolation", "security",
 }
 _PROXMOX_KEYS = {
     "base_url", "node", "token_env", "ca_bundle", "verify_tls",
@@ -85,6 +85,12 @@ _SOURCE_KEYS = {
     "name", "format", "path", "instance_id", "exercise_id", "synthetic",
 }
 _ISOLATION_KEYS = {"verified_by", "verified_at", "checks"}
+_SECURITY_KEYS = {
+    "tls_cert_path", "tls_key_path", "tls_ca_path", "require_tls",
+    "mfa_required_roles", "session_idle_minutes",
+    "session_absolute_hours",
+}
+USER_ROLE_NAMES = ("admin", "analyst", "viewer", "faculty", "student")
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _HOSTNAME = re.compile(
@@ -189,6 +195,19 @@ class IsolationConfig:
 
 
 @dataclass(frozen=True)
+class SecurityConfig:
+    """Console TLS, MFA and session settings. Paths, never secrets."""
+
+    tls_cert_path: str | None = None
+    tls_key_path: str | None = None
+    tls_ca_path: str | None = None
+    require_tls: bool = False
+    mfa_required_roles: tuple[str, ...] = ()
+    session_idle_minutes: int = 30
+    session_absolute_hours: int = 12
+
+
+@dataclass(frozen=True)
 class LabConfig:
     """Resolved mode and lab settings. Secrets are env names only."""
 
@@ -201,6 +220,7 @@ class LabConfig:
     wazuh: WazuhConfig = field(default_factory=WazuhConfig)
     ingestion: IngestionConfig = field(default_factory=IngestionConfig)
     isolation: IsolationConfig = field(default_factory=IsolationConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
     config_path: str | None = None
     mode_source: str = "default"
 
@@ -233,6 +253,7 @@ class LabConfig:
         wazuh = data.get("wazuh") or {}
         ingestion = data.get("ingestion") or {}
         isolation = data.get("isolation") or {}
+        security = data.get("security") or {}
         return cls(
             mode=mode or data.get("mode") or DEVELOPMENT,
             instance_id=data.get("instance_id") or "PTI-01",
@@ -279,6 +300,21 @@ class LabConfig:
                 verified_at=isolation.get("verified_at") or None,
                 checks=dict(isolation.get("checks") or {}),
             ),
+            security=SecurityConfig(
+                tls_cert_path=security.get("tls_cert_path") or None,
+                tls_key_path=security.get("tls_key_path") or None,
+                tls_ca_path=security.get("tls_ca_path") or None,
+                require_tls=bool(security.get("require_tls", False)),
+                mfa_required_roles=tuple(
+                    security.get("mfa_required_roles") or ()
+                ),
+                session_idle_minutes=int(
+                    security.get("session_idle_minutes", 30)
+                ),
+                session_absolute_hours=int(
+                    security.get("session_absolute_hours", 12)
+                ),
+            ),
             config_path=config_path,
             mode_source=mode_source if mode or data.get("mode") else "default",
         )
@@ -324,6 +360,20 @@ class LabConfig:
                     }
                     for source in self.ingestion.sources
                 ],
+            },
+            "security": {
+                "tls_configured": bool(
+                    self.security.tls_cert_path
+                    and self.security.tls_key_path
+                ),
+                "require_tls": self.security.require_tls,
+                "mfa_required_roles": list(
+                    self.security.mfa_required_roles
+                ),
+                "session_idle_minutes": self.security.session_idle_minutes,
+                "session_absolute_hours": (
+                    self.security.session_absolute_hours
+                ),
             },
             "isolation": {
                 "verified_by": self.isolation.verified_by,
@@ -567,6 +617,41 @@ def validate_config_data(data: Any) -> list[str]:
                     )
                 elif not isinstance(value, bool):
                     errors.append(f"isolation.checks.{key} must be true or false")
+
+    security = _check_section(data, "security", _SECURITY_KEYS, errors)
+    for key in ("tls_cert_path", "tls_key_path", "tls_ca_path"):
+        _check_text(security, key, f"security.{key}", errors)
+    _check_bool(security, "require_tls", "security.require_tls", errors)
+    if bool(security.get("tls_cert_path")) != bool(
+        security.get("tls_key_path")
+    ):
+        errors.append(
+            "security.tls_cert_path and security.tls_key_path must be "
+            "set together"
+        )
+    roles = security.get("mfa_required_roles")
+    if roles is not None:
+        if not isinstance(roles, list) or any(
+            role not in USER_ROLE_NAMES for role in roles
+        ):
+            errors.append(
+                "security.mfa_required_roles must be a list using "
+                + ", ".join(USER_ROLE_NAMES)
+            )
+    for key, low, high in (
+        ("session_idle_minutes", 5, 480),
+        ("session_absolute_hours", 1, 72),
+    ):
+        value = security.get(key)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not low <= value <= high
+        ):
+            errors.append(
+                f"security.{key} must be a whole number from "
+                f"{low} to {high}"
+            )
     return errors
 
 

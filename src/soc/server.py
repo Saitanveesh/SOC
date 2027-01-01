@@ -49,7 +49,8 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 1_000_000
 SESSION_COOKIE = "soc_session"
-ROLE_RANK = {"viewer": 1, "analyst": 2, "admin": 3}
+ROLE_RANK = {"student": 0, "viewer": 1, "analyst": 2, "faculty": 2, "admin": 3}
+ALL_ROLES = ("admin", "analyst", "viewer", "faculty", "student")
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -650,6 +651,11 @@ class Domain:
     automation: Any = None
     correlation: Callable | None = None
     workflow: Any = None
+    detection: Any = None
+    threat_intel: Any = None
+    soar: Any = None
+    faculty: Any = None
+    mfa: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -718,6 +724,19 @@ def load_domain(
     else:
         mocks.append("correlation")
 
+    from .detection import DetectionEngine
+    from .faculty import FacultyService
+    from .mfa import MfaStore
+    from .soar import SoarEngine
+    from .threat_intel import ThreatIntel
+
+    detection = DetectionEngine(db_path)
+    detection.seed_builtin_rules()
+    threat_intel = ThreatIntel(db_path)
+    soar = SoarEngine(db_path)
+    faculty = FacultyService(db_path, platform=platform)
+    mfa = MfaStore(db_path)
+
     from .adapters import build_adapters
     from .mode import resolve_config
 
@@ -737,6 +756,11 @@ def load_domain(
         automation=automation,
         correlation=correlation,
         workflow=workflow,
+        detection=detection,
+        threat_intel=threat_intel,
+        soar=soar,
+        faculty=faculty,
+        mfa=mfa,
         mock_services=mocks,
     )
 
@@ -910,17 +934,24 @@ class SOCApplication:
             user = self.domain.platform.user_for_token(token)
         ctx = _Context(user=user, params={}, query=query, body=payload, token=token)
 
-        for route_method, pattern, min_role, handler in self._routes:
+        for route_method, pattern, min_role, handler, allowed in self._routes:
             if route_method != method:
                 continue
             match = pattern.match(path)
             if match is None:
                 continue
             ctx.params = match.groupdict()
-            if min_role is not None:
+            if min_role is not None or allowed is not None:
                 if user is None:
                     raise ApiError(401, "login required")
-                if ROLE_RANK.get(user.get("role"), 0) < ROLE_RANK[min_role]:
+                if allowed is not None:
+                    if user.get("role") not in allowed:
+                        raise ApiError(
+                            403,
+                            "this action needs one of these roles: "
+                            + ", ".join(allowed),
+                        )
+                elif ROLE_RANK.get(user.get("role"), 0) < ROLE_RANK[min_role]:
                     raise ApiError(
                         403, f"this action needs the {min_role} role or above"
                     )
@@ -1154,6 +1185,344 @@ class SOCApplication:
             raise ApiError(503, f"exercise packs unavailable: {exc}") from None
         return 200, {"items": items}, None
 
+
+    # -- detection / forensics / threat intel / topology / soar -------
+
+    def _mitre_items(self):
+        from .detection import MITRE_TECHNIQUES
+
+        return [
+            {"technique_id": tid, "tactic": tactic, "name": name}
+            for tid, (tactic, name) in sorted(MITRE_TECHNIQUES.items())
+        ]
+
+    def _detection_rules(self, ctx: _Context):
+        items = self.domain.detection.list_rules()
+        return 200, _page(list(items), ctx.query), None
+
+    def _detection_create(self, ctx: _Context):
+        from .detection import validate_rule
+
+        errors = validate_rule(ctx.body)
+        if errors:
+            raise ApiError(400, "; ".join(errors))
+        rule = self._mutate(ctx, "detection_create_rule",
+                             str(ctx.body.get("rule_id", "")),
+                             lambda: self.domain.detection.create_rule(ctx.body))
+        return 201, rule, None
+
+    def _detection_update(self, ctx: _Context):
+        rule = self._mutate(
+            ctx, "detection_update_rule", ctx.params["id"],
+            lambda: self.domain.detection.update_rule(ctx.params["id"], ctx.body))
+        return 200, rule, None
+
+    def _detection_delete(self, ctx: _Context):
+        deleted = self._mutate(
+            ctx, "detection_delete_rule", ctx.params["id"],
+            lambda: self.domain.detection.delete_rule(ctx.params["id"]))
+        if not deleted:
+            raise ApiError(404, "rule does not exist")
+        return 200, {"deleted": ctx.params["id"]}, None
+
+    def _detection_evaluate(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "detection_evaluate", "",
+            lambda: self.domain.detection.evaluate(
+                self.domain.store,
+                exercise_id=ctx.body.get("exercise_id") or None,
+                instance_id=ctx.body.get("instance_id") or None))
+        return 200, result, None
+
+    def _forensics_timeline(self, ctx: _Context):
+        from .forensics import build_timeline
+
+        return 200, build_timeline(
+            self.domain.store, self.domain.platform,
+            instance_id=ctx.query.get("instance_id") or None,
+            exercise_id=ctx.query.get("exercise_id") or None), None
+
+    def _forensics_report(self, ctx: _Context):
+        from .forensics import investigation_report, report_markdown
+
+        report = investigation_report(
+            self.domain.store, self.domain.platform,
+            instance_id=ctx.query.get("instance_id") or None,
+            exercise_id=ctx.query.get("exercise_id") or None)
+        report["markdown"] = report_markdown(report)
+        return 200, report, None
+
+    def _forensics_verify(self, ctx: _Context):
+        from .forensics import verify_evidence_integrity
+
+        evidence_id = str(ctx.body.get("evidence_id") or "")
+        if not evidence_id:
+            raise ApiError(400, "evidence_id is required")
+        content = ctx.body.get("content")
+        result = self._mutate(
+            ctx, "forensics_verify", evidence_id,
+            lambda: verify_evidence_integrity(
+                self.domain.platform, evidence_id,
+                content=content.encode() if isinstance(content, str) else None))
+        return 200, result, None
+
+    def _ioc_list(self, ctx: _Context):
+        items = self.domain.threat_intel.list_iocs(
+            active_only=ctx.query.get("active") in ("1", "true"),
+            ioc_type=ctx.query.get("type") or None)
+        return 200, _page(list(items), ctx.query), None
+
+    def _ioc_add(self, ctx: _Context):
+        ioc = self._mutate(ctx, "ioc_add", str(ctx.body.get("value", "")),
+                            lambda: self.domain.threat_intel.add_ioc(ctx.body))
+        return 201, ioc, None
+
+    def _ioc_import(self, ctx: _Context):
+        records = ctx.body.get("records")
+        if not isinstance(records, list):
+            raise ApiError(400, "records must be a list of IOC objects")
+        result = self._mutate(
+            ctx, "ioc_import", "",
+            lambda: self.domain.threat_intel.import_json(records))
+        return 200, result, None
+
+    def _ioc_match(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "ioc_match", "",
+            lambda: self.domain.threat_intel.match_events(
+                self.domain.store,
+                exercise_id=ctx.body.get("exercise_id") or None,
+                instance_id=ctx.body.get("instance_id") or None))
+        return 200, result, None
+
+    def _ioc_delete(self, ctx: _Context):
+        deleted = self._mutate(
+            ctx, "ioc_delete", ctx.params["id"],
+            lambda: self.domain.threat_intel.delete_ioc(ctx.params["id"]))
+        if not deleted:
+            raise ApiError(404, "IOC does not exist")
+        return 200, {"deleted": ctx.params["id"]}, None
+
+    def _topology(self, ctx: _Context):
+        from .topology import build_topology, layout_positions
+
+        config = None
+        lab = getattr(self.domain, "lab_config", None)
+        if lab is not None and hasattr(lab, "to_dict"):
+            config = lab.to_dict()
+        graph = build_topology(
+            self.domain.platform, self.domain.store,
+            instance_id=ctx.query.get("instance_id") or "PTI-01",
+            config=config)
+        graph["positions"] = layout_positions(graph["nodes"])
+        graph["mode"] = self.mode
+        return 200, graph, None
+
+    def _soar_playbooks(self, ctx: _Context):
+        return 200, {"items": self.domain.soar.list_playbooks()}, None
+
+    def _soar_add_playbook(self, ctx: _Context):
+        from .soar import validate_playbook
+
+        errors = validate_playbook(ctx.body)
+        if errors:
+            raise ApiError(400, "; ".join(errors))
+        playbook = self._mutate(
+            ctx, "soar_add_playbook", str(ctx.body.get("playbook_id", "")),
+            lambda: self.domain.soar.add_playbook(ctx.body))
+        return 201, playbook, None
+
+    def _soar_runs(self, ctx: _Context):
+        return 200, _page(list(self.domain.soar.list_runs()), ctx.query), None
+
+    def _soar_start(self, ctx: _Context):
+        run = self._mutate(
+            ctx, "soar_start_run", str(ctx.body.get("playbook_id", "")),
+            lambda: self.domain.soar.start_run(
+                str(ctx.body.get("playbook_id") or ""),
+                requester=ctx.actor,
+                incident_id=str(ctx.body.get("incident_id") or ""),
+                alert_id=str(ctx.body.get("alert_id") or ""),
+                exercise_id=str(ctx.body.get("exercise_id") or ""),
+                instance_id=str(ctx.body.get("instance_id") or "PTI-01")))
+        return 201, run, None
+
+    def _soar_advance(self, ctx: _Context):
+        run = self._mutate(
+            ctx, "soar_advance", ctx.params["id"],
+            lambda: self.domain.soar.advance_step(
+                ctx.params["id"], actor=ctx.actor,
+                note=str(ctx.body.get("note") or ""),
+                actor_role=ctx.user.get("role", ""),
+                approved_by=ctx.body.get("approved_by") or None,
+                approved_by_role=str(ctx.body.get("approved_by_role") or "")))
+        return 200, run, None
+
+    def _soar_cancel(self, ctx: _Context):
+        run = self._mutate(
+            ctx, "soar_cancel", ctx.params["id"],
+            lambda: self.domain.soar.cancel_run(
+                ctx.params["id"], actor=ctx.actor,
+                note=str(ctx.body.get("note") or "cancelled")))
+        return 200, run, None
+
+    def _ai_evaluate_full(self, ctx: _Context):
+        from .ai_eval import report_markdown, run_evaluation
+
+        result = run_evaluation()
+        result["markdown"] = report_markdown(result)
+        result["data"] = "synthetic labelled evaluation set"
+        return 200, result, None
+
+    # -- faculty --------------------------------------------------------
+
+    def _faculty_students(self, ctx: _Context):
+        items = self.domain.faculty.list_students(
+            ctx.query.get("class_group") or None)
+        return 200, _page(list(items), ctx.query), None
+
+    def _faculty_create_student(self, ctx: _Context):
+        student = self._mutate(
+            ctx, "faculty_create_student", str(ctx.body.get("username", "")),
+            lambda: self.domain.faculty.create_student(
+                str(ctx.body.get("username") or ""),
+                str(ctx.body.get("display_name") or ""),
+                str(ctx.body.get("class_group") or ""),
+                password=ctx.body.get("password") or None,
+                strong_password=self.laboratory))
+        return 201, student, None
+
+    def _faculty_import_students(self, ctx: _Context):
+        csv_text = ctx.body.get("csv")
+        if not isinstance(csv_text, str) or not csv_text.strip():
+            raise ApiError(400, "csv text is required")
+        result = self._mutate(
+            ctx, "faculty_import_students", "",
+            lambda: self.domain.faculty.import_students_csv(csv_text))
+        return 200, result, None
+
+    def _faculty_assignments(self, ctx: _Context):
+        if ctx.user.get("role") == "student":
+            items = self.domain.faculty.list_assignments(
+                student_username=ctx.actor)
+        else:
+            items = self.domain.faculty.list_assignments(
+                class_group=ctx.query.get("class_group") or None)
+        return 200, _page(list(items), ctx.query), None
+
+    def _faculty_create_assignment(self, ctx: _Context):
+        assignment = self._mutate(
+            ctx, "faculty_create_assignment", str(ctx.body.get("title", "")),
+            lambda: self.domain.faculty.create_assignment(
+                str(ctx.body.get("title") or ""),
+                str(ctx.body.get("exercise_pack_id") or ""),
+                class_group=str(ctx.body.get("class_group") or ""),
+                student_usernames=ctx.body.get("student_usernames"),
+                due_at=ctx.body.get("due_at") or None,
+                rubric=ctx.body.get("rubric"),
+                created_by=ctx.actor))
+        return 201, assignment, None
+
+    def _faculty_record_result(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "faculty_record_result",
+            str(ctx.body.get("student_username", "")),
+            lambda: self.domain.faculty.record_result(
+                str(ctx.body.get("assignment_id") or ""),
+                str(ctx.body.get("student_username") or ""),
+                ctx.body.get("scores") or {},
+                assessor=ctx.actor,
+                notes=str(ctx.body.get("notes") or ""),
+                exercise_id=str(ctx.body.get("exercise_id") or "")))
+        return 200, result, None
+
+    def _faculty_report(self, ctx: _Context):
+        if ctx.user.get("role") == "student":
+            report = self.domain.faculty.student_results(ctx.actor)
+            return 200, report, None
+        class_group = ctx.query.get("class_group") or None
+        assignment_id = ctx.query.get("assignment_id") or None
+        if not class_group and not assignment_id:
+            assignments = self.domain.faculty.list_assignments()
+            if assignments:
+                assignment_id = assignments[0]["assignment_id"]
+            else:
+                return 200, {"markdown": "No assignments yet.",
+                             "csv": "", "students": 0,
+                             "assignments": 0, "submitted": 0}, None
+        report = self.domain.faculty.class_report(
+            class_group=class_group,
+            assignment_id=assignment_id,
+            include_ranking=ctx.query.get("ranking") in ("1", "true"))
+        report["markdown"] = self.domain.faculty.performance_report_markdown(
+            class_group=class_group, assignment_id=assignment_id)
+        report["csv"] = self.domain.faculty.performance_report_csv(
+            class_group=class_group, assignment_id=assignment_id)
+        return 200, report, None
+
+    # -- MFA / sessions / security --------------------------------------
+
+    def _mfa_status(self, ctx: _Context):
+        return 200, self.domain.mfa.status(ctx.actor), None
+
+    def _mfa_enrol(self, ctx: _Context):
+        result = self._mutate(ctx, "mfa_enrol", ctx.actor,
+                               lambda: self.domain.mfa.enrol(ctx.actor))
+        return 200, result, None
+
+    def _mfa_confirm(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "mfa_confirm", ctx.actor,
+            lambda: self.domain.mfa.confirm_enrolment(
+                ctx.actor, str(ctx.body.get("code") or "")))
+        return 200, result, None
+
+    def _mfa_disable(self, ctx: _Context):
+        if not self.domain.platform.verify_password(
+                ctx.actor, str(ctx.body.get("password") or "")):
+            raise ApiError(403, "password confirmation required")
+        result = self._mutate(ctx, "mfa_disable", ctx.actor,
+                               lambda: self.domain.mfa.disable(ctx.actor))
+        return 200, result, None
+
+    def _mfa_reset(self, ctx: _Context):
+        username = str(ctx.body.get("username") or "")
+        if not username:
+            raise ApiError(400, "username is required")
+        result = self._mutate(ctx, "mfa_reset", username,
+                               lambda: self.domain.mfa.admin_reset(username))
+        return 200, result, None
+
+    def _sessions(self, ctx: _Context):
+        return 200, {"items": self.domain.platform.list_sessions(ctx.actor)}, None
+
+    def _sessions_revoke(self, ctx: _Context):
+        revoked = self._mutate(
+            ctx, "sessions_revoke_all", ctx.actor,
+            lambda: self.domain.platform.revoke_all_sessions(
+                ctx.actor, except_token=ctx.token))
+        return 200, {"revoked": revoked}, None
+
+    def _security_status(self, ctx: _Context):
+        from .tls_config import tls_settings, tls_status
+
+        config = getattr(self.domain, "lab_config", None)
+        settings = tls_settings(config)
+        host = getattr(self, "bind_host", DEFAULT_HOST)
+        security = getattr(config, "security", None)
+        return 200, {
+            "mode": self.mode,
+            "tls": tls_status(settings, host=host,
+                              laboratory=self.laboratory),
+            "mfa_required_roles": list(
+                getattr(security, "mfa_required_roles", ()) or ()),
+            "session_idle_minutes": getattr(
+                security, "session_idle_minutes", 30),
+            "session_absolute_hours": getattr(
+                security, "session_absolute_hours", 12),
+            "mfa_enrolled": self.domain.mfa.is_confirmed(ctx.actor),
+        }, None
+
     def _demo_data(self) -> bool:
         try:
             return _truthy(self.domain.platform.get_setting("demo_data", False))
@@ -1223,12 +1592,14 @@ class SOCApplication:
     def _build_routes(self):
         routes = []
 
-        def add(method, pattern, min_role, handler):
-            routes.append((method, re.compile(f"^{pattern}$"), min_role, handler))
+        def add(method, pattern, min_role, handler, allowed=None):
+            routes.append(
+                (method, re.compile(f"^{pattern}$"), min_role, handler, allowed)
+            )
 
         add("POST", r"/api/login", None, self._login)
-        add("POST", r"/api/logout", "viewer", self._logout)
-        add("GET", r"/api/me", "viewer", lambda ctx: (200, ctx.user, None))
+        add("POST", r"/api/logout", None, self._logout, allowed=ALL_ROLES)
+        add("GET", r"/api/me", None, lambda ctx: (200, ctx.user, None), allowed=ALL_ROLES)
         add("GET", r"/api/overview", "viewer", self._overview)
         add("GET", r"/api/health", "viewer", self._health)
         add("GET", r"/api/assets", "viewer", self._list_assets)
@@ -1296,6 +1667,71 @@ class SOCApplication:
         add("GET", r"/api/wazuh/health", "viewer", self._wazuh_health)
         add("GET", r"/api/profiles", "viewer", self._profiles)
         add("GET", r"/api/exercise-packs", "viewer", self._exercise_packs)
+
+        # Detection engineering
+        add("GET", r"/api/detection/rules", "viewer", self._detection_rules)
+        add("POST", r"/api/detection/rules", "analyst", self._detection_create)
+        add("PUT", r"/api/detection/rules/(?P<id>[^/]+)", "analyst",
+            self._detection_update)
+        add("DELETE", r"/api/detection/rules/(?P<id>[^/]+)", "analyst",
+            self._detection_delete)
+        add("POST", r"/api/detection/evaluate", "analyst",
+            self._detection_evaluate)
+        add("GET", r"/api/detection/mitre", "viewer",
+            lambda ctx: (200, {"items": self._mitre_items()}, None))
+        # Forensics
+        add("GET", r"/api/forensics/timeline", "viewer", self._forensics_timeline)
+        add("GET", r"/api/forensics/report", "viewer", self._forensics_report)
+        add("POST", r"/api/forensics/verify", "analyst", self._forensics_verify)
+        # Threat intelligence
+        add("GET", r"/api/threat-intel/iocs", "viewer", self._ioc_list)
+        add("POST", r"/api/threat-intel/iocs", "analyst", self._ioc_add)
+        add("POST", r"/api/threat-intel/import", "analyst", self._ioc_import)
+        add("POST", r"/api/threat-intel/match", "analyst", self._ioc_match)
+        add("DELETE", r"/api/threat-intel/iocs/(?P<id>[^/]+)", "analyst",
+            self._ioc_delete)
+        # Topology
+        add("GET", r"/api/topology", "viewer", self._topology)
+        # SOAR
+        add("GET", r"/api/soar/playbooks", "viewer", self._soar_playbooks)
+        add("POST", r"/api/soar/playbooks", "analyst", self._soar_add_playbook)
+        add("GET", r"/api/soar/runs", "viewer", self._soar_runs)
+        add("POST", r"/api/soar/runs", "analyst", self._soar_start)
+        add("POST", r"/api/soar/runs/(?P<id>[^/]+)/advance", "analyst",
+            self._soar_advance)
+        add("POST", r"/api/soar/runs/(?P<id>[^/]+)/cancel", "analyst",
+            self._soar_cancel)
+        # AI evaluation (full)
+        add("GET", r"/api/ai/evaluate-full", "viewer", self._ai_evaluate_full)
+        # Faculty console
+        add("GET", r"/api/faculty/students", None, self._faculty_students,
+            allowed=("admin", "faculty"))
+        add("POST", r"/api/faculty/students", None, self._faculty_create_student,
+            allowed=("admin", "faculty"))
+        add("POST", r"/api/faculty/students/import", None,
+            self._faculty_import_students, allowed=("admin", "faculty"))
+        add("GET", r"/api/faculty/assignments", None, self._faculty_assignments,
+            allowed=("admin", "faculty", "student"))
+        add("POST", r"/api/faculty/assignments", None,
+            self._faculty_create_assignment, allowed=("admin", "faculty"))
+        add("POST", r"/api/faculty/results", None, self._faculty_record_result,
+            allowed=("admin", "faculty"))
+        add("GET", r"/api/faculty/report", None, self._faculty_report,
+            allowed=("admin", "faculty", "student"))
+        # MFA + sessions + security status
+        add("GET", r"/api/mfa/status", None, self._mfa_status,
+            allowed=ALL_ROLES)
+        add("POST", r"/api/mfa/enrol", None, self._mfa_enrol,
+            allowed=ALL_ROLES)
+        add("POST", r"/api/mfa/confirm", None, self._mfa_confirm,
+            allowed=ALL_ROLES)
+        add("POST", r"/api/mfa/disable", None, self._mfa_disable,
+            allowed=ALL_ROLES)
+        add("POST", r"/api/mfa/reset", "admin", self._mfa_reset)
+        add("GET", r"/api/sessions", None, self._sessions, allowed=ALL_ROLES)
+        add("POST", r"/api/sessions/revoke-all", None, self._sessions_revoke,
+            allowed=ALL_ROLES)
+        add("GET", r"/api/security", "viewer", self._security_status)
         add("GET", r"/api/settings", "admin", self._get_settings)
         add("PUT", r"/api/settings", "admin", self._put_settings)
         add("GET", r"/api/audit", "admin", self._list_audit)
@@ -1325,6 +1761,38 @@ class SOCApplication:
         password = ctx.body.get("password", "")
         if not isinstance(username, str) or not isinstance(password, str):
             raise ApiError(400, "username and password must be text")
+        # MFA gate: confirmed enrolment always requires a code;
+        # configured required roles must enrol first (CLI: mfa enrol).
+        mfa = getattr(self.domain, "mfa", None)
+        if mfa is not None and self.domain.platform.verify_password(
+            username, password
+        ):
+            role = next(
+                (u["role"] for u in self.domain.platform.list_users()
+                 if u["username"] == username), "")
+            required = ()
+            config = getattr(self.domain, "lab_config", None)
+            security = getattr(config, "security", None)
+            if security is not None:
+                required = tuple(
+                    getattr(security, "mfa_required_roles", ()) or ()
+                )
+            if mfa.is_confirmed(username):
+                code = str(ctx.body.get("mfa_code") or "")
+                if not code:
+                    raise ApiError(
+                        401, "mfa_code required: enter the code from "
+                        "your authenticator app")
+                if not mfa.verify(username, code).get("verified"):
+                    self._login_failures.setdefault(
+                        str(username), []).append(now)
+                    ctx.user = {"username": username}
+                    self._audit(ctx, "login_mfa", username, "failure")
+                    raise ApiError(401, "invalid MFA code")
+            elif role in required:
+                raise ApiError(
+                    403, "MFA enrolment required for your role; ask an "
+                    "administrator to enrol you (CLI: mfa enrol)")
         token = self.domain.platform.authenticate(username, password)
         if token is None:
             self._login_failures.setdefault(str(username), []).append(now)
@@ -1337,6 +1805,7 @@ class SOCApplication:
         self._audit(ctx, "login", username, "success")
         cookie = (
             f"{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/"
+            + ("; Secure" if getattr(self, "tls_enabled", False) else "")
         )
         return 200, user, {"Set-Cookie": cookie}
 
@@ -2031,6 +2500,7 @@ def make_server(
     *,
     db_path: str | Path = "soc.db",
     web_dir: str | Path | None = None,
+    ssl_context: Any = None,
 ) -> ThreadingHTTPServer:
     """Wrap a SOCApplication in a ThreadingHTTPServer (loopback default)."""
     application = app or SOCApplication(db_path, web_dir=web_dir)
@@ -2078,4 +2548,11 @@ def make_server(
         def log_message(self, format, *args):  # keep the console quiet
             pass
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    application.bind_host = host
+    application.tls_enabled = ssl_context is not None
+    if ssl_context is not None:
+        server.socket = ssl_context.wrap_socket(
+            server.socket, server_side=True
+        )
+    return server

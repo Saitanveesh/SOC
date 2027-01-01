@@ -34,7 +34,7 @@ flowchart TD
 | 6 | Simulated company network | Identity, services and monitoring validated | Deferred |
 | 7 | Ansible, VM templates and repeatable recovery | Rebuild reference lab from documented steps | Deferred |
 | 8 | Management interface (stdlib backend + vanilla JS console, decision D14) | Integration tests and role access checks | Platform software built for local/demo use; lab integration deferred to pilot |
-| 9 | Capacity test and staged expansion | Faculty approval and measured capacity | Deferred |
+| 9 | Capacity test and staged expansion | Faculty approval and measured capacity | Simulated capacity measured (docs/capacity.md); real measurement needs lab |
 
 macOS is not a dependency of any phase. FreeBSD or Android emulation can be explored later if resources allow.
 
@@ -45,3 +45,5 @@ Local foundation development (configuration, monitoring formats, offline log imp
 ## Long-term tools
 
 Proxmox, Docker, OPNsense, Wazuh, Suricata, Zeek, Sysmon, Linux Auditd, Kali Linux, Ansible and MITRE ATT&CK remain the proposed infrastructure baseline. Select exact supported versions after the survey. Keep AI optional, with a manual fallback.
+
+Extension software (detection, forensics, threat intel, topology, SOAR, faculty, MFA/TLS) is built and automated-tested; see extensions.md. Physical validation remains blocked on the lab.

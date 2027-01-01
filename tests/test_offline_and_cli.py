@@ -9,7 +9,9 @@ Precise relaxations exist for local/lab services: ``http.server``
 only by ``src/soc/server.py`` (loopback by default) and
 ``http.client`` only by ``ai_service.py`` (local model, refuses
 non-local endpoints), ``proxmox.py`` and ``wazuh.py`` (real lab
-API clients, HTTPS + private/allowlisted hosts only). Everything
+API clients, HTTPS + private/allowlisted hosts only), and
+``urllib.parse`` (text parsing only, no network) in ``mfa.py`` and
+``threat_intel.py``. Everything
 else network- or shell-shaped stays banned everywhere.
 """
 
@@ -38,8 +40,13 @@ ALLOWED_HTTP_IMPORTS = {
 BANNED_CALLS = {"system", "popen", "eval", "exec"}
 
 
+ALLOWED_URLLIB_PARSE = {"mfa.py", "threat_intel.py"}
+
+
 def _import_problems(path, module_name):
     top = module_name.split(".")[0]
+    if module_name == "urllib.parse" and path.name in ALLOWED_URLLIB_PARSE:
+        return []
     if top in BANNED_MODULES:
         return [f"{path.name}: imports {module_name}"]
     if top == "http" and module_name not in ALLOWED_HTTP_IMPORTS.get(
