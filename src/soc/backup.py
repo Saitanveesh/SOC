@@ -49,6 +49,7 @@ from typing import Any
 MANIFEST_SUFFIX = ".manifest.json"
 MANIFEST_SCHEMA = "soc-backup-manifest/1"
 _BUSY_TIMEOUT_MS = 5000
+MAX_MANIFEST_BYTES = 1024 * 1024
 
 
 def _now_text() -> str:
@@ -201,7 +202,10 @@ def create_backup(
             f"backup destination already exists: {destination} "
             "(pass overwrite=True to replace it)"
         )
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"backup failed: {exc}") from None
     tmp = destination.with_name(
         destination.name + f".tmp-{uuid.uuid4().hex[:8]}"
     )
@@ -331,6 +335,10 @@ def verify_backup(
     if sidecar.is_file():
         report["manifest_present"] = True
         report["manifest"] = str(sidecar)
+        if sidecar.stat().st_size > MAX_MANIFEST_BYTES:
+            errors.append("manifest sidecar is implausibly large; "
+                          "refusing to parse it")
+            return report
         try:
             manifest = json.loads(sidecar.read_text(encoding="utf-8"))
             if not isinstance(manifest, dict):
@@ -351,8 +359,26 @@ def verify_backup(
             )
         if manifest.get("size_bytes") not in (None, report["size_bytes"]):
             errors.append("backup file size does not match the manifest")
-        if manifest.get("tables") != facts["tables"]:
+        tables = manifest.get("tables")
+        if not isinstance(tables, dict) or not all(
+                isinstance(k, str) and isinstance(v, int)
+                and not isinstance(v, bool) and v >= 0
+                for k, v in tables.items()):
+            errors.append("manifest table counts are malformed")
+        elif tables != facts["tables"]:
             errors.append("table row counts do not match the manifest")
+        if manifest.get("total_rows") not in (None, facts["total_rows"]):
+            errors.append("manifest total_rows does not match the backup")
+        created = manifest.get("created_at")
+        if created is not None:
+            try:
+                parsed = datetime.fromisoformat(
+                    str(created).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    raise ValueError("naive")
+            except ValueError:
+                errors.append("manifest created_at is not a "
+                              "time-zone-aware ISO timestamp")
         if manifest.get("user_version") != facts["user_version"]:
             errors.append("user_version does not match the manifest")
         if manifest.get("schema_sha256") != facts["schema_sha256"]:
@@ -368,12 +394,16 @@ def restore_backup(
     dest: str | Path,
     *,
     overwrite: bool = False,
+    require_manifest: bool = False,
 ) -> dict:
     """Restore ``backup_path`` onto ``dest`` after full verification.
 
     Refuses (leaving ``dest`` untouched) when the backup fails
     verification, when ``dest`` exists and ``overwrite`` is false, or
     when another connection holds an exclusive lock on ``dest``.
+    ``require_manifest=True`` (recommended for laboratory restores)
+    refuses a backup whose manifest sidecar is missing, so a
+    tampered file cannot be restored by deleting its manifest.
     """
     source = Path(backup_path)
     destination = Path(dest)
@@ -381,7 +411,7 @@ def restore_backup(
         raise ValueError("cannot restore onto an in-memory database")
     if source.resolve() == destination.resolve():
         raise ValueError("restore destination must differ from the backup")
-    check = verify_backup(source)
+    check = verify_backup(source, require_manifest=require_manifest)
     if not check["ok"]:
         raise ValueError(
             "backup failed verification, restore refused and the "
@@ -392,7 +422,10 @@ def restore_backup(
             f"destination already exists: {destination} "
             "(pass overwrite=True to replace it; stop the server first)"
         )
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"restore failed: {exc}") from None
     if destination.exists():
         # A held write lock means something is actively using the
         # destination; replacing the file under it would corrupt
@@ -414,6 +447,10 @@ def restore_backup(
     tmp = destination.with_name(
         destination.name + f".restore-{uuid.uuid4().hex[:8]}"
     )
+    # TOCTOU guard: the file verified above must be the file copied.
+    if _sha256_file(source) != check["sha256"]:
+        raise ValueError(
+            "backup file changed after verification; restore refused")
     try:
         src_db = _connect(source, read_only=True)
         try:
@@ -439,6 +476,12 @@ def restore_backup(
             raise ValueError(
                 "restored copy row counts do not match the backup; "
                 "destination left untouched"
+            )
+        if (facts["schema_sha256"] != check["schema_sha256"]
+                or facts["user_version"] != check["user_version"]):
+            raise ValueError(
+                "restored copy schema/version does not match the "
+                "backup; destination left untouched"
             )
         # Move sidecars of the replaced database aside *before* the
         # rename: removing them afterwards leaves a crash window in

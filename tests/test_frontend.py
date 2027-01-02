@@ -67,10 +67,10 @@ class FrontendFilesTest(unittest.TestCase):
         self.assertIn('href="styles.css"', self.html)
         self.assertIn('src="app.js"', self.html)
 
-    def test_twentyseven_nav_pages(self):
+    def test_thirtytwo_nav_pages(self):
         nav = re.findall(r'data-page="([a-z]+)"', self.html)
-        self.assertEqual(len(nav), 27, nav)
-        self.assertEqual(len(set(nav)), 27)
+        self.assertEqual(len(nav), 32, nav)
+        self.assertEqual(len(set(nav)), 32)
         for title in NAV_PAGES:
             self.assertIn(title, self.html)
             self.assertIn(title, self.js)  # PAGES map keeps titles in sync

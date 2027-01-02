@@ -15,11 +15,16 @@ Finding types: ``unmonitored_asset``, ``missing_control``,
 
 from __future__ import annotations
 
+import copy
 import hashlib
+from datetime import datetime, timezone
 from typing import Any
 
 from .knowledge_graph import KnowledgeGraph
-from .twin_entities import EntityStore, effective_provenance, parse_time
+from .twin_entities import (
+    EntityStore, compare_states, effective_provenance, parse_time,
+    provenance_display, state_parts,
+)
 
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 SEVERITY_WEIGHT = {"critical": 25, "high": 15, "medium": 8,
@@ -432,4 +437,360 @@ def analyze_exposure(
         "provenance": "observed" if findings else "unknown",
         "basis": "findings derive only from supplied twin/coverage/"
                  "baseline/inventory records; nothing was probed",
+    }
+
+
+def configuration_drift(registered: Any, observed: Any, *,
+                        now: Any = None,
+                        stale_after_seconds: float = 900,
+                        ignore_fields: Any = ("event_count",
+                                              "last_event_kind")) -> dict:
+    """Registered (configured) vs observed configuration drift.
+
+    Both sides accept an EntityStore, state dict or entity list.
+    Every difference carries both values with source, timestamp and
+    provenance display for each side. Kinds:
+
+    - ``value_mismatch``: fresh observed value differs from the
+      registered value -- the only confirmed drift.
+    - ``outdated_observed``: the observed side is stale, so the
+      mismatch may already be gone; unconfirmed.
+    - ``inferred_only``: the differing side is inferred; listed as
+      inferred-unconfirmed, never confirmed drift.
+    - ``future_dated``: a future timestamp (clock skew); unconfirmed.
+    - ``missing_observed``: registered entity/field with no observed
+      counterpart -- unavailable evidence, not proof of removal.
+    - ``unregistered_observed``: observed entity/field/edge with no
+      registered counterpart.
+    - ``missing_observed_relationship`` /
+      ``unregistered_observed_relationship``: same for edges.
+
+    No relationship or entity is invented to complete either side.
+    """
+    moment = parse_time(now) or datetime.now(timezone.utc)
+    ignore = set(ignore_fields or ())
+    reg_entities, reg_rels = state_parts(registered)
+    obs_entities, obs_rels = state_parts(observed)
+    reg = {str(e["id"]): e for e in reg_entities
+           if e.get("id") and not e.get("deleted")}
+    obs = {str(e["id"]): e for e in obs_entities
+           if e.get("id") and not e.get("deleted")}
+    drift: list[dict] = []
+
+    def field_prov(entity: dict, field: str) -> dict:
+        return (entity.get("field_provenance") or {}).get(field) or {}
+
+    def side(entity: dict | None, field: str | None) -> dict:
+        if entity is None:
+            return {"value": None, "provenance": "unknown",
+                    "provenance_display": "unavailable",
+                    "source": None, "timestamp": None}
+        prov = field_prov(entity, field) if field else {}
+        return {
+            "value": (entity.get("attributes") or {}).get(field)
+            if field else None,
+            "provenance": prov.get("provenance")
+            or entity.get("provenance") or "unknown",
+            "provenance_display": provenance_display(
+                entity, moment, stale_after_seconds),
+            "source": prov.get("source"),
+            "timestamp": prov.get("timestamp")
+            or entity.get("last_seen"),
+        }
+
+    for eid in sorted(set(reg) | set(obs)):
+        reg_e, obs_e = reg.get(eid), obs.get(eid)
+        if reg_e is not None and obs_e is None:
+            drift.append({
+                "entity_id": eid, "field": None,
+                "kind": "missing_observed", "confirmed": False,
+                "registered": side(reg_e, None),
+                "observed": side(None, None),
+                "basis": "registered but never observed; current "
+                         "state unavailable, not confirmed removed"})
+            continue
+        if obs_e is not None and reg_e is None:
+            label = effective_provenance(obs_e, moment,
+                                         stale_after_seconds)
+            drift.append({
+                "entity_id": eid, "field": None,
+                "kind": "unregistered_observed",
+                "confirmed": label == "observed",
+                "registered": side(None, None),
+                "observed": side(obs_e, None),
+                "basis": "observed entity has no registered "
+                         "counterpart"})
+            continue
+        assert reg_e is not None and obs_e is not None
+        reg_attrs = reg_e.get("attributes") or {}
+        obs_attrs = obs_e.get("attributes") or {}
+        for field in sorted((set(reg_attrs) | set(obs_attrs)) - ignore):
+            if reg_attrs.get(field) == obs_attrs.get(field):
+                continue
+            reg_side, obs_side = side(reg_e, field), side(obs_e, field)
+            obs_stamp = parse_time(obs_side["timestamp"])
+            future = obs_stamp is not None and (
+                obs_stamp - moment).total_seconds() > 300
+            obs_label = effective_provenance(
+                obs_e, moment, stale_after_seconds)
+            field_label = obs_side["provenance"]
+            if field not in obs_attrs:
+                kind, confirmed = "missing_observed", False
+            elif field not in reg_attrs:
+                kind = "unregistered_observed"
+                confirmed = field_label == "observed" and not future
+            elif future:
+                kind, confirmed = "future_dated", False
+            elif field_label == "inferred" or obs_label == "inferred":
+                kind, confirmed = "inferred_only", False
+            elif obs_label == "stale":
+                kind, confirmed = "outdated_observed", False
+            elif field_label == "observed":
+                kind, confirmed = "value_mismatch", True
+            else:
+                # Registered-vs-registered (or unknown) difference:
+                # a records disagreement, not observed drift.
+                kind, confirmed = "records_mismatch", False
+            drift.append({
+                "entity_id": eid, "field": field, "kind": kind,
+                "confirmed": confirmed,
+                "registered": reg_side, "observed": obs_side,
+                "clock_skew": future,
+                "basis": {
+                    "value_mismatch": "fresh observed value differs "
+                                      "from the registered value",
+                    "outdated_observed": "observed side is outdated "
+                                         "(stale); mismatch may "
+                                         "already be resolved",
+                    "inferred_only": "differing value is inferred-"
+                                     "unconfirmed, not observed",
+                    "future_dated": "future-dated claim; clock skew",
+                    "missing_observed": "registered field has no "
+                                        "observed value",
+                    "unregistered_observed": "observed field is not "
+                                             "registered",
+                    "records_mismatch": "neither side is a fresh "
+                                        "observation",
+                }[kind],
+            })
+
+    def rel_key(rel: dict) -> str:
+        return str(rel.get("id") or
+                   f"{rel.get('source_id')}|{rel.get('type')}"
+                   f"|{rel.get('target_id')}")
+
+    reg_rel = {rel_key(r): r for r in reg_rels if not r.get("deleted")}
+    obs_rel = {rel_key(r): r for r in obs_rels if not r.get("deleted")}
+    for rid in sorted(set(reg_rel) | set(obs_rel)):
+        if rid in reg_rel and rid in obs_rel:
+            continue
+        if rid in reg_rel:
+            drift.append({
+                "entity_id": reg_rel[rid].get("source_id"),
+                "relationship_id": rid, "field": None,
+                "kind": "missing_observed_relationship",
+                "confirmed": False,
+                "registered": {"provenance":
+                               reg_rel[rid].get("provenance"),
+                               "provenance_display":
+                               provenance_display(reg_rel[rid], moment)},
+                "observed": {"provenance": "unknown",
+                             "provenance_display": "unavailable"},
+                "basis": "registered relationship not observed; "
+                         "absence is not proof it is gone"})
+        else:
+            rel = obs_rel[rid]
+            stamp = parse_time(rel.get("timestamp"))
+            future = stamp is not None and (
+                stamp - moment).total_seconds() > 300
+            drift.append({
+                "entity_id": rel.get("source_id"),
+                "relationship_id": rid, "field": None,
+                "kind": "future_dated" if future else
+                        "unregistered_observed_relationship",
+                "confirmed": rel.get("provenance") == "observed"
+                and not future,
+                "registered": {"provenance": "unknown",
+                               "provenance_display": "unavailable"},
+                "observed": {"provenance": rel.get("provenance"),
+                             "provenance_display":
+                             provenance_display(rel, moment)},
+                "clock_skew": future,
+                "basis": "observed relationship has no registered "
+                         "counterpart" if not future else
+                         "future-dated edge; clock skew, unconfirmed"})
+    by_kind: dict[str, int] = {}
+    for item in drift:
+        by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + 1
+    return {
+        "drift": drift,
+        "summary": {
+            "total": len(drift), "by_kind": by_kind,
+            "confirmed_drift": sum(1 for d in drift if d["confirmed"]),
+            "unconfirmed": sum(1 for d in drift if not d["confirmed"]),
+            "registered_entities": len(reg),
+            "observed_entities": len(obs),
+        },
+        "provenance": "observed" if any(d["confirmed"] for d in drift)
+        else "unknown",
+        "basis": "registered side compared with observed side only; "
+                 "missing observation is unavailable evidence, "
+                 "inferred and outdated differences are unconfirmed",
+    }
+
+
+_CONTROL_OPS = ("add_control", "remove_control", "disable_control",
+                "enable_control")
+
+
+def control_change_impact(state: Any, change: dict, *,
+                          now: Any = None,
+                          stale_after_seconds: float = 900,
+                          expected_controls: dict | None = None) -> dict:
+    """Defensive what-if for one control change. Prediction only.
+
+    ``change``: ``{"op": add_control|remove_control|disable_control|
+    enable_control, "entity_id": ... (or "entity_ids": [...]),
+    "control": name (or "control_id": ...)}``. The state is cloned,
+    the predicted control edge/attribute applied to the clone, and
+    exposure recomputed. Output is labelled ``prediction`` with
+    ``confirmed: False`` throughout; the input state is never
+    modified and nothing is executed against infrastructure.
+    Unknown entities are reported unavailable, never invented.
+    """
+    if not isinstance(change, dict):
+        raise ValueError("change must be an object")
+    op = str(change.get("op") or "").strip().lower()
+    if op not in _CONTROL_OPS:
+        raise ValueError(f"op must be one of {', '.join(_CONTROL_OPS)}")
+    control_name = str(change.get("control")
+                       or change.get("control_name") or "").strip()
+    control_id = str(change.get("control_id") or "").strip()
+    if not control_name and not control_id:
+        raise ValueError("change needs control name or control_id")
+    if not control_id:
+        control_id = f"control:name={control_name.lower()}"
+    if not control_name:
+        control_name = control_id.split("=", 1)[-1]
+    entity_ids = [str(x) for x in (change.get("entity_ids") or [])]
+    if change.get("entity_id"):
+        entity_ids.append(str(change["entity_id"]))
+    if not entity_ids:
+        raise ValueError("change needs entity_id or entity_ids")
+
+    entities, relationships = state_parts(state)
+    before_state = {"entities": copy.deepcopy(entities),
+                    "relationships": copy.deepcopy(relationships)}
+    after_state = copy.deepcopy(before_state)
+    known = {str(e["id"]) for e in after_state["entities"] if e.get("id")}
+    missing = [eid for eid in entity_ids if eid not in known]
+    targets = [eid for eid in entity_ids if eid in known]
+
+    adding = op in ("add_control", "enable_control")
+    if adding and control_id not in known:
+        after_state["entities"].append({
+            "id": control_id, "entity_id": control_id,
+            "type": "control", "entity_type": "control",
+            "attributes": {"name": control_name, "status": "predicted"},
+            "field_provenance": {},
+            "provenance": "inferred", "confirmed": False,
+            "predicted": True,
+        })
+    normalised = control_name.lower().replace(" ", "_")
+    for entity in after_state["entities"]:
+        if str(entity.get("id")) not in targets:
+            continue
+        attrs = entity.setdefault("attributes", {})
+        declared = [str(c) for c in (attrs.get("controls") or [])]
+        if adding and normalised not in {
+                c.lower().replace(" ", "_") for c in declared}:
+            declared.append(normalised)
+        if not adding:
+            declared = [c for c in declared
+                        if c.lower().replace(" ", "_") != normalised]
+        attrs["controls"] = declared
+        if normalised == "mfa":
+            attrs["mfa"] = adding
+        if normalised == "endpoint_agent" and adding:
+            attrs["monitored"] = True
+    if adding:
+        existing = {(r.get("source_id"), r.get("target_id"))
+                    for r in after_state["relationships"]}
+        for eid in targets:
+            if (eid, control_id) not in existing:
+                after_state["relationships"].append({
+                    "id": f"{eid}|has_control|{control_id}",
+                    "source_id": eid, "target_id": control_id,
+                    "type": "has_control", "attributes": {},
+                    "provenance": "inferred", "confirmed": False,
+                    "predicted": True,
+                })
+    else:
+        after_state["relationships"] = [
+            r for r in after_state["relationships"]
+            if not (str(r.get("type") or r.get("rel_type"))
+                    in ("has_control", "protected_by")
+                    and r.get("source_id") in targets
+                    and (r.get("target_id") == control_id
+                         or normalised in str(
+                             r.get("target_id")).lower()))]
+
+    before = analyze_exposure(
+        before_state, now=now, stale_after_seconds=stale_after_seconds,
+        expected_controls=expected_controls)
+    after = analyze_exposure(
+        after_state, now=now, stale_after_seconds=stale_after_seconds,
+        expected_controls=expected_controls)
+    before_ids = {f["finding_id"] for f in before["findings"]}
+    after_ids = {f["finding_id"] for f in after["findings"]}
+    resolved = [f for f in before["findings"]
+                if f["finding_id"] not in after_ids]
+    introduced = [f for f in after["findings"]
+                  if f["finding_id"] not in before_ids]
+    graph = KnowledgeGraph(before_state, now=now)
+    affected: set[str] = set(targets)
+    for seed in targets + ([control_id] if control_id in graph.nodes
+                           else []):
+        try:
+            result = graph.neighbours(seed, depth=2, limit=1000)
+            affected.update(result["node_ids"])
+        except ValueError:
+            continue
+    comparison = compare_states(before_state, after_state, now=now,
+                                stale_after_seconds=stale_after_seconds)
+    return {
+        "label": "prediction",
+        "predicted": True,
+        "confirmed": False,
+        "provenance": "inferred",
+        "provenance_display": "inferred-unconfirmed",
+        "change": {"op": op, "entity_ids": entity_ids,
+                   "control": control_name, "control_id": control_id},
+        "missing_entities": missing,
+        "affected_entity_ids": sorted(affected),
+        "exposure_before": before["summary"],
+        "exposure_after_predicted": after["summary"],
+        "weighted_score_delta": (
+            after["summary"]["weighted_score"]
+            - before["summary"]["weighted_score"]),
+        "findings_resolved_predicted": resolved,
+        "findings_introduced_predicted": introduced,
+        "state_comparison": comparison,
+        "operational_risks": [
+            "prediction assumes the control is actually deployed "
+            "and observed afterwards; configuration alone does not "
+            "close a finding",
+            "removing/disabling a control may blind detection "
+            "before any replacement is validated",
+        ] if not adding else [
+            "prediction assumes the control is actually deployed "
+            "and observed afterwards; configuration alone does not "
+            "close a finding",
+            "new control may add load or false positives; validate "
+            "in the lab before relying on it",
+        ],
+        "recovery": "revert the recorded configuration change and "
+                    "re-observe; this simulation changed nothing",
+        "basis": "cloned twin state with the predicted control "
+                 "change; exposure recomputed on the clone only",
     }

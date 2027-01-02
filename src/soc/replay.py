@@ -399,6 +399,7 @@ def build_replay(
     since: str | None = None,
     until: str | None = None,
     active_edge_window_seconds: float | None = 900,
+    now: Any = None,
 ) -> dict:
     """Build a read-only replay from stored records. Executes nothing.
 
@@ -447,6 +448,11 @@ def build_replay(
             "active_edge_window_seconds must be positive or None")
 
     notes: list[str] = []
+    moment = _parse_time(now) if isinstance(now, str) else (
+        now if isinstance(now, datetime)
+        else datetime.now(timezone.utc))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     events, incidents = _records_from_store(store, instance_id, exercise_id)
     evidence = _evidence_from(platform, instance_id, exercise_id, incident_id)
     audit = _audit_from(platform)
@@ -557,6 +563,21 @@ def build_replay(
             instance_id=instance_id,
         ))
 
+    # Future-dated frames are clock skew, never observed present
+    # state. They stay in the replay (the record exists) labelled
+    # unknown, and do not create active edges.
+    future_frames = 0
+    for frame in frames:
+        stamp = _parse_time(frame.get("timestamp"))
+        if stamp is not None and (stamp - moment).total_seconds() > 300:
+            frame["provenance"] = "unknown"
+            frame["clock_skew"] = True
+            future_frames += 1
+    if future_frames:
+        notes.append(
+            f"{future_frames} frame(s) are future-dated (clock "
+            "skew) and labelled unknown, not observed.")
+
     # Time window filter. Frames with no readable timestamp are kept
     # only when no window was asked for; they sort last.
     windowed: list[dict] = []
@@ -635,7 +656,8 @@ def build_replay(
     def apply(frame):
         if frame["kind"] == "event":
             state["events"] += 1
-            if frame.get("event_type") == "network_event":
+            if frame.get("event_type") == "network_event" \
+                    and not frame.get("clock_skew"):
                 source = frame.get("source_role")
                 target = frame.get("destination_role")
                 if source and target:
@@ -710,6 +732,7 @@ def build_replay(
             "last_frame_at": frames[-1]["timestamp"] if frames else None,
         },
         "frame_count": len(frames),
+        "active_edge_window_seconds": active_edge_window_seconds,
         "frames": frames,
         "before": before,
         "after": after,
@@ -968,3 +991,152 @@ def can_view_replay(
         if pack_id and item_exercise == pack_id:
             return True
     return False
+
+
+def verify_replay(replay: dict, *, store: Any = None,
+                  platform: Any = None, now: Any = None) -> dict:
+    """Verify a replay's internal consistency (and optionally rebuild).
+
+    Recomputes the consistency hash and replay id from the body,
+    checks frame indices/order and that state counters never go
+    backwards, and that active edges are observed and not
+    future-dated. With ``store``/``platform`` supplied, rebuilds the
+    replay from the same window and compares hashes -- the
+    historical-reconstruction check. Executes nothing.
+    """
+    frames = _frames_of(replay)
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str,
+              offenders: list | None = None) -> None:
+        checks.append({"check": name, "passed": bool(ok),
+                       "detail": detail, "offenders": offenders or []})
+
+    hashed = {k: v for k, v in replay.items()
+              if k not in ("generated_at", "consistency_hash")}
+    recomputed = hashlib.sha256(
+        _canonical(hashed).encode()).hexdigest()
+    check("consistency_hash",
+          recomputed == replay.get("consistency_hash"),
+          "body hashes to the recorded consistency_hash")
+    window = replay.get("window") or {}
+    identity = {
+        "instance_id": replay.get("instance_id"),
+        "exercise_id": replay.get("exercise_id"),
+        "incident_id": replay.get("incident_id"),
+        "since": window.get("since"), "until": window.get("until"),
+        "active_edge_window_seconds": replay.get(
+            "active_edge_window_seconds", 900),
+        "frames": [[f.get("timestamp"), f.get("kind"),
+                    f.get("record_id")] for f in frames],
+    }
+    expected_id = "RPL-" + hashlib.sha256(
+        _canonical(identity).encode()).hexdigest()[:16].upper()
+    check("replay_id", expected_id == replay.get("replay_id"),
+          "replay_id recomputes from identity + frame list")
+    check("frame_count", replay.get("frame_count") == len(frames),
+          "frame_count matches the frames list")
+    check("frame_indices",
+          [f.get("index") for f in frames] == list(range(len(frames))),
+          "frame indices are 0..n-1 in order")
+    stamps = [_parse_time(f.get("timestamp")) for f in frames]
+    dated = [s for s in stamps if s is not None]
+    check("frames_sorted", dated == sorted(dated),
+          "dated frames are in time order")
+    backwards = []
+    previous = {"events_so_far": 0, "alerts_so_far": 0}
+    for frame in frames:
+        summary = frame.get("state_summary") or {}
+        for key in previous:
+            if summary.get(key, 0) < previous[key]:
+                backwards.append(frame.get("index"))
+            previous[key] = max(previous[key], summary.get(key, 0))
+    check("state_counters_monotonic", not backwards,
+          "events/alerts so far never decrease", backwards)
+    moment = _parse_time(now) if isinstance(now, str) else (
+        now if isinstance(now, datetime)
+        else datetime.now(timezone.utc))
+    bad_edges = []
+    for frame in frames:
+        for edge in frame.get("active_edges") or []:
+            stamp = _parse_time(edge.get("last_seen"))
+            if edge.get("provenance") != "observed" or (
+                    stamp is not None
+                    and (stamp - moment).total_seconds() > 300):
+                bad_edges.append(
+                    f"{edge.get('source_role')}->{edge.get('target_role')}")
+    check("active_edges_observed", not bad_edges,
+          "active edges are observed and not future-dated", bad_edges)
+    future_observed = [
+        f.get("record_id") for f in frames
+        if _parse_time(f.get("timestamp")) is not None
+        and (_parse_time(f.get("timestamp")) - moment).total_seconds()
+        > 300 and f.get("provenance") == "observed"]
+    check("future_frames_not_observed", not future_observed,
+          "future-dated frames are labelled unknown/clock skew",
+          future_observed)
+    rebuilt_hash = None
+    if store is not None or platform is not None:
+        rebuilt = build_replay(
+            store=store, platform=platform,
+            instance_id=replay.get("instance_id") or "PTI-01",
+            exercise_id=replay.get("exercise_id"),
+            incident_id=replay.get("incident_id"),
+            since=window.get("since"), until=window.get("until"),
+            active_edge_window_seconds=replay.get(
+                "active_edge_window_seconds", 900),
+            now=now)
+        rebuilt_hash = rebuilt["consistency_hash"]
+        check("rebuild_matches",
+              rebuilt_hash == replay.get("consistency_hash"),
+              "rebuilding from the supplied records reproduces "
+              "the same consistency hash")
+    return {
+        "verified": all(c["passed"] for c in checks),
+        "checks": checks,
+        "passed": sum(1 for c in checks if c["passed"]),
+        "failed": sum(1 for c in checks if not c["passed"]),
+        "recomputed_hash": recomputed,
+        "rebuilt_hash": rebuilt_hash,
+        "basis": "consistency of the replay body"
+                 + (" and rebuild from supplied records"
+                    if rebuilt_hash else
+                    "; supply store/platform to also verify the "
+                    "reconstruction against its records"),
+    }
+
+
+def state_at_time(replay: dict, timestamp: Any) -> dict:
+    """Historical state as of a moment: last frame at or before it.
+
+    Before the first frame this is the replay's ``before`` state;
+    the basis says which. No state is interpolated or invented
+    between frames.
+    """
+    frames = _frames_of(replay)
+    moment = _parse_time(timestamp) if isinstance(timestamp, str) \
+        else timestamp
+    if not isinstance(moment, datetime):
+        raise ValueError("timestamp must be ISO 8601 text or datetime")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    chosen = None
+    for frame in frames:
+        stamp = _parse_time(frame.get("timestamp"))
+        if stamp is not None and stamp <= moment:
+            chosen = frame
+        elif stamp is not None and stamp > moment:
+            break
+    if chosen is None:
+        return {"timestamp": moment.isoformat(),
+                "state": deepcopy(replay.get("before") or _empty_state()),
+                "frame_index": None,
+                "basis": "before the first frame; accumulated "
+                         "pre-window state, not an empty invention"}
+    state = deepcopy(chosen.get("state_summary") or {})
+    state["active_edges"] = deepcopy(chosen.get("active_edges") or [])
+    return {"timestamp": moment.isoformat(), "state": state,
+            "frame_index": chosen.get("index"),
+            "frame_timestamp": chosen.get("timestamp"),
+            "basis": "state after the last frame at or before the "
+                     "requested time; nothing interpolated"}

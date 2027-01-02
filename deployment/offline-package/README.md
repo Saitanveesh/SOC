@@ -7,7 +7,7 @@ or media file that must come from an official source.
 
 | File | Purpose |
 | --- | --- |
-| `package-slots.example.json` | Slots for Wazuh, Suricata, Zeek, Sysmon, Windows media, Ubuntu image, Windows Server media and approved applications |
+| `package-slots.example.json` | Required pilot slots: Proxmox VE, Kali Linux, Wazuh, Suricata, Sysmon, Windows media and approved applications. Not required until used: Python installer, OPNsense, Zeek, Ubuntu image, Windows Server media |
 | `build-offline-package.py` | Writes `manifest.json` with SHA-256 checksums; optionally writes a zip |
 | `verify-offline-package.py` | Checks a manifest against the files on disk |
 
@@ -63,3 +63,12 @@ Both scripts use only the Python standard library and download
 nothing. Product keys and licence details never enter the package
 manifest or this repository; the administrator activates licences
 locally.
+
+**Rebuild after the final code lands.** The manifest lists every
+repository software file (`src`, `web`, `config`, `deployment`,
+`automation`, `scenarios`, `docs`, `monitoring`, `benchmarks` and
+the root documents) with its SHA-256 checksum. Any change after the
+build makes the manifest stale and verification fail. The lead
+rebuilds the manifest and zip from the final merged tree, verifies
+without `--dev`, and only then carries the package into the lab.
+See [docs/monday-deployment.md](../../docs/monday-deployment.md).

@@ -7,19 +7,38 @@ setup; it does not invent one.
 
 | File | Machine |
 | --- | --- |
-| `windows11.json` | Windows 11 victim workstation |
+| `windows11.json` | Windows 11 Enterprise victim workstation |
 | `ubuntu.json` | Ubuntu victim workstation |
 | `windows-server.json` | Windows Server training machine |
+| `active-directory.json` | Active Directory lab (fictional domain) |
+| `internal-web.json` | Internal web server (training pages only) |
+| `internal-dns.json` | Internal DNS server (no external forwarding) |
+| `file-server.json` | File server (fictional department shares) |
+| `employee-workstation.json` | Employee workstation (fictional users and documents) |
 | `autounattend.xml.template` | Windows unattended-install answers |
 | `ubuntu-autoinstall-user-data.template` | Ubuntu autoinstall answers |
 
-Each profile records the role, CPU, memory, disk, firmware (UEFI),
-network segment, official media slots, licence note, guest agents
-(Sysmon + Wazuh agent on Windows, auditd + Wazuh agent on Ubuntu),
-the snapshot plan (`clean-install`, then `training-baseline`),
-isolation flags (host sharing off, external network off) and the
+Each profile records the environment type, edition, purpose, role,
+CPU, memory, disk, firmware (UEFI), network segment assignment
+(every victim environment sits only on the isolated exercise
+segment; internet, campus, management and soc are denied),
+dependencies on other environments, planned services, official
+media slots, licence note, guest agents (Sysmon + Wazuh agent on
+Windows, auditd + Wazuh agent on Ubuntu) with detailed endpoint
+agent requirements (installer `CONFIGURE` slots, SHA-256 fields and
+a verification step each, including the QEMU guest agent), the
+snapshot plan (`clean-install`, then `training-baseline`), the
+recovery steps, isolation flags (host sharing off, external
+network off), fictional users/groups and document templates where
+the environment has people or documents, and the
 approved-application placeholders. `src/soc/profiles.py` validates
-these files; `tests/test_profiles.py` covers them.
+these files (`validate_environment_definition`,
+`validate_victim_environment_catalogue`) and
+`victim_environment_catalogue()` returns the whole catalogue for
+the server; `tests/test_profiles.py` and
+`tests/test_victim_environments.py` cover them. Resource totals in
+the catalogue sum every environment; the pilot builds a subset on
+three or four machines after the hardware survey.
 
 ## Official media and checksum verification
 

@@ -35,6 +35,29 @@ from typing import Any
 from .topology import build_topology, segment_for_role
 
 PROVENANCE_LABELS = ("observed", "configured", "inferred", "stale", "unknown")
+# Workspace display labels: registered=configured,
+# inferred-unconfirmed=inferred, outdated=stale, and unavailable is
+# an unknown node whose recorded status says unreachable.
+PROVENANCE_DISPLAY = {
+    "observed": "observed", "configured": "registered",
+    "inferred": "inferred-unconfirmed", "stale": "outdated",
+    "unknown": "unknown",
+}
+_UNAVAILABLE_STATUSES = ("disconnected", "down", "unavailable",
+                         "offline", "never_connected",
+                         "not_connected")
+
+
+def provenance_display(item: Any) -> str:
+    if isinstance(item, str):
+        return PROVENANCE_DISPLAY.get(item, "unknown")
+    if not isinstance(item, dict):
+        return "unknown"
+    label = str(item.get("provenance") or "unknown")
+    status = str(item.get("status") or "").lower()
+    if label == "unknown" and status in _UNAVAILABLE_STATUSES:
+        return "unavailable"
+    return PROVENANCE_DISPLAY.get(label, "unknown")
 
 _ENDPOINT_SOURCES = ("wazuh", "sysmon", "linux")
 _NETWORK_SOURCES = ("suricata", "zeek")
@@ -933,6 +956,29 @@ def _summarise(state: dict, record_count: int | None = None) -> dict:
             else previous.get("record_count", 0)
         ),
         "nodes_by_provenance": counts(nodes),
+        "nodes_by_provenance_display": {
+            label: sum(1 for n in nodes
+                       if provenance_display(n) == label)
+            for label in ("observed", "registered",
+                          "inferred-unconfirmed", "outdated",
+                          "unavailable", "unknown")},
+        "representation": {
+            "physical_or_asset_nodes": sum(
+                1 for n in nodes if n.get("kind") in ("asset", "firewall")),
+            "role_placeholders": sum(
+                1 for n in nodes if n.get("placeholder")),
+            "segments": len(state.get("segments", [])),
+            "services": len(state.get("services", [])),
+            "controls": len(state.get("controls", [])),
+            "agents": sum(len(n.get("agents", [])) for n in nodes),
+            "operating_systems_known": sum(
+                1 for n in nodes if n.get("operating_system")),
+            "operating_systems_unavailable": sum(
+                1 for n in nodes if not n.get("operating_system")),
+            "dependencies": sum(
+                1 for e in edges if e.get("kind") in (
+                    "depends_on", "hosted_on", "member_of")),
+        },
         "edges_by_provenance": counts(edges),
         "services_by_provenance": counts(state.get("services", [])),
         "controls_by_provenance": counts(state.get("controls", [])),
@@ -1359,9 +1405,17 @@ def state_hash(state: dict) -> str:
 
 
 def diff_states(a: dict, b: dict) -> dict:
-    """Compare two twin states (``a`` is older, ``b`` is newer)."""
+    """Compare two twin states (``a`` is older, ``b`` is newer).
+
+    Node/edge twin states diff by node/edge; entity/relationship
+    enterprise states delegate to the provenance-aware entity
+    comparison (see compare_before_after).
+    """
     if not isinstance(a, dict) or not isinstance(b, dict):
         raise ValueError("both states must be twin state objects")
+    if "entities" in a or "entities" in b:
+        from .twin_entities import compare_states
+        return compare_states(a, b)
 
     def index(items: list[dict], fallback: Any) -> dict[str, dict]:
         result = {}
@@ -1406,6 +1460,36 @@ def diff_states(a: dict, b: dict) -> dict:
             "changed_edges": len(changed_edges),
         },
     }
+
+
+def compare_before_after(before: dict, after: dict) -> dict:
+    """Before/after comparison for either twin state format.
+
+    Entity states return the provenance-aware entity/relationship
+    comparison; node/edge states return the node/edge diff plus
+    provenance-display movement, so a node going observed ->
+    outdated or registered -> unavailable is explicit.
+    """
+    result = diff_states(before, after)
+    if "entities" in before or "entities" in after:
+        result["format"] = "entities"
+        return result
+    def displays(state):
+        return {str(n.get("id")): provenance_display(n)
+                for n in state.get("nodes", []) if isinstance(n, dict)}
+    old, new = displays(before), displays(after)
+    result["format"] = "nodes"
+    result["provenance_movement"] = [
+        {"id": nid, "from": old[nid], "to": new[nid]}
+        for nid in sorted(set(old) & set(new)) if old[nid] != new[nid]]
+    result["identical"] = not (
+        result["summary"]["added_nodes"]
+        or result["summary"]["removed_nodes"]
+        or result["summary"]["changed_nodes"]
+        or result["summary"]["added_edges"]
+        or result["summary"]["removed_edges"]
+        or result["summary"]["changed_edges"])
+    return result
 
 
 class TwinStore:

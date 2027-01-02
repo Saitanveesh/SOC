@@ -58,7 +58,7 @@ from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple
 
-from .monitoring import validate_record
+from .monitoring import classify_finding, validate_record
 
 _AUTH_FAILURE_MARKERS = (
     "authentication_failed",
@@ -116,7 +116,7 @@ def _is_network_alert(record: dict) -> bool:
         return True
     return record.get("kind") == "security_alert" and record.get(
         "source"
-    ) in ("suricata", "zeek")
+    ) in ("suricata", "zeek", "firewall")
 
 
 class _Prepared(NamedTuple):
@@ -410,6 +410,47 @@ def _correlate_prepared(
     valid = [alert for alert in alerts if not validate_record(alert)]
     valid.sort(key=lambda a: (a["timestamp"], a["alert_id"]))
     return valid
+
+
+def classify_alert(
+    alert: dict,
+    records: list[dict],
+    *,
+    human_verified: bool = False,
+) -> dict:
+    """Classify one alert by the evidence it actually links to.
+
+    A correlation alert is inference, so it never counts as its
+    own evidence: only the records named in
+    ``evidence_event_ids`` (looked up in ``records``) are passed
+    to ``soc.monitoring.classify_finding``. Missing evidence IDs
+    are reported, and an alert whose evidence cannot be found is
+    ``unverified``, not ``observed``.
+    """
+    evidence_ids = alert.get("evidence_event_ids") \
+        if isinstance(alert, dict) else None
+    wanted = [str(item) for item in evidence_ids] \
+        if isinstance(evidence_ids, list) else []
+    by_id = {
+        _record_id(record): record
+        for record in records or []
+        if isinstance(record, dict) and _record_id(record)
+    }
+    evidence = [by_id[item] for item in wanted if item in by_id]
+    result = classify_finding(
+        evidence, human_verified=human_verified)
+    result["alert_id"] = alert.get("alert_id") \
+        if isinstance(alert, dict) else None
+    result["missing_evidence_event_ids"] = [
+        item for item in wanted if item not in by_id
+    ]
+    if result["missing_evidence_event_ids"]:
+        result["reasons"].append(
+            "some linked evidence was not found in the records "
+            "supplied: "
+            + ", ".join(result["missing_evidence_event_ids"])
+        )
+    return result
 
 
 def correlate(records: list[dict]) -> list[dict]:

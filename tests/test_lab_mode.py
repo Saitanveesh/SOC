@@ -245,6 +245,18 @@ class LabStartGateTests(unittest.TestCase):
         config = lab_config(
             bind_host="192.0.2.20", allow_remote_management=True
         )
+        # Remote management also requires TLS (no clear-text
+        # passwords or cookies on the management network).
+        errors = lab_start_errors(FakePlatform(), config)
+        self.assertTrue(any("TLS" in e for e in errors))
+        config = lab_config(
+            bind_host="192.0.2.20", allow_remote_management=True,
+            security={
+                "tls_cert_path": "/private/lab.crt",
+                "tls_key_path": "/private/lab.key",
+                "require_tls": True,
+            },
+        )
         self.assertEqual(lab_start_errors(FakePlatform(), config), [])
         # Host argument overrides the configured bind host.
         errors = lab_start_errors(

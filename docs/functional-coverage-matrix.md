@@ -77,3 +77,30 @@ Implemented against labelled Simulated data, infrastructure adapters
 remain Disconnected mocks, and isolation/live sync/validated coverage
 remain Pending physical lab verification. The range is not
 operational and no training data is presented as real evidence.
+
+## Complete platform cycle (2027-01-02, Agent 10 QA)
+
+32 pages. New modules verified by independent QA (real HTTP server,
+Chromium screenshots 46 + 3 post-fix, own test run); detail in
+`docs/qa-complete-report.md`. Defects D1–D7 found by QA were fixed
+in the same cycle (exercise-run authorize/stop/report UI +
+emergency-stop control, alerts reach Blue queue without manual
+incident, training assignment creation API/UI, navigation race,
+research metrics undefined-with-reason instead of tautological 1.0,
+forensics timeline cap, terminal advance message) and the two
+expected-failure tests now pass as plain tests.
+
+| Module | State | Evidence | Physical dependency |
+|---|---|---|---|
+| Red Team workspace | Implemented (records/approval); Simulated scenarios | API + browser; self-approval refused; 12 bounded advanced scenarios | Instructor-approved lab exercise; genuine telemetry |
+| Blue Team workspace | Implemented | Queue sync incl. unlinked alerts, triage/hunt/remediation workflow | Genuine incidents from lab sensors |
+| Victim environments | Implemented templates; Disconnected | 8 environment profiles, official-media CONFIGURE, deployed:false | Licensed media, Proxmox host, isolation |
+| Central Monitor | Implemented parsers/classification; Disconnected sensors | Firewall/Windows/Proxmox parsers added; observed/suspected/unverified | Wazuh/Suricata/Zeek/Sysmon/Auditd in lab |
+| Digital Twin | Implemented | Drift, control impact prediction, before/after, incident viz, future-dated downgrade | Live collectors vs real infrastructure |
+| Training | Implemented | 7 tracks, assignment creation, evidence, student isolation | Faculty + students in lab |
+| Research | Implemented metrics; Simulated data labelled | Undefined rates explicit; lab/synthetic label mandatory | Laboratory measurements |
+| Exercise Run | Implemented orchestration | 12-stage common-ID workflow, report hash verified | Genuine end-to-end lab exercise |
+| Monday deployment | Implemented package/docs | docs/monday-deployment.md Gates 0–9, T20–T28 | Faculty approval, survey, media, credentials |
+
+Nothing above proves Monday lab behaviour. The range is not
+operational until Gates 0–9 and T01–T28 pass on real hardware.

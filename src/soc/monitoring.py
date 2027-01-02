@@ -29,9 +29,9 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Iterable, Protocol
 
 ROLES = ("attacker", "victim", "monitor", "blue_team")
 SEVERITIES = ("info", "low", "medium", "high", "critical")
@@ -39,7 +39,9 @@ SEVERITIES = ("info", "low", "medium", "high", "critical")
 # made-up samples and records a person typed; the rest are the real
 # tools whose exported logs soc.ingest can read.
 SOURCES = (
-    "wazuh", "suricata", "sysmon", "zeek", "linux", "synthetic", "manual",
+    "wazuh", "suricata", "sysmon", "zeek", "linux",
+    "firewall", "windows", "proxmox",
+    "synthetic", "manual",
     # Local producers. Their alerts used to be labelled "manual" (or
     # "synthetic" when the evidence was), which hid who raised them;
     # synthetic-ness is the separate ``synthetic`` flag.
@@ -54,6 +56,9 @@ SOURCE_LABELS = {
     "sysmon": "Sysmon",
     "zeek": "Zeek",
     "linux": "Linux logs",
+    "firewall": "Firewall",
+    "windows": "Windows Events",
+    "proxmox": "Proxmox",
     "synthetic": "Synthetic sample",
     "manual": "Entered manually",
     "correlation": "Correlation",
@@ -122,6 +127,39 @@ CATEGORY_LABELS = {
     "auth-failures": "Repeated authentication failures",
     "network-endpoint": "Network and endpoint activity",
     "escalation": "Escalation",
+    "firewall_drop": "Firewall drop",
+    "firewall_reject": "Firewall reject",
+    "firewall_allow": "Firewall allow",
+    "account_lockout": "Account lockout",
+    "audit_log_cleared": "Audit log cleared",
+    "service_installed": "Service installed",
+    "scheduled_task_created": "Scheduled task created",
+    "account_created": "Account created",
+    "group_member_added": "Group member added",
+    "special_logon": "Special logon",
+    "proxmox_node_status": "Proxmox node status",
+    "proxmox_vm_status": "Proxmox VM status",
+    "proxmox_task": "Proxmox task",
+}
+
+# Real telemetry producers soc.ingest can normalize. Blind-spot and
+# infrastructure-health checks default to these; "synthetic",
+# "manual" and the local producers (correlation/detection/
+# threat_intel) are not telemetry sources, so their absence is not
+# a monitoring blind spot.
+MONITORING_SOURCES = (
+    "wazuh", "suricata", "sysmon", "zeek", "linux",
+    "firewall", "windows", "proxmox",
+)
+# Sources that directly record an occurrence, as opposed to local
+# inference (correlation/detection/threat_intel) or a person typing
+# a record (manual). Used by classify_finding().
+DIRECT_TELEMETRY_SOURCES = MONITORING_SOURCES
+CLASSIFICATIONS = ("observed", "suspected", "unverified")
+CLASSIFICATION_LABELS = {
+    "observed": "Observed",
+    "suspected": "Suspected",
+    "unverified": "Unverified finding",
 }
 
 
@@ -459,6 +497,403 @@ def validate_record(record: Any) -> list[str]:
         ):
             errors.append("destination_port: must be a number from 0 to 65535")
     return errors
+
+
+def _parse_moment(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _evidence_id(record: dict) -> str | None:
+    for field in ("event_id", "alert_id", "incident_id"):
+        value = record.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def classify_finding(
+    evidence: Iterable[dict] | None = None,
+    *,
+    human_verified: bool = False,
+) -> dict:
+    """Classify a finding as observed / suspected / unverified.
+
+    Explicit evidence criteria (no score, no inference beyond them):
+
+    - ``observed``: at least one valid, non-synthetic record from a
+      direct telemetry source (``DIRECT_TELEMETRY_SOURCES``) with an
+      ID and a timezone-aware timestamp -- a sensor recorded the
+      occurrence itself. ``human_verified`` is reported in the
+      criteria but is not required, and cannot substitute for
+      telemetry.
+    - ``suspected``: valid, non-synthetic evidence exists but none
+      of it is direct telemetry (for example only a correlation /
+      detection / threat-intel alert, or a manual record), so the
+      occurrence is inferred or asserted, not directly recorded.
+    - ``unverified``: no valid non-synthetic evidence at all --
+      empty evidence, records that fail ``validate_record``, or
+      synthetic/sample records only. Synthetic evidence never makes
+      a real finding "observed".
+
+    ``corroborated`` is separate: two or more distinct direct
+    telemetry sources, or direct telemetry plus human verification.
+    Returns a JSON-compatible dict; inputs are not mutated.
+    """
+    records = [r for r in (evidence or []) if isinstance(r, dict)]
+    valid: list[dict] = []
+    synthetic_ids: list[str] = []
+    invalid = 0
+    for record in records:
+        record_id = _evidence_id(record)
+        moment = _parse_moment(record.get("timestamp"))
+        if record_id is None or moment is None or validate_record(record):
+            invalid += 1
+            continue
+        if record.get("synthetic") is True:
+            synthetic_ids.append(record_id)
+            continue
+        valid.append(record)
+    direct = [
+        r for r in valid if r.get("source") in DIRECT_TELEMETRY_SOURCES
+    ]
+    direct_sources = sorted({r["source"] for r in direct})
+    evidence_ids = [_evidence_id(r) for r in valid]
+    criteria = {
+        "has_valid_evidence": bool(valid),
+        "has_direct_telemetry": bool(direct),
+        "direct_telemetry_sources": direct_sources,
+        "independent_source_count": len(
+            {r.get("source") for r in valid if r.get("source")}
+        ),
+        "human_verified": bool(human_verified),
+        "synthetic_evidence_count": len(synthetic_ids),
+        "invalid_evidence_count": invalid,
+    }
+    corroborated = len(direct_sources) >= 2 or (
+        bool(direct) and bool(human_verified)
+    )
+    reasons: list[str] = []
+    if direct:
+        classification = "observed"
+        reasons.append(
+            "direct telemetry recorded the occurrence: "
+            + ", ".join(direct_sources)
+        )
+        if corroborated:
+            reasons.append("corroborated by an independent source or "
+                           "human verification")
+        else:
+            reasons.append("single direct source; not corroborated")
+    elif valid:
+        classification = "suspected"
+        reasons.append(
+            "evidence is inference or assertion only (no direct "
+            "telemetry record); treat as suspected, not observed"
+        )
+    else:
+        classification = "unverified"
+        if synthetic_ids and not invalid:
+            reasons.append(
+                "evidence is synthetic/sample only; that does not "
+                "verify a real finding"
+            )
+        elif invalid:
+            reasons.append(
+                "supplied evidence is missing IDs/timestamps or "
+                "fails record validation"
+            )
+        else:
+            reasons.append("no evidence records supplied")
+    if human_verified and classification != "observed":
+        reasons.append(
+            "human verification alone, without direct telemetry, "
+            "does not upgrade the classification"
+        )
+    return {
+        "classification": classification,
+        "classification_label": CLASSIFICATION_LABELS[classification],
+        "corroborated": corroborated,
+        "criteria": criteria,
+        "evidence_event_ids": evidence_ids,
+        "evidence_count": len(evidence_ids),
+        "reasons": reasons,
+    }
+
+
+# Incident wording for the same criteria; one implementation so the
+# two names can never drift apart.
+classify_incident = classify_finding
+
+
+_SEARCH_FIELDS = (
+    "summary", "title", "category", "event_type", "source",
+    "source_event_id", "raw_event_id", "event_id", "alert_id",
+    "user", "process_name", "role", "source_role", "destination_role",
+    "protocol", "status", "severity", "kind",
+)
+
+
+def search_records(
+    records: Iterable[dict],
+    query: str | None = None,
+    *,
+    source: str | None = None,
+    kind: str | None = None,
+    severity: str | None = None,
+    min_severity: str | None = None,
+    category: str | None = None,
+    role: str | None = None,
+    since: str | datetime | None = None,
+    until: str | datetime | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    """Search stored-shape records; plain substring, no query language.
+
+    ``query`` matches case-insensitively against summary/title and
+    the provenance/identity fields in ``_SEARCH_FIELDS`` (log text
+    is inert data here, never interpreted). Filters combine with
+    AND; ``since``/``until`` are inclusive. Results are sorted by
+    (timestamp, record ID) and returned as copies with the total
+    match count, so paging never hides how much matched.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= 1000:
+        raise ValueError("limit must be a whole number from 1 to 1000")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a whole number, 0 or more")
+    for label, value in (("severity", severity),
+                         ("min_severity", min_severity)):
+        if value is not None and value not in SEVERITIES:
+            raise ValueError(
+                f"{label} must be one of {', '.join(SEVERITIES)}")
+    if source is not None and source not in SOURCES:
+        raise ValueError(f"source must be one of {', '.join(SOURCES)}")
+    if kind is not None and kind not in RECORD_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(RECORD_KINDS)}")
+    since_moment = _parse_moment(since) if since is not None else None
+    until_moment = _parse_moment(until) if until is not None else None
+    if since is not None and since_moment is None:
+        raise ValueError("since must be an ISO 8601 timestamp")
+    if until is not None and until_moment is None:
+        raise ValueError("until must be an ISO 8601 timestamp")
+    if since_moment and until_moment and since_moment > until_moment:
+        raise ValueError("since must not be after until")
+    needle = query.strip().lower() if isinstance(query, str) else ""
+    rank = {name: index for index, name in enumerate(SEVERITIES)}
+    matches: list[dict] = []
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        if source is not None and record.get("source") != source:
+            continue
+        if kind is not None and record.get("kind") != kind:
+            continue
+        if severity is not None and record.get("severity") != severity:
+            continue
+        if min_severity is not None and rank.get(
+                str(record.get("severity")), -1) < rank[min_severity]:
+            continue
+        if category is not None and record_category(record) != category:
+            continue
+        if role is not None and role not in (
+                record.get("role"), record.get("source_role"),
+                record.get("destination_role")):
+            continue
+        moment = _parse_moment(record.get("timestamp"))
+        if since_moment is not None and (moment is None
+                                         or moment < since_moment):
+            continue
+        if until_moment is not None and (moment is None
+                                         or moment > until_moment):
+            continue
+        if needle and not any(
+            needle in str(record.get(field) or "").lower()
+            for field in _SEARCH_FIELDS
+        ):
+            continue
+        matches.append(record)
+    matches.sort(key=lambda r: (str(r.get("timestamp") or ""),
+                                _evidence_id(r) or ""))
+    page = matches[offset:offset + limit]
+    return {
+        "query": query,
+        "total": len(matches),
+        "returned": len(page),
+        "limit": limit,
+        "offset": offset,
+        "records": deepcopy(page),
+    }
+
+
+def detect_blind_spots(
+    records: Iterable[dict],
+    *,
+    expected_sources: Iterable[str] = MONITORING_SOURCES,
+    now: str | datetime | None = None,
+    max_age_seconds: float = 900,
+) -> dict:
+    """Which expected telemetry sources have no recent events?
+
+    A source is a blind spot when it has never been seen in
+    ``records`` (``never_seen``), its newest event is older than
+    ``max_age_seconds`` (``stale``), or its newest event is in the
+    future (``future_timestamp`` -- clock skew, so freshness cannot
+    be trusted). Absence is reported as absence; no health is
+    invented for a silent source. Pass ``now`` in tests.
+    """
+    if isinstance(max_age_seconds, bool) \
+            or not isinstance(max_age_seconds, (int, float)) \
+            or max_age_seconds <= 0:
+        raise ValueError("max_age_seconds must be a positive number")
+    checked_at = _parse_moment(now) if now is not None \
+        else datetime.now(timezone.utc)
+    if checked_at is None:
+        raise ValueError("now must be an ISO 8601 timestamp")
+    expected = list(dict.fromkeys(expected_sources))
+    unknown = [s for s in expected if s not in SOURCES]
+    if unknown:
+        raise ValueError(
+            f"expected_sources must use {', '.join(SOURCES)} "
+            f"(got {', '.join(map(str, unknown))})"
+        )
+    latest: dict[str, datetime] = {}
+    counts: dict[str, int] = {source: 0 for source in expected}
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        source = record.get("source")
+        if source not in counts:
+            continue
+        counts[source] += 1
+        moment = _parse_moment(record.get("timestamp"))
+        if moment is not None and (
+                source not in latest or moment > latest[source]):
+            latest[source] = moment
+    sources: list[dict] = []
+    for source in expected:
+        last_seen = latest.get(source)
+        age = (checked_at - last_seen).total_seconds() \
+            if last_seen is not None else None
+        if last_seen is None:
+            status = "never_seen"
+            detail = (f"no {source_label(source)} events in the "
+                      "records checked; coverage is unknown, not healthy")
+        elif age is not None and age < 0:
+            status = "future_timestamp"
+            detail = (f"newest {source_label(source)} event is in "
+                      "the future (clock skew); freshness not trusted")
+        elif age is not None and age > max_age_seconds:
+            status = "stale"
+            detail = (f"newest {source_label(source)} event is "
+                      f"{int(age)}s old (limit {max_age_seconds:g}s)")
+        else:
+            status = "reporting"
+            detail = f"{source_label(source)} reported recently"
+        sources.append({
+            "source": source,
+            "source_label": source_label(source),
+            "status": status,
+            "blind_spot": status != "reporting",
+            "last_seen": last_seen.isoformat() if last_seen else None,
+            "age_seconds": round(age, 1) if age is not None else None,
+            "record_count": counts[source],
+            "detail": detail,
+        })
+    blind = [entry for entry in sources if entry["blind_spot"]]
+    return {
+        "checked_at": checked_at.isoformat(),
+        "max_age_seconds": float(max_age_seconds),
+        "expected_sources": expected,
+        "sources": sources,
+        "blind_spots": blind,
+        "blind_spot_count": len(blind),
+        "reporting_count": len(sources) - len(blind),
+    }
+
+
+def infrastructure_health_summary(
+    records: Iterable[dict],
+    *,
+    expected_sources: Iterable[str] = MONITORING_SOURCES,
+    now: str | datetime | None = None,
+    max_age_seconds: float = 900,
+) -> dict:
+    """Monitoring-infrastructure health shape over stored records.
+
+    Status rules: ``healthy`` only when every expected source
+    reported within ``max_age_seconds``; ``degraded`` when some
+    report and some are blind spots; ``down`` when records exist
+    but no expected source is fresh; ``unknown`` when there are no
+    records at all (absence of evidence is not claimed as an
+    outage, and never as health). Counts are of the records
+    supplied -- this function invents no telemetry.
+    """
+    materialized = [r for r in (records or []) if isinstance(r, dict)]
+    blind = detect_blind_spots(
+        materialized, expected_sources=expected_sources, now=now,
+        max_age_seconds=max_age_seconds,
+    )
+    if not materialized:
+        status = "unknown"
+    elif blind["blind_spot_count"] == 0:
+        status = "healthy"
+    elif blind["reporting_count"] > 0:
+        status = "degraded"
+    else:
+        status = "down"
+    by_kind: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    components: dict[str, dict] = {}
+    for record in materialized:
+        kind = str(record.get("kind") or "unknown")
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+        if record.get("severity") in SEVERITIES:
+            severity = record["severity"]
+            by_severity[severity] = by_severity.get(severity, 0) + 1
+        if kind == "monitoring_health" and record.get("component"):
+            component = str(record["component"])
+            current = components.get(component)
+            if current is None or str(record.get("timestamp") or "") \
+                    >= str(current.get("timestamp") or ""):
+                components[component] = {
+                    "component": component,
+                    "status": record.get("status"),
+                    "status_label": status_label(record.get("status")),
+                    "timestamp": record.get("timestamp"),
+                    "detail": record.get("detail"),
+                }
+    return {
+        "status": status,
+        "status_label": status_label(status),
+        "checked_at": blind["checked_at"],
+        "max_age_seconds": blind["max_age_seconds"],
+        "record_count": len(materialized),
+        "counts_by_kind": by_kind,
+        "counts_by_severity": by_severity,
+        "expected_sources": blind["expected_sources"],
+        "sources": blind["sources"],
+        "blind_spots": blind["blind_spots"],
+        "blind_spot_count": blind["blind_spot_count"],
+        "reporting_count": blind["reporting_count"],
+        "components": [components[name] for name in sorted(components)],
+        "detail": (
+            f"{blind['reporting_count']} of "
+            f"{len(blind['expected_sources'])} expected source(s) "
+            "reporting; "
+            + ("no records supplied, health unknown"
+               if not materialized else
+               f"{blind['blind_spot_count']} blind spot(s)")
+        ),
+    }
 
 
 class MonitorAdapter(Protocol):

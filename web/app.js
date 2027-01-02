@@ -15,6 +15,9 @@ const PAGES = {
   adaptive: "Adaptive Defense", replay: "Replay",
   validation: "Validation",
   faculty: "Faculty", ai: "AI Analysis", reports: "Reports",
+  redteam: "Red Team", blueteam: "Blue Team",
+  training: "Training", research: "Research",
+  exerciserun: "Exercise Run",
   health: "System Health", settings: "Settings",
 };
 let currentUser = null;
@@ -59,6 +62,17 @@ const STATUS_LABELS = {
   not_isolated: "Not isolated", verified: "Verified", soc: "SOC", exercise: "Exercise",
   management: "Management", boundary: "Boundary", attacker: "Attacker",
   victim: "Victim", monitor: "Monitor",
+  pending: "Waiting for approval", approved: "Approved",
+  rejected: "Rejected", completed: "Completed",
+  in_progress: "In progress", draft: "Draft", queued: "In queue",
+  triaged: "Triaged", escalated: "Escalated",
+  remediated: "Remediated", assigned: "Assigned",
+  not_started: "Not started", overdue: "Overdue",
+  awaiting_approval: "Waiting for approval",
+  scheduled: "Scheduled", cancelled: "Cancelled",
+  paused: "Paused", planned: "Planned",
+  investigating: "Investigating", false_positive: "False positive",
+  acknowledged_status: "Acknowledged",
 };
 const TEXT_REPLACEMENTS = [
   [/synthetic file integrity check:\s*fictional document changed/gi, "Training document modified"],
@@ -580,7 +594,8 @@ function flash(message, isError) {
   clearTimeout(flash._t);
   flash._t = setTimeout(() => { el.hidden = true; }, 6000);
 }
-function content(html) { document.getElementById("content").innerHTML = html; }
+let navGeneration = 0;
+function content(html) { const el = document.getElementById("content"); if (el) el.innerHTML = html; }
 function formData(form) {
   const out = {};
   new FormData(form).forEach((v, k) => { out[k] = typeof v === "string" ? v.trim() : v; });
@@ -595,7 +610,7 @@ function showLogin() {
   document.getElementById("app-view").hidden = true;
   document.getElementById("login-view").hidden = false;
 }
-const STUDENT_PAGES = ["faculty", "settings", "replay"];
+const STUDENT_PAGES = ["faculty", "settings", "replay", "training"];
 function showApp() {
   document.getElementById("login-view").hidden = true;
   document.getElementById("app-view").hidden = false;
@@ -671,6 +686,7 @@ async function navigate(page) {
   if (currentUser && currentUser.role === "student" &&
       !STUDENT_PAGES.includes(page)) page = "faculty";
   currentPage = page;
+  const generation = ++navGeneration;
   document.getElementById("page-title").textContent = PAGES[page];
   document.querySelectorAll("#main-nav a").forEach((a) => {
     const active = a.dataset.page === page;
@@ -689,6 +705,7 @@ async function navigate(page) {
   content(stateBox("loading", "Loading " + PAGES[page] + "…"));
   try { await RENDER[page](); }
   catch (e) {
+    if (generation !== navGeneration) return; // superseded page
     if (currentUser) {
       const kind = e.status === 403 ? "permission"
         : (e.status ? "empty" : "disconnected");
@@ -699,6 +716,7 @@ async function navigate(page) {
       content(stateBox(kind, prefix + e.message));
     }
   }
+  if (generation !== navGeneration) return;
   mountTables(document.getElementById("content"));
   refreshChrome();
 }
@@ -2869,6 +2887,509 @@ async function renderAutonomousSection() {
     });
 }
 
+/* ---------- shared helpers for team / training pages ----------
+   These endpoints return one object with named lists (for example
+   {targets: [...], assessments: [...]}). The helpers below also
+   accept a bare list or {items: [...]} so a shape change on the
+   server degrades to an empty table, never a broken page. */
+function sectionList(data, key) {
+  if (Array.isArray(data)) return key ? [] : data;
+  if (!isObj(data)) return [];
+  if (Array.isArray(data[key])) return data[key];
+  if (isObj(data[key]) && Array.isArray(data[key].items))
+    return data[key].items;
+  if (!key && Array.isArray(data.items)) return data.items;
+  return [];
+}
+function rowId(row, keys) {
+  if (!isObj(row)) return "";
+  const candidates = (keys || []).concat(["id"]);
+  for (const k of candidates)
+    if (row[k] !== null && row[k] !== undefined && row[k] !== "")
+      return String(row[k]);
+  return "";
+}
+function rowName(row) {
+  if (!isObj(row)) return fmtVal(row);
+  return displayName(row.name || row.title || row.label ||
+    row.summary || row.username || rowId(row) || "Unnamed record");
+}
+function recordOptions(rows, idKeys, emptyText) {
+  if (!rows.length)
+    return '<option value="">' + esc(emptyText || "(none yet)") +
+      "</option>";
+  return rows.map((r) => {
+    const id = rowId(r, idKeys);
+    return '<option value="' + esc(id) + '">' + esc(rowName(r)) +
+      "</option>";
+  }).join("");
+}
+async function loadPageData(path) {
+  try { return { data: await get(path), error: null }; }
+  catch (e) { return { data: null, error: e }; }
+}
+function loadErrorBox(error, what) {
+  if (!error) return "";
+  const kind = error.status === 403 ? "permission"
+    : (error.status ? "empty" : "disconnected");
+  const prefix = error.status === 403
+    ? "Permission denied for your role. " + what +
+      " cannot be shown: "
+    : error.status
+      ? what + " could not be loaded: "
+      : "Disconnected — the API could not be reached, so " +
+        what.toLowerCase() + " may be missing or out of date: ";
+  return stateBox(kind, prefix + error.message) ;
+}
+function pageSourceLine(data, fallback) {
+  if (!isObj(data)) return "";
+  const source = data.source || fallback;
+  if (!source && !data.generated_at && !data.mode) return "";
+  return sourceLine(source || "API record", data.generated_at) +
+    (data.mode ? note("Mode: " + displayStatus(data.mode) +
+      ". Training records stay labelled and are not real lab evidence.")
+      : "");
+}
+function wireForm(id, page, successText, buildBody, path) {
+  const form = document.getElementById(id);
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      await post(path, buildBody(formData(e.target)));
+      flash(successText);
+      navigate(page);
+    } catch (err) {
+      flash(err.message, true);
+      if (btn) btn.disabled = false;
+    }
+  });
+}
+function statusOf(row) {
+  return String((isObj(row) &&
+    (row.status || row.state || row.stage || row.decision)) || "").toLowerCase();
+}
+const TERMINAL_STATUSES = ["completed", "complete", "finished",
+  "report_ready", "failed",
+  "stopped", "cancelled", "canceled", "closed", "rejected",
+  "remediated", "resolved", "done"];
+
+async function pageRedTeam() {
+  const loaded = await loadPageData("/api/redteam");
+  const data = loaded.data || {};
+  const targets = sectionList(data, "targets");
+  const assessments = sectionList(data, "assessments");
+  const vulnerabilities = sectionList(data, "vulnerabilities");
+  const scenarios = sectionList(data, "scenarios");
+  const campaigns = sectionList(data, "campaigns");
+  const targetForm = '<div class="panel"><h3>Add target</h3>' +
+    '<form class="inline" id="redteam-target-form">' +
+    '<label>Name <input name="name" required ' +
+    'placeholder="Windows Workstation"></label>' +
+    '<label>Asset <input name="asset_id" ' +
+    'placeholder="asset name or ID, if registered"></label>' +
+    '<label>Scope <input name="scope" size="30" ' +
+    'placeholder="What is in scope for testing"></label>' +
+    '<label>Description <input name="description" size="30" ' +
+    'placeholder="Why this target, and any limits"></label>' +
+    '<button class="btn primary" type="submit">Add target</button>' +
+    "</form>" + note("Use role names only. Targets are lab systems " +
+      "approved for training; faculty approval is required before " +
+      "any live exercise.") + "</div>";
+  const assessmentForm = '<div class="panel">' +
+    "<h3>Request assessment</h3>" +
+    '<form class="inline" id="redteam-assessment-form">' +
+    '<label>Title <input name="title" required ' +
+    'placeholder="Failed-login detection check"></label>' +
+    '<label>Target <select name="target_id" required>' +
+    recordOptions(targets, ["target_id"],
+      "(add a target first)") + "</select></label>" +
+    '<label>Scenario <select name="scenario_id">' +
+    '<option value="">(no scenario)</option>' +
+    recordOptions(scenarios, ["scenario_id"]) + "</select></label>" +
+    '<label>Objective <input name="objective" size="32" ' +
+    'placeholder="What this assessment must prove"></label>' +
+    '<label>Window start <input name="window_start" ' +
+    'type="datetime-local"></label>' +
+    '<label>Window end <input name="window_end" ' +
+    'type="datetime-local"></label>' +
+    '<button class="btn primary" type="submit"' +
+    (targets.length ? ""
+      : ' disabled title="Add a target first"') +
+    ">Request assessment</button></form>" +
+    note("An assessment runs only after approval by a person " +
+      "other than the requester. Use Stop to end an approved or " +
+      "running assessment at once.") + "</div>";
+  content(loadErrorBox(loaded.error, "Red Team records") +
+    pageSourceLine(data, "Red Team records") +
+    note("Planned, approved testing against lab targets, and the " +
+      "weaknesses it finds. Nothing here runs on a target by " +
+      "itself; approved work is carried out by people in the lab.") +
+    targetForm +
+    section("Targets", table(targets,
+      ["name", "title", "asset_id", "role", "scope", "status",
+       "owner", "created_by", "updated_at", "created_at"],
+      null,
+      "No targets yet. Add the lab system to be tested above.",
+      { id: "redteam-targets", title: "Target",
+        source: "Red Team targets" })) +
+    assessmentForm +
+    section("Assessments", table(assessments,
+      ["title", "name", "target_name", "target_id", "scenario_name",
+       "scenario_id", "status", "requested_by", "approved_by",
+       "window_start", "window_end", "created_at"],
+      (r) => {
+        const id = rowId(r, ["assessment_id"]);
+        const st = statusOf(r);
+        const approveOff = !id ? "No assessment ID returned"
+          : (TERMINAL_STATUSES.includes(st) ||
+             ["approved", "running", "active", "in_progress"]
+               .includes(st))
+            ? "Already decided or finished (" +
+              displayStatus(st) + ")" : "";
+        const stopOff = !id ? "No assessment ID returned"
+          : TERMINAL_STATUSES.includes(st)
+            ? "Already finished (" + displayStatus(st) + ")" : "";
+        return actionBtn("redteam-approve", id, "Approve", "",
+                 approveOff) +
+               actionBtn("redteam-stop", id, "Stop", "danger",
+                 stopOff);
+      },
+      "No assessments yet. Request one above; it needs approval " +
+        "before any testing.",
+      { id: "redteam-assessments", title: "Assessment",
+        source: "Red Team assessments" })) +
+    section("Vulnerabilities found", table(vulnerabilities,
+      ["title", "name", "severity", "status", "target_name",
+       "target_id", "assessment_id", "description",
+       "recommendation", "found_at", "created_at"],
+      null,
+      "No vulnerabilities recorded. Findings from approved " +
+        "assessments will appear here.",
+      { id: "redteam-vulnerabilities", title: "Vulnerability",
+        source: "Red Team findings" })) +
+    section("Scenarios", table(scenarios,
+      ["name", "title", "technique", "category", "status",
+       "description", "exercise_pack_id"],
+      null, "No scenarios in the catalogue yet.",
+      { id: "redteam-scenarios", title: "Scenario",
+        source: "Red Team scenarios" })) +
+    section("Campaigns", table(campaigns,
+      ["name", "title", "status", "target_name", "target_id",
+       "assessment_count", "started_at", "finished_at",
+       "created_by", "created_at"],
+      null, "No campaigns yet.",
+      { id: "redteam-campaigns", title: "Campaign",
+        source: "Red Team campaigns" })));
+  wireForm("redteam-target-form", "redteam", "Target added.",
+    (body) => body, "/api/redteam/targets");
+  wireForm("redteam-assessment-form", "redteam",
+    "Assessment requested. It needs approval before testing.",
+    (body) => { body.name = body.title; return body; },
+    "/api/redteam/assessments");
+}
+
+async function pageBlueTeam() {
+  const loaded = await loadPageData("/api/blueteam");
+  const data = loaded.data || {};
+  const queue = sectionList(data, "queue");
+  const hunts = sectionList(data, "hunts");
+  const remediations = sectionList(data, "remediations");
+  const triageForm = '<div class="panel"><h3>Triage queue item</h3>' +
+    '<form class="inline" id="blueteam-triage-form">' +
+    '<label>Queue item <select name="queue_id" id="blueteam-queue-select" required>' +
+    recordOptions(queue, ["queue_id", "alert_id", "incident_id"],
+      "(queue is empty)") + "</select></label>" +
+    '<label>Decision <select name="decision">' +
+    options(["acknowledged", "investigating", "escalated",
+      "false_positive", "closed"]) + "</select></label>" +
+    '<label>Assigned to <input name="assigned_to" ' +
+    'placeholder="username"></label>' +
+    '<label>Note <input name="note" size="34" ' +
+    'placeholder="What you saw, and what happens next"></label>' +
+    '<button class="btn primary" type="submit"' +
+    (queue.length ? "" : ' disabled title="Queue is empty"') +
+    ">Record triage</button></form>" +
+    note("Triage records a human decision. It changes no system " +
+      "by itself; fixes are tracked as remediations below.") +
+    "</div>";
+  const huntForm = '<div class="panel"><h3>Start a hunt</h3>' +
+    '<form class="inline" id="blueteam-hunt-form">' +
+    '<label>Title <input name="title" required ' +
+    'placeholder="Repeated failed logins overnight"></label>' +
+    '<label>Hypothesis <input name="hypothesis" size="36" ' +
+    'placeholder="What you expect to find, and where"></label>' +
+    '<label>Data source <input name="data_source" ' +
+    'placeholder="endpoint / network / alerts"></label>' +
+    '<label>Scope <input name="scope" ' +
+    'placeholder="assets or time range"></label>' +
+    '<button class="btn primary" type="submit">Start hunt</button>' +
+    "</form></div>";
+  const remediationForm = '<div class="panel">' +
+    "<h3>Record remediation</h3>" +
+    '<form class="inline" id="blueteam-remediation-form">' +
+    '<label>Title <input name="title" required ' +
+    'placeholder="Block repeated failed logins"></label>' +
+    '<label>Related item <input name="related_id" ' +
+    'placeholder="queue, alert or incident reference"></label>' +
+    '<label>Action taken <input name="action" size="36" ' +
+    'placeholder="What was changed, by hand"></label>' +
+    '<label>Owner <input name="assigned_to" ' +
+    'placeholder="username"></label>' +
+    '<label>Due <input name="due_at" type="datetime-local"></label>' +
+    '<label>Status <select name="status">' +
+    options(["planned", "in_progress", "completed"]) +
+    "</select></label>" +
+    '<button class="btn primary" type="submit">' +
+    "Record remediation</button></form>" +
+    note("Remediation is done by hand and recorded here; " +
+      "nothing is applied automatically.") + "</div>";
+  content(loadErrorBox(loaded.error, "Blue Team records") +
+    pageSourceLine(data, "Blue Team records") +
+    note("Defence work queue: triage what came in, hunt for what " +
+      "was missed, and record fixes. An empty queue means nothing " +
+      "is waiting — it does not prove the lab is safe.") +
+    section("Work queue", table(queue,
+      ["title", "summary", "name", "severity", "status",
+       "source", "asset_name", "asset_id", "assigned_to",
+       "created_at", "timestamp"],
+      (r) => actionBtn("blueteam-triage-focus",
+        rowId(r, ["queue_id", "alert_id", "incident_id"]),
+        "Triage",
+        "", rowId(r, ["queue_id", "alert_id", "incident_id"])
+          ? "" : "No queue item ID returned"),
+      "Queue is empty. New alerts and findings that need a " +
+        "decision will appear here.",
+      { id: "blueteam-queue", title: "Queue item",
+        source: "Blue Team queue" })) +
+    triageForm +
+    huntForm +
+    section("Threat hunts", table(hunts,
+      ["title", "name", "status", "hypothesis", "data_source",
+       "scope", "owner", "created_by", "findings_count",
+       "created_at", "updated_at"],
+      null,
+      "No hunts yet. Start one above when you have a question " +
+        "the alerts have not answered.",
+      { id: "blueteam-hunts", title: "Hunt",
+        source: "Blue Team hunts" })) +
+    remediationForm +
+    section("Remediations", table(remediations,
+      ["title", "name", "status", "action", "assigned_to",
+       "owner", "due_at", "related_id", "created_at",
+       "completed_at"],
+      null,
+      "No remediations recorded yet. Record each fix above so " +
+        "it can be checked later.",
+      { id: "blueteam-remediations", title: "Remediation",
+        source: "Blue Team remediations" })));
+  wireForm("blueteam-triage-form", "blueteam", "Triage recorded.",
+    (body) => {
+      body.item_id = body.queue_id;
+      body.status = body.decision;
+      return body;
+    }, "/api/blueteam/triage");
+  wireForm("blueteam-hunt-form", "blueteam", "Hunt started.",
+    (body) => { body.name = body.title; return body; },
+    "/api/blueteam/hunts");
+  wireForm("blueteam-remediation-form", "blueteam",
+    "Remediation recorded.",
+    (body) => { body.name = body.title;
+      body.description = body.action; return body; },
+    "/api/blueteam/remediations");
+}
+
+async function pageTraining() {
+  const loaded = await loadPageData("/api/training");
+  const data = loaded.data || {};
+  const tracks = sectionList(data, "tracks");
+  const assignments = sectionList(data, "assignments");
+  const trackOptions = tracks.map((t) =>
+    '<option value="' + esc(t.track_id || t.id || "") + '">' +
+    esc(t.name || t.title || t.track_id || "") + "</option>").join("");
+  const moduleOptions = tracks.flatMap((t) =>
+    (t.modules || []).map((m) =>
+      '<option value="' + esc(m.module_id || m.id || "") + '">' +
+      esc((t.name || "") + " — " + (m.title || m.name || "")) +
+      "</option>")).join("");
+  const assignForm = '<div class="panel"><h3>Create training ' +
+    'assignment</h3><form class="inline" ' +
+    'id="training-assignment-form">' +
+    '<label>Title <input name="title" required></label>' +
+    '<label>Track <select name="track_id" required>' +
+    trackOptions + "</select></label>" +
+    '<label>Module <select name="module_id" required>' +
+    moduleOptions + "</select></label>" +
+    '<label>Exercise pack <input name="exercise_pack_id" ' +
+    'required placeholder="pack reference"></label>' +
+    '<label>Students <input name="student_usernames" ' +
+    'placeholder="usernames, comma separated"></label>' +
+    '<label>Class group <input name="class_group"></label>' +
+    '<label>Due <input name="due_at" type="datetime-local">' +
+    "</label>" +
+    '<button class="btn primary" type="submit">' +
+    "Create assignment</button></form>" +
+    note("Faculty only. Students see only their own assignments " +
+      "and evidence.") + "</div>";
+  content(loadErrorBox(loaded.error, "Training records") +
+    assignForm +
+    pageSourceLine(data, "Training records") +
+    note("Learning tracks and the work assigned from them. " +
+      "Progress here comes from recorded results; a track with " +
+      "no assignments has not been started by anyone yet.") +
+    section("Tracks", table(tracks,
+      ["name", "title", "status", "level", "category",
+       "module_count", "assignment_count", "description",
+       "updated_at"],
+      null,
+      "No training tracks yet. Tracks will appear here once " +
+        "faculty publish them.",
+      { id: "training-tracks", title: "Track",
+        source: "Training tracks" })) +
+    section("Assignments", table(assignments,
+      ["title", "name", "track_name", "track_id", "status",
+       "assigned_to", "student_username", "class_group",
+       "progress_percent", "score", "due_at", "updated_at",
+       "created_at"],
+      null,
+      "No assignments yet. Work given to students from a track " +
+        "will appear here with its progress.",
+      { id: "training-assignments", title: "Assignment",
+        source: "Training assignments" })));
+  wireForm("training-assignment-form", "training",
+    "Training assignment created.", (body) => body,
+    "/api/training/assignments");
+}
+
+async function pageResearch() {
+  const loaded = await loadPageData("/api/research");
+  const data = loaded.data || {};
+  const metrics = data.metrics;
+  const experiments = sectionList(data, "experiments");
+  let metricsHtml;
+  if (Array.isArray(metrics)) {
+    metricsHtml = table(metrics,
+      ["name", "title", "metric", "value", "unit", "status",
+       "source", "sample_size", "updated_at", "generated_at"],
+      null,
+      "No research metrics yet. Metrics appear after an " +
+        "experiment records results.",
+      { id: "research-metrics", title: "Metric",
+        source: "Research metrics" });
+  } else if (isObj(metrics) && Object.keys(metrics).length) {
+    const rows = Object.keys(metrics).map((k) => {
+      const v = metrics[k];
+      return isObj(v)
+        ? Object.assign({ metric: label(k) }, v)
+        : { metric: label(k), value: v };
+    });
+    metricsHtml = table(rows,
+      ["metric", "value", "unit", "status", "source",
+       "sample_size", "updated_at"],
+      null, "No research metrics yet.",
+      { id: "research-metrics", title: "Metric",
+        source: "Research metrics" });
+  } else {
+    metricsHtml = stateBox("empty",
+      "No research metrics yet. Metrics appear after an " +
+      "experiment records results; missing metrics are unknown, " +
+      "not zero.");
+  }
+  content(loadErrorBox(loaded.error, "Research records") +
+    pageSourceLine(data, "Research records") +
+    note("Measured results from range experiments. Each number " +
+      "keeps its source; training records are labelled and are " +
+      "not evidence about real systems.") +
+    section("Metrics", metricsHtml) +
+    section("Experiments", table(experiments,
+      ["name", "title", "status", "hypothesis", "method",
+       "sample_size", "result", "conclusion", "owner",
+       "created_by", "started_at", "finished_at", "created_at"],
+      null,
+      "No experiments recorded yet. Planned and finished " +
+        "experiments will appear here with their results.",
+      { id: "research-experiments", title: "Experiment",
+        source: "Research experiments" })));
+}
+
+async function pageExerciseRun() {
+  const loaded = await loadPageData("/api/exercise-runs");
+  const data = loaded.data || {};
+  const runs = sectionList(data, "runs").length
+    ? sectionList(data, "runs")
+    : sectionList(data, "exercise_runs").length
+      ? sectionList(data, "exercise_runs")
+      : sectionList(data, null);
+  const form = '<div class="panel"><h3>Start exercise run</h3>' +
+    '<form class="inline" id="exercise-run-form">' +
+    '<label>Name <input name="name" required ' +
+    'placeholder="Pilot run — failed logins"></label>' +
+    '<label>Exercise <input name="exercise_id" ' +
+    'placeholder="exercise reference, if created"></label>' +
+    '<label>Instance <input name="instance_id" ' +
+    'placeholder="PTI-01"></label>' +
+    '<label>Scenario <input name="scenario_id" ' +
+    'placeholder="scenario reference, if any"></label>' +
+    '<button class="btn primary" type="submit">' +
+    "Start run</button></form>" +
+    '<p><button class="btn danger" type="button" ' +
+    'id="emergency-stop-btn">Emergency stop: stop all runs ' +
+    'and assessments</button></p>' +
+    note("A run steps through one exercise in order. Faculty " +
+      "approval and a clean victim snapshot are required before " +
+      "a live exercise; Advance records that the current step " +
+      "is done and moves to the next.") + "</div>";
+  content(loadErrorBox(loaded.error, "Exercise runs") +
+    pageSourceLine(data, "Exercise runs") +
+    form +
+    section("Exercise runs", table(runs,
+      ["title", "name", "stage_label", "stage", "status",
+       "current_step", "step",
+       "step_name", "progress_percent", "exercise_name",
+       "exercise_id", "instance_id", "started_by", "started_at",
+       "updated_at", "finished_at"],
+      (r) => {
+        const id = rowId(r, ["run_id", "exercise_run_id"]);
+        const st = statusOf(r);
+        const off = !id ? "No run ID returned"
+          : TERMINAL_STATUSES.includes(st)
+            ? "Run already finished (" + displayStatus(st) + ")"
+            : "";
+        const draft = st === "draft";
+        return actionBtn("exercise-run-authorize", id,
+                 "Authorize", "", draft ? "" :
+                   "Only a draft run can be authorized") +
+               actionBtn("exercise-run-advance", id,
+                 "Advance step", "",
+                 draft ? "Authorize the run first" : off) +
+               actionBtn("exercise-run-stop", id, "Stop", "danger",
+                 off) +
+               actionBtn("exercise-run-report", id, "Report", "",
+                 id ? "" : "No run ID returned");
+      },
+      "No exercise runs yet. Start one above when an exercise " +
+        "is approved and ready.",
+      { id: "exercise-runs", title: "Exercise run",
+        source: "Exercise runs" })));
+  const stopBtn = document.getElementById("emergency-stop-btn");
+  if (stopBtn) stopBtn.addEventListener("click", async () => {
+    if (!confirm("Stop every running exercise run and " +
+        "assessment now?")) return;
+    try {
+      await post("/api/emergency-stop", {});
+      flash("Emergency stop recorded.");
+      navigate("exerciserun");
+    } catch (e) { flash(e.message, true); }
+  });
+  wireForm("exercise-run-form", "exerciserun",
+    "Exercise run started.",
+    (body) => { body.title = body.name; return body; },
+    "/api/exercise-runs");
+}
+
+
 const RENDER = {
   overview: pageOverview, assets: pageAssets, vms: pageVms, network: pageNetwork,
   events: pageEvents, alerts: pageAlerts, incidents: pageIncidents,
@@ -2880,6 +3401,9 @@ const RENDER = {
   coverage: pageCoverage, posture: pagePosture,
   adaptive: pageAdaptive, replay: pageReplay,
   validation: pageValidation,
+  redteam: pageRedTeam, blueteam: pageBlueTeam,
+  training: pageTraining, research: pageResearch,
+  exerciserun: pageExerciseRun,
 };
 
 /* ---------- row actions (event delegation) ---------- */
@@ -3070,6 +3594,53 @@ async function runAction(action, id) {
       await post("/api/detection/lifecycle/" + enc + "/" + verb, {});
       flash("Rule lifecycle " + verb + " recorded.");
       return navigate("detection");
+    }
+    case "redteam-approve":
+      if (!confirm("Approve this assessment? Testing may begin " +
+          "only inside the approved scope and window.")) return;
+      await post("/api/redteam/assessments/" + enc + "/approve", {});
+      flash("Assessment approved.");
+      return navigate("redteam");
+    case "redteam-stop":
+      if (!confirm("Stop this assessment now?")) return;
+      await post("/api/redteam/assessments/" + enc + "/stop", {});
+      flash("Assessment stopped.");
+      return navigate("redteam");
+    case "blueteam-triage-focus": {
+      const sel = document.getElementById("blueteam-queue-select");
+      if (sel) {
+        sel.value = id;
+        sel.scrollIntoView({ block: "center" });
+        sel.focus();
+        flash("Queue item selected. Choose a decision and " +
+          "record the triage.");
+      }
+      return;
+    }
+    case "exercise-run-advance": {
+      const noteText = prompt(
+        "Note for the finished step (optional):", "");
+      if (noteText === null) return;
+      const body = noteText.trim() ? { note: noteText.trim() } : {};
+      await post("/api/exercise-runs/" + enc + "/advance", body);
+      flash("Exercise run advanced to the next step.");
+      return navigate("exerciserun");
+    }
+    case "exercise-run-authorize":
+      if (!confirm("Authorize this run? The authorizer must be " +
+          "a different person from the requester.")) return;
+      await post("/api/exercise-runs/" + enc + "/authorize", {});
+      flash("Exercise run authorized.");
+      return navigate("exerciserun");
+    case "exercise-run-stop":
+      if (!confirm("Stop this exercise run now?")) return;
+      await post("/api/exercise-runs/" + enc + "/stop", {});
+      flash("Exercise run stopped.");
+      return navigate("exerciserun");
+    case "exercise-run-report": {
+      const r = await get("/api/exercise-runs/" + enc + "/report");
+      openInspector("Exercise run report", kvTable(r));
+      return;
     }
     default: flash("Unknown action: " + action, true);
   }

@@ -1,7 +1,8 @@
 """Continuous ingestion of exported log files.
 
 Real tools (Wazuh manager, Suricata, Sysmon/Winlogbeat, Zeek, Linux
-auth logs) write or export log files; this service tails those files
+auth logs, firewall, Windows Events, Proxmox telemetry exports)
+write or export log files; this service tails those files
 and imports new entries into the event store through the existing
 parsers in :mod:`soc.ingest`. It opens no network connection.
 
@@ -23,9 +24,9 @@ Behaviour that matters in a lab:
   half-written entry is never parsed. Each poll reads at most
   ``max_chunk_bytes`` (8 MB by default); the rest waits for the next
   poll, which is the backpressure mechanism.
-- Sysmon XML exports are whole documents, not append-only lines:
-  when the file changes it is re-parsed in full and the store
-  dedupes records already seen.
+- Sysmon/Windows Event XML exports are whole documents, not
+  append-only lines: when the file changes it is re-parsed in
+  full and the store dedupes records already seen.
 - Zeek TSV chunks after the first get the file's ``#`` header lines
   prepended, because the ``#fields`` header only exists at the top.
 - In laboratory mode, records marked synthetic -- or a whole source
@@ -414,6 +415,89 @@ class IngestionService:
             "sources": sources,
         }
 
+    def blind_spots(self) -> dict:
+        """Configured sources with no fresh heartbeat right now.
+
+        Derived only from per-source ingestion state: a source is
+        a blind spot unless its effective state is ``ok`` (fresh
+        poll and fresh file heartbeat). ``never_seen`` means it
+        has imported nothing and has no heartbeat; other blind
+        spots keep their state (``stale``/``unavailable``/
+        ``degraded``/``error``) so the reason stays visible.
+        Unconfigured telemetry sources are not listed here -- use
+        ``soc.monitoring.detect_blind_spots`` over stored records
+        with an explicit expected-source list for that question.
+        """
+        sources = self.status()
+        entries = []
+        for source in sources:
+            state = source["state"]
+            if state == "ok":
+                spot_status = "reporting"
+            elif not source.get("total_imported") \
+                    and not source.get("last_poll"):
+                # File mtime alone is not evidence anything was
+                # ever imported from this source.
+                spot_status = "never_seen"
+            else:
+                spot_status = state
+            entries.append({
+                "name": source["name"],
+                "source": source["format"],
+                "source_label": source["source_label"],
+                "status": spot_status,
+                "state": state,
+                "blind_spot": spot_status != "reporting",
+                "last_seen": source.get("last_heartbeat"),
+                "age_seconds": source.get("heartbeat_age_seconds"),
+                "record_count": source.get("total_imported", 0),
+                "detail": source.get("detail", ""),
+            })
+        blind = [entry for entry in entries if entry["blind_spot"]]
+        return {
+            "checked_at": _now_text(),
+            "max_age_seconds": self.heartbeat_max_age_seconds,
+            "sources": entries,
+            "blind_spots": blind,
+            "blind_spot_count": len(blind),
+            "reporting_count": len(entries) - len(blind),
+        }
+
+    def infrastructure_health(self) -> dict:
+        """Health summary shape for the ingestion infrastructure.
+
+        Same status vocabulary as
+        ``soc.monitoring.infrastructure_health_summary``:
+        ``healthy`` only when every configured source reports,
+        ``degraded`` when some do, ``down`` when configured
+        sources exist but none report, ``unknown`` when no
+        sources are configured at all.
+        """
+        health = self.health()
+        blind = self.blind_spots()
+        if not self.sources:
+            status = "unknown"
+        elif blind["blind_spot_count"] == 0:
+            status = "healthy"
+        elif blind["reporting_count"] > 0:
+            status = "degraded"
+        else:
+            status = "down"
+        return {
+            "status": status,
+            "status_label": status_label(status),
+            "checked_at": blind["checked_at"],
+            "max_age_seconds": blind["max_age_seconds"],
+            "configured_source_count": len(self.sources),
+            "reporting_count": blind["reporting_count"],
+            "blind_spot_count": blind["blind_spot_count"],
+            "sources": blind["sources"],
+            "blind_spots": blind["blind_spots"],
+            "ingestion": health,
+            "detail": health["detail"],
+            "mock": False,
+        }
+
     # -- role map / correlation helpers ------------------------------
 
     def _role_map(self, instance_id: str) -> dict:
@@ -679,10 +763,10 @@ class IngestionService:
         empty = {"imported": 0, "duplicates": 0, "rejected": 0,
                  "rejected_reasons": []}
         with path.open("rb") as handle:
-            if source["format"] == "sysmon":
+            if source["format"] in ("sysmon", "windows"):
                 head = handle.read(512)
                 if head.lstrip().startswith(b"<"):
-                    return self._import_sysmon_xml(
+                    return self._import_xml_export(
                         source, handle, size, offset,
                         instance_id, exercise_id,
                     )
@@ -738,7 +822,7 @@ class IngestionService:
                 break
         return "\n".join(lines) + "\n" if lines else ""
 
-    def _import_sysmon_xml(
+    def _import_xml_export(
         self,
         source: dict,
         handle: Any,
@@ -753,7 +837,7 @@ class IngestionService:
             return empty, offset, "up to date; XML export unchanged"
         if size > _MAX_XML_BYTES:
             raise ValueError(
-                "Sysmon XML export is larger than 64 MB; split it "
+                "XML event export is larger than 64 MB; split it "
                 "and import in parts"
             )
         handle.seek(0)

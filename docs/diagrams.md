@@ -141,3 +141,40 @@ flowchart LR
     D --> E[Project lead]
     E -->|Merge approved work| A
 ```
+
+## 5. Complete platform workflow
+
+One exercise run identifier traces every stage. The software records
+and sequences the work; people carry out approved actions in the lab.
+
+```mermaid
+flowchart LR
+    I[Instructor authorizes] --> V[Victim prepared]
+    V --> R[Red Team approved campaign]
+    R --> T[Genuine telemetry]
+    T --> M[Central Monitor correlates]
+    M --> A[Alerts raised]
+    A --> D[Digital Twin updated]
+    D --> B[Blue Team investigates]
+    B --> C[Recommendations]
+    C --> X[Authorized actions recorded]
+    X --> E[Recovered and retested]
+    E --> P[Evidence report]
+```
+
+## 6. Platform workspaces
+
+```mermaid
+flowchart TD
+    S[Central SOC platform] --> R[Red Team workspace]
+    S --> B[Blue Team workspace]
+    S --> M[Monitor: Wazuh, Suricata, Zeek, Sysmon, Auditd, firewall, Windows events, Proxmox]
+    S --> D[Enterprise Digital Twin]
+    S --> F[Faculty and student training]
+    S --> Q[Research metrics]
+    S --> V[Victim environments]
+    R -.->|approved targets only| V
+    V -.->|telemetry| M
+    M -.->|alerts and incidents| B
+    M -.->|observed state| D
+```

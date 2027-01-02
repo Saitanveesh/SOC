@@ -1,0 +1,117 @@
+{
+  "profile_id": "internal-dns-server",
+  "display_name": "Internal DNS server",
+  "os": "Ubuntu (version CONFIGURE)",
+  "environment_type": "internal_dns",
+  "edition": "Server LTS (exact version CONFIGURE)",
+  "purpose": "Resolves internal training names only; no external forwarding.",
+  "role": "victim",
+  "cpu": 2,
+  "cpu_cores": 2,
+  "memory_mb": 2048,
+  "disk_gb": 20,
+  "firmware": "uefi",
+  "network_segment": "exercise",
+  "network_assignment": {
+    "segment": "exercise",
+    "purpose": "Name resolution for the exercise segment only",
+    "allowed_peers": [
+      "employee-workstation",
+      "windows11-victim",
+      "ubuntu-victim",
+      "active-directory-lab",
+      "internal-web-server",
+      "file-server",
+      "monitor"
+    ],
+    "denied": [
+      "internet",
+      "campus",
+      "management",
+      "soc"
+    ]
+  },
+  "official_media": {
+    "source": "CONFIGURE",
+    "filename": "CONFIGURE",
+    "sha256": "CONFIGURE"
+  },
+  "licence_note": "Use only official licensed media. The administrator records the licence type and offline activation method in the private local inventory and activates the machine locally. No product key is stored in this repository.",
+  "guest_agents": [
+    "auditd",
+    "wazuh-agent"
+  ],
+  "endpoint_agents": [
+    {
+      "name": "auditd",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm auditd events reach the monitor through the Wazuh agent."
+    },
+    {
+      "name": "wazuh-agent",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm a known harmless event from this machine reaches the monitor role."
+    },
+    {
+      "name": "qemu-guest-agent",
+      "required": true,
+      "source": "CONFIGURE: official media or offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm the hypervisor reports the guest agent responding; absence is reported, never assumed healthy."
+    }
+  ],
+  "snapshot_plan": [
+    "clean-install",
+    "training-baseline"
+  ],
+  "recovery": {
+    "baseline_snapshot": "training-baseline",
+    "steps": [
+      "Stop the virtual machine or confirm it is stopped.",
+      "Roll back to the training-baseline snapshot through the approval-gated Proxmox operation.",
+      "Start the machine and confirm it reaches the expected logon or service state."
+    ],
+    "verify": [
+      "Endpoint agents report to the monitor role.",
+      "Isolation check passes: exercise segment only, no host sharing, no external network.",
+      "Internal training names resolve; external names do not."
+    ]
+  },
+  "isolation": {
+    "host_sharing": false,
+    "external_network": false,
+    "clipboard_sharing": false
+  },
+  "dependencies": [],
+  "services": [
+    {
+      "name": "internal-dns",
+      "purpose": "Internal training name resolution with external forwarding disabled",
+      "planned_ports": [
+        53
+      ],
+      "external_access": false
+    }
+  ],
+  "applications": [
+    {
+      "name": "CONFIGURE: approved DNS server",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Resolve internal training names only"
+    }
+  ],
+  "notes": [
+    "Planning template only. Build after the hardware survey, lead approval and faculty approval.",
+    "Verify the official media checksum before installation (see README.md in this folder).",
+    "Fictional accounts and synthetic documents only. No real personal data.",
+    "Take the clean-install snapshot after installation and agents, then training-baseline after setup. Test restore before any exercise."
+  ]
+}

@@ -1,19 +1,30 @@
-# SOC Platform package manifest
+# SOC Platform package manifest (dependency manifest)
 # The platform runs fully offline. There is nothing to download at install
 # or run time: no pip packages, no npm packages, no external fonts or assets.
 #
 # Runtime requirements:
 #   python >= 3.11   (CPython, standard library only)
 #   A web browser    (for the console in web/; served by the backend)
+#   SQLite           (through the Python standard library; the database
+#                     file is created by init-db in the data directory)
+#   openssl          (only for deployment/generate-lab-ca.sh, if TLS
+#                     certificates are generated in the lab)
 #
 # Python packages required from pip: none.
 #   backend : standard library only (http.server, sqlite3, hashlib, json, ...)
 #   frontend: vanilla HTML/CSS/JavaScript, no build step, no npm
 #   tests   : standard library unittest (pytest optional, only if present)
 #
-# Optional, only where the lab already provides them (never downloaded by
-# the install scripts): Proxmox VE, Wazuh, Suricata, Zeek, Sysmon, OPNsense,
-# Ansible. Exact versions and checksums are chosen after the hardware
-# survey; see docs/deployment.md CONFIGURE checklist.
+# Laboratory tools are NOT platform dependencies and are never downloaded
+# by the install scripts. They arrive only through the offline package
+# slots (deployment/offline-package/package-slots.example.json), each from
+# its official source with a recorded SHA-256 checksum and licence:
+#   required for the Windows-first pilot: Proxmox VE, Kali Linux, Wazuh,
+#     Suricata + approved rules, Sysmon, Windows 11 media, approved apps
+#   if used / if not already present: Python 3.11+ installer, OPNsense
+#   later phase: Zeek, Ubuntu image, Windows Server media
+#   optional template only: Ansible (check mode default, no real hosts)
+# Exact versions and checksums are chosen after the hardware survey;
+# see docs/monday-deployment.md for the exact Monday dependency list.
 python>=3.11
 # pip packages: (none)

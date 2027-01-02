@@ -161,6 +161,20 @@ pre.report {
 .chip.low, .chip.info, .chip.recorded {
   background: var(--unknown-bg); border-color: var(--unknown-border); color: var(--unknown);
 }
+.chip.approved, .chip.completed, .chip.remediated, .chip.resolved {
+  background: var(--verified-bg); border-color: var(--verified-border); color: var(--verified);
+}
+.chip.pending, .chip.queued, .chip.awaiting_approval, .chip.scheduled,
+.chip.in_progress, .chip.investigating, .chip.escalated {
+  background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning);
+}
+.chip.rejected, .chip.cancelled, .chip.overdue {
+  background: var(--critical-bg); border-color: var(--critical-border); color: var(--critical);
+}
+.chip.draft, .chip.planned, .chip.not_started, .chip.paused,
+.chip.assigned, .chip.triaged, .chip.false_positive, .chip.closed {
+  background: var(--unknown-bg); border-color: var(--unknown-border); color: var(--unknown);
+}
 .chip.synthetic {
   background: var(--surface); border-color: var(--warning-border);
   border-style: dashed; color: var(--warning);

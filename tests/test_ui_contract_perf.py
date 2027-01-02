@@ -27,10 +27,12 @@ SERVER = (ROOT / "src" / "soc" / "server.py").read_text(encoding="utf-8")
 # Twin, Validation, Automation, Training, Administration.
 EXPECTED_PAGES = [
     "overview", "assets", "vms", "network", "events", "alerts",
-    "incidents", "sandbox", "topology", "health", "detection",
+    "incidents", "redteam", "blueteam", "sandbox", "topology",
+    "health", "detection",
     "intel", "coverage", "forensics", "reconstruction", "replay",
-    "reports", "twin", "posture", "validation", "automation",
-    "soar", "adaptive", "ai", "exercises", "faculty", "settings",
+    "reports", "twin", "posture", "validation", "research",
+    "automation", "soar", "adaptive", "ai", "exercises",
+    "exerciserun", "training", "faculty", "settings",
 ]
 
 # Primary GET calls each page makes on load (from app.js renderers).
@@ -58,6 +60,11 @@ PAGE_ENDPOINTS = {
     "replay": ["/api/replay"],
     "soar": ["/api/soar/playbooks", "/api/soar/runs"],
     "faculty": ["/api/faculty/assignments", "/api/faculty/report"],
+    "redteam": ["/api/redteam"],
+    "blueteam": ["/api/blueteam"],
+    "exerciserun": ["/api/exercise-runs"],
+    "training": ["/api/training"],
+    "research": ["/api/research"],
     "ai": ["/api/ai/evaluate", "/api/ai/evaluate-full",
            "/api/ai/simulations"],
     "reports": ["/api/exercises", "/api/evidence"],
@@ -128,7 +135,7 @@ def js_endpoints():
 
 
 class StaticContractTests(unittest.TestCase):
-    def test_twentyseven_pages_nav_render_and_titles(self):
+    def test_thirtytwo_pages_nav_render_and_titles(self):
         nav = re.findall(r'data-page="([a-z]+)"', HTML)
         self.assertEqual(nav, EXPECTED_PAGES)
         pages_block = re.search(r"const PAGES = \{(.*?)\};", JS, re.S)
@@ -150,7 +157,7 @@ class StaticContractTests(unittest.TestCase):
         page_bodies = {
             bodies[i]: bodies[i + 1] for i in range(1, len(bodies) - 1, 2)
         }
-        self.assertEqual(len(page_bodies), 27, sorted(page_bodies))
+        self.assertEqual(len(page_bodies), 32, sorted(page_bodies))
         for name, body in page_bodies.items():
             self.assertIn("No ", body, f"{name} has no empty-state text")
 
@@ -189,8 +196,9 @@ class StaticContractTests(unittest.TestCase):
         form_ids = set(re.findall(r'id="([\w-]+-form)"', HTML + JS))
         self.assertGreaterEqual(len(form_ids), 15, form_ids)
         for form_id in sorted(form_ids):
-            self.assertIn(
-                f'getElementById("{form_id}")', JS,
+            self.assertTrue(
+                f'getElementById("{form_id}")' in JS
+                or f'wireForm("{form_id}"' in JS,
                 f"form {form_id} has no submit handler",
             )
         self.assertIn('getElementById("report-download")', JS)
@@ -213,7 +221,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertNotIn("${", JS)  # no template interpolation at all
         self.assertGreaterEqual(JS.count("esc("), 30)
         for line in JS.splitlines():
-            if 'getElementById("content").innerHTML = html' in line:
+            if 'el.innerHTML = html' in line:
                 continue  # central renderer; callers build escaped HTML
             if "innerHTML =" in line or "innerHTML +=" in line:
                 self.assertNotRegex(
@@ -244,7 +252,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertNotIn("approved_by: needsApproval", JS)
         # Students are kept on faculty/settings plus own replay.
         self.assertIn(
-            'STUDENT_PAGES = ["faculty", "settings", "replay"]', JS)
+            'STUDENT_PAGES = ["faculty", "settings", "replay", "training"]', JS)
         # String rows (mock_services) cannot crash table().
         self.assertIn("{ value: r }", JS)
 
@@ -293,6 +301,8 @@ class RolePageStatusTests(unittest.TestCase):
     def expected_status(self, role, page, endpoint):
         if page == "faculty":
             return 200 if role in ("admin", "faculty", "student") else 403
+        if page == "training":
+            return 200  # tracks visible to every role incl. student
         if page == "settings":
             return 200  # own MFA status + sessions, every role
         if role == "student":

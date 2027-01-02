@@ -1,4 +1,7 @@
-"""Offline import of exported Wazuh, Suricata, Sysmon, Zeek and Linux logs.
+"""Offline import of exported monitoring logs.
+
+Wazuh, Suricata, Sysmon, Zeek, Linux, firewall, Windows Event and
+Proxmox telemetry exports.
 
 The real tools collect the logs in the lab. This module only reads
 log *files* that were exported from them (or synthetic samples in the
@@ -41,6 +44,22 @@ Formats understood:
   sudo) with ISO or syslog timestamps, and auditd key=value lines.
   Syslog timestamps carry no year or time zone; they are read as
   UTC in the current year, so prefer ISO timestamps in exports.
+- Firewall: iptables/nftables kernel lines (``SRC=``/``DST=``/
+  ``PROTO=``/``DPT=`` with a DROP/REJECT/ACCEPT verdict in the log
+  prefix) and generic key=value lines (``action=``/``src=``/
+  ``dst=``/``proto=``/``dport=``), ISO or syslog timestamps.
+  Both addresses must be in the role map; an unmapped external
+  address is rejected, never assigned a guessed role.
+- Windows Events: Security/System channel JSON lines (winlog-style
+  or flat) and Event XML exports for the common IDs (4624/4625
+  logon, 4672, 4688, 4698, 4720, 4732, 4740, 7045, 1102 audit-log
+  cleared, which also raises an alert). Sysmon-channel exports
+  belong to the ``sysmon`` format and are rejected here with that
+  instruction instead of being mislabelled.
+- Proxmox telemetry: JSON lines/array of exported node/VM/task
+  status objects (including the API ``{"data": ...}`` wrapper).
+  The node, VM name or VMID must be in the role map. This reads
+  exported status only; it never contacts Proxmox.
 """
 
 from __future__ import annotations
@@ -56,7 +75,10 @@ from typing import Any
 
 from .monitoring import MAX_TEXT_LENGTH, ROLES, validate_record
 
-FORMATS = ("wazuh", "suricata", "sysmon", "zeek", "linux")
+FORMATS = (
+    "wazuh", "suricata", "sysmon", "zeek", "linux",
+    "firewall", "windows", "proxmox",
+)
 MAX_LINE_LENGTH = 65_536
 MAX_RECORDS_PER_FILE = 100_000
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -1166,11 +1188,463 @@ def parse_linux(text: str, ctx: IngestContext) -> ImportResult:
     return result
 
 
+# -- Firewall ---------------------------------------------------------
+
+_FIREWALL_VERDICTS = {
+    "DROP": ("firewall_drop", "low"),
+    "REJECT": ("firewall_reject", "low"),
+    "DENY": ("firewall_drop", "low"),
+    "BLOCK": ("firewall_drop", "low"),
+    "ACCEPT": ("firewall_allow", "info"),
+    "ALLOW": ("firewall_allow", "info"),
+    "PASS": ("firewall_allow", "info"),
+}
+_FIREWALL_KV = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|\S+)')
+
+
+def _firewall_record(
+    ctx: IngestContext,
+    *,
+    raw: str,
+    timestamp: str,
+    fields: dict[str, str],
+    verdict: str | None,
+) -> dict | str:
+    upper = {key.upper(): value.strip("\"'") for key, value in fields.items()}
+    src = upper.get("SRC") or upper.get("SRC_IP") or upper.get("SOURCE")
+    dst = upper.get("DST") or upper.get("DST_IP") or upper.get("DEST")
+    if not src or not dst:
+        return "firewall line has no SRC=/DST= (or src=/dst=) addresses"
+    action = (verdict or upper.get("ACTION") or "").upper()
+    if action not in _FIREWALL_VERDICTS:
+        return (
+            "firewall line has no recognised verdict "
+            "(DROP/REJECT/DENY/BLOCK/ACCEPT/ALLOW/PASS); "
+            f"got {action!r}"
+        )
+    source_role = ctx.role_for(src)
+    destination_role = ctx.role_for(dst)
+    if source_role is None or destination_role is None:
+        unknown = src if source_role is None else dst
+        return (
+            f"address {unknown} is not in the role map; "
+            "add it instead of guessing a role"
+        )
+    event_type, severity = _FIREWALL_VERDICTS[action]
+    protocol = str(upper.get("PROTO") or upper.get("PROTOCOL") or "ip").lower()
+    record = _base_record(
+        ctx,
+        source="firewall",
+        raw=raw,
+        timestamp=timestamp,
+        severity=severity,
+        summary=(
+            f"Firewall {action} {protocol} {src} -> {dst}"
+            + (f":{upper['DPT']}" if upper.get("DPT") else
+               f":{upper['DPORT']}" if upper.get("DPORT") else "")
+        ),
+        source_event_id=event_type,
+    )
+    record["event_id"] = f"EVT-FIREWALL-{record['fingerprint'][:16]}"
+    record.update(
+        kind="network_event",
+        source_role=source_role,
+        destination_role=destination_role,
+        protocol=protocol,
+        category=event_type,
+    )
+    port = _port(upper.get("DPT") or upper.get("DPORT")
+                 or upper.get("DEST_PORT"))
+    if port is not None:
+        record["destination_port"] = port
+    return record
+
+
+def _parse_firewall_line(ctx: IngestContext, line_text: str) -> dict | str:
+    iso = _LINUX_ISO_LINE.match(line_text)
+    syslog = None if iso else _LINUX_SYSLOG_LINE.match(line_text)
+    match = iso or syslog
+    if match is not None:
+        timestamp = (
+            _parse_timestamp(iso.group("timestamp")) if iso else
+            _linux_syslog_timestamp(
+                syslog.group("month"), syslog.group("day"),
+                syslog.group("time"))
+        )
+        message = match.group("message")
+    else:
+        # Bare key=value export with an ISO timestamp field/prefix.
+        stamp = re.match(
+            r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+            r"(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(.*)$", line_text)
+        if stamp:
+            timestamp = _parse_timestamp(stamp.group(1))
+            message = stamp.group(2)
+        else:
+            fields = dict(_FIREWALL_KV.findall(line_text))
+            lowered = {k.lower(): v.strip("\"'") for k, v in fields.items()}
+            timestamp = _parse_timestamp(
+                lowered.get("timestamp") or lowered.get("time"))
+            message = line_text
+    if timestamp is None:
+        return "missing or unreadable timestamp"
+    fields = dict(_FIREWALL_KV.findall(message))
+    # iptables puts the verdict in the free-text log prefix, e.g.
+    # "[123.456] SOC-FW DROP IN=eth0 OUT= SRC=..."; nftables uses
+    # "DROP" in the prefix too. Only look before the first key=.
+    prefix = message.split("=", 1)[0].upper()
+    verdict = next(
+        (word for word in _FIREWALL_VERDICTS
+         if re.search(rf"\b{word}\b", prefix)),
+        None,
+    )
+    return _firewall_record(
+        ctx, raw=line_text, timestamp=timestamp, fields=fields,
+        verdict=verdict,
+    )
+
+
+def parse_firewall(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize firewall log lines into network events."""
+    result = ImportResult()
+    entries = 0
+    for line, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        if len(raw_line) > MAX_LINE_LENGTH:
+            result.rejected.append(RejectedEntry(
+                line,
+                f"line is too long (over {MAX_LINE_LENGTH} characters)"))
+            continue
+        entries += 1
+        if entries > MAX_RECORDS_PER_FILE:
+            result.rejected.append(RejectedEntry(
+                line,
+                f"file has more than {MAX_RECORDS_PER_FILE} entries; "
+                "split it and import in parts"))
+            break
+        record = _parse_firewall_line(ctx, raw_line.strip())
+        if isinstance(record, str):
+            result.rejected.append(RejectedEntry(line, record))
+        else:
+            _finish(result, line, [record])
+    if entries == 0 and not result.rejected:
+        result.rejected.append(RejectedEntry(1, "file is empty"))
+    return result
+
+
+# -- Windows Events (Security/System channels, not Sysmon) ------------
+
+_WINDOWS_EVENT_TYPES = {
+    4624: ("authentication_success", "info"),
+    4625: ("authentication_failure", "low"),
+    4634: ("logoff", "info"),
+    4647: ("logoff", "info"),
+    4672: ("special_logon", "medium"),
+    4688: ("process_creation", "info"),
+    4698: ("scheduled_task_created", "medium"),
+    4720: ("account_created", "medium"),
+    4732: ("group_member_added", "medium"),
+    4740: ("account_lockout", "medium"),
+    7045: ("service_installed", "medium"),
+    1102: ("audit_log_cleared", "high"),
+}
+_WINDOWS_USER_FIELDS = (
+    "TargetUserName", "SubjectUserName", "AccountName", "User",
+    "user", "target_user_name",
+)
+
+
+def _windows_record(
+    ctx: IngestContext,
+    *,
+    raw: Any,
+    event_id_value: Any,
+    timestamp_value: Any,
+    computer: Any,
+    channel: Any,
+    fields: dict[str, Any],
+) -> list[dict] | str:
+    if isinstance(channel, str) and "sysmon" in channel.lower():
+        return (
+            "Sysmon-channel export; import it with the sysmon "
+            "format so Sysmon event IDs are not mislabelled"
+        )
+    if isinstance(event_id_value, bool) or (
+        isinstance(event_id_value, float)
+        and not event_id_value.is_integer()
+    ):
+        return f"Windows event ID must be a whole number (got {event_id_value!r})"
+    try:
+        windows_id = int(event_id_value)
+    except (TypeError, ValueError):
+        return f"Windows event ID must be a number (got {event_id_value!r})"
+    timestamp = _parse_timestamp(timestamp_value)
+    if timestamp is None:
+        return "missing or unreadable timestamp"
+    user = next(
+        (fields[name] for name in _WINDOWS_USER_FIELDS
+         if isinstance(fields.get(name), str) and fields[name].strip()),
+        None,
+    )
+    role = ctx.role_for(
+        computer, fields.get("Computer"), fields.get("WorkstationName"),
+        fields.get("IpAddress"), fields.get("ip_address"),
+    )
+    if role is None:
+        return (
+            f"computer {computer!r} is not in the role map; "
+            "add it instead of guessing a role"
+        )
+    event_type, severity = _WINDOWS_EVENT_TYPES.get(
+        windows_id, (f"windows_event_{windows_id}", "info"))
+    summary = f"Windows event {windows_id} {event_type.replace('_', ' ')}"
+    if user:
+        summary = f"{summary} for {user.strip()}"
+    process = fields.get("NewProcessName") or fields.get("ProcessName")
+    if isinstance(process, str) and process.strip():
+        summary = f"{summary}: {process.strip()}"
+    record = _base_record(
+        ctx,
+        source="windows",
+        raw=raw,
+        timestamp=timestamp,
+        severity=severity,
+        summary=summary,
+        source_event_id=str(windows_id),
+    )
+    record["event_id"] = f"EVT-WINDOWS-{record['fingerprint'][:16]}"
+    record.update(kind="endpoint_event", role=role, event_type=event_type,
+                  category=event_type)
+    record_id_value = fields.get("EventRecordID") or fields.get("RecordNumber")
+    if record_id_value is not None and str(record_id_value).strip():
+        record["raw_event_id"] = str(record_id_value)[:256]
+    if user:
+        record["user"] = user.strip()[:256]
+    if isinstance(process, str) and process.strip():
+        record["process_name"] = (
+            process.replace("\\", "/").rsplit("/", 1)[-1][:256])
+    records = [record]
+    if windows_id == 1102:
+        records.append(_alert_companion(ctx, record, summary))
+    return records
+
+
+def parse_windows_json(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize Windows Event JSON lines (winlog-style or flat)."""
+    result = ImportResult()
+    for line, entry in _json_entries(text, result):
+        if not isinstance(entry, dict):
+            result.rejected.append(
+                RejectedEntry(line, "entry is not a JSON object"))
+            continue
+        winlog = entry.get("winlog") if isinstance(entry.get("winlog"), dict) else {}
+        fields = winlog.get("event_data")
+        if not isinstance(fields, dict):
+            fields = (
+                entry.get("event_data")
+                if isinstance(entry.get("event_data"), dict) else entry
+            )
+        records = _windows_record(
+            ctx,
+            raw=entry,
+            event_id_value=winlog.get(
+                "event_id", entry.get("EventID", entry.get("event_id"))),
+            timestamp_value=(
+                entry.get("@timestamp") or entry.get("timestamp")
+                or entry.get("TimeCreated") or winlog.get("timestamp")),
+            computer=(
+                winlog.get("computer_name") or _get(entry, "host", "name")
+                or entry.get("Computer") or fields.get("Computer")),
+            channel=winlog.get("channel") or entry.get("Channel")
+            or fields.get("Channel"),
+            fields=fields,
+        )
+        if isinstance(records, str):
+            result.rejected.append(RejectedEntry(line, records))
+        else:
+            _finish(result, line, records)
+    return result
+
+
+def parse_windows_xml(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize a Windows Event XML export (Security/System)."""
+    result = ImportResult()
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        result.rejected.append(RejectedEntry(
+            1, "XML with DOCTYPE/ENTITY declarations is not accepted"))
+        return result
+    wrapped = text if "<Events" in text[:200] else f"<Events>{text}</Events>"
+    try:
+        root = ET.fromstring(wrapped)
+    except ET.ParseError as exc:
+        result.rejected.append(RejectedEntry(1, f"not valid XML: {exc}"))
+        return result
+    events = [el for el in root.iter() if _local_name(el.tag) == "Event"]
+    if len(events) > MAX_RECORDS_PER_FILE:
+        result.rejected.append(RejectedEntry(
+            MAX_RECORDS_PER_FILE + 1,
+            f"file has more than {MAX_RECORDS_PER_FILE} entries; "
+            "split it and import in parts"))
+        events = events[:MAX_RECORDS_PER_FILE]
+    for line, event in enumerate(events, start=1):
+        system: dict[str, Any] = {}
+        fields: dict[str, Any] = {}
+        for element in event.iter():
+            name = _local_name(element.tag)
+            if name in ("EventID", "Computer", "Channel", "EventRecordID"):
+                system[name] = (element.text or "").strip()
+            elif name == "TimeCreated":
+                system["SystemTime"] = element.get("SystemTime")
+            elif name == "Provider":
+                system["Provider"] = element.get("Name")
+            elif name == "Data" and element.get("Name"):
+                fields[element.get("Name")] = (element.text or "").strip()
+        channel = system.get("Channel") or system.get("Provider")
+        records = _windows_record(
+            ctx,
+            raw={"system": system, "fields": fields},
+            event_id_value=system.get("EventID"),
+            timestamp_value=system.get("SystemTime"),
+            computer=system.get("Computer"),
+            channel=channel,
+            fields={**fields, "EventRecordID": system.get("EventRecordID")},
+        )
+        if isinstance(records, str):
+            result.rejected.append(RejectedEntry(line, records))
+        else:
+            _finish(result, line, records)
+    if not events:
+        result.rejected.append(RejectedEntry(1, "no <Event> elements found"))
+    return result
+
+
+def parse_windows(text: str, ctx: IngestContext) -> ImportResult:
+    """Windows Event export: XML if it looks like XML, else JSON."""
+    if text.lstrip().startswith("<"):
+        return parse_windows_xml(text, ctx)
+    return parse_windows_json(text, ctx)
+
+
+# -- Proxmox telemetry (exported status objects only) -----------------
+
+def _proxmox_record(
+    ctx: IngestContext, entry: dict
+) -> list[dict] | str:
+    data = entry.get("data") if isinstance(entry.get("data"), dict) else entry
+    timestamp = (
+        _parse_timestamp(data.get("timestamp"))
+        or _parse_timestamp(data.get("time"))
+        or _parse_timestamp(data.get("@timestamp"))
+        or _epoch_timestamp(data.get("ts"))
+        or _epoch_timestamp(data.get("endtime"))
+        or _epoch_timestamp(data.get("starttime"))
+    )
+    if timestamp is None:
+        return "missing or unreadable timestamp"
+    node = data.get("node")
+    name = data.get("name")
+    vmid = data.get("vmid")
+    upid = data.get("upid")
+    declared = str(data.get("type") or data.get("kind") or "").lower()
+    if upid or declared == "task":
+        event_type = "proxmox_task"
+        label = f"task {declared or 'task'}"
+    elif vmid is not None or declared in ("qemu", "lxc", "vm"):
+        event_type = "proxmox_vm_status"
+        label = f"VM {name or vmid}"
+    elif node or declared == "node":
+        event_type = "proxmox_node_status"
+        label = f"node {node or name}"
+    else:
+        return (
+            "Proxmox entry has no node, vmid/name or upid to "
+            "identify what it describes"
+        )
+    role = ctx.role_for(
+        name, node, str(vmid) if vmid is not None else None)
+    if role is None:
+        return (
+            f"Proxmox {label!r} is not in the role map; "
+            "add its node/VM name instead of guessing a role"
+        )
+    status = str(data.get("status") or "").strip().lower()
+    exit_status = str(data.get("exitstatus") or "").strip()
+    if not status and not exit_status:
+        return "Proxmox entry has no status/exitstatus"
+    if event_type == "proxmox_task" and exit_status \
+            and exit_status.upper() != "OK":
+        severity = "medium"
+    elif status in ("offline", "error", "failed"):
+        severity = "medium"
+    elif status in ("stopped", "paused", "suspended"):
+        severity = "low"
+    else:
+        severity = "info"
+    detail = exit_status or status
+    summary = f"Proxmox {label} status={detail}"
+    cpu = data.get("cpu")
+    if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+        summary += f" cpu={cpu * 100:.1f}%"
+    mem, maxmem = data.get("mem"), data.get("maxmem")
+    if isinstance(mem, (int, float)) and isinstance(maxmem, (int, float)) \
+            and maxmem:
+        summary += f" mem={mem / maxmem * 100:.1f}%"
+    if node and event_type != "proxmox_node_status":
+        summary += f" on node {node}"
+    record = _base_record(
+        ctx,
+        source="proxmox",
+        raw=entry,
+        timestamp=timestamp,
+        severity=severity,
+        summary=summary,
+        source_event_id=event_type,
+    )
+    record["event_id"] = f"EVT-PROXMOX-{record['fingerprint'][:16]}"
+    record.update(kind="endpoint_event", role=role, event_type=event_type,
+                  category=event_type)
+    raw_id = upid or (f"vmid-{vmid}" if vmid is not None else node)
+    if raw_id is not None and str(raw_id).strip():
+        record["raw_event_id"] = str(raw_id)[:256]
+    records = [record]
+    if severity == "medium" and event_type == "proxmox_task":
+        records.append(_alert_companion(ctx, record, summary))
+    return records
+
+
+def parse_proxmox(text: str, ctx: IngestContext) -> ImportResult:
+    """Normalize exported Proxmox node/VM/task status JSON."""
+    result = ImportResult()
+    for line, entry in _json_entries(text, result):
+        if not isinstance(entry, dict):
+            result.rejected.append(
+                RejectedEntry(line, "entry is not a JSON object"))
+            continue
+        # API list responses wrap entries as {"data": [ ... ]}.
+        entries = entry.get("data") if isinstance(
+            entry.get("data"), list) else [entry]
+        for item in entries:
+            if not isinstance(item, dict):
+                result.rejected.append(RejectedEntry(
+                    line, "entry is not a JSON object"))
+                continue
+            records = _proxmox_record(ctx, item)
+            if isinstance(records, str):
+                result.rejected.append(RejectedEntry(line, records))
+            else:
+                _finish(result, line, records)
+    return result
+
+
 _PARSERS = {
     "wazuh": parse_wazuh,
     "suricata": parse_suricata,
     "zeek": parse_zeek,
     "linux": parse_linux,
+    "firewall": parse_firewall,
+    "windows": parse_windows,
+    "proxmox": parse_proxmox,
 }
 
 

@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -663,6 +664,9 @@ class Domain:
     campaign_store: Any = None
     rule_lifecycle: Any = None
     autonomous: Any = None
+    redteam: Any = None
+    blueteam: Any = None
+    exercise_runs: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -765,10 +769,18 @@ def load_domain(
     if autonomous_module is not None:
         autonomous = autonomous_module.AutonomousValidation(db_path)
 
+    from .blueteam import BlueTeamService
+    from .exercise_run import ExerciseRunService
+    from .redteam import RedTeamService
+
+    redteam = RedTeamService(db_path)
+    blueteam = BlueTeamService(db_path, event_store=store,
+                               platform=platform)
     from .adapters import build_adapters
     from .mode import resolve_config
 
     lab_config = config or resolve_config(cli_mode=mode, config_path=config_path)
+    exercise_runs = ExerciseRunService(db_path, mode=lab_config.mode)
     adapters = build_adapters(
         lab_config, db_path, platform=platform, store=store
     )
@@ -796,6 +808,9 @@ def load_domain(
         campaign_store=campaign_store,
         rule_lifecycle=rule_lifecycle,
         autonomous=autonomous,
+        redteam=redteam,
+        blueteam=blueteam,
+        exercise_runs=exercise_runs,
         mock_services=mocks,
     )
 
@@ -1042,8 +1057,11 @@ class SOCApplication:
                detail: str = "") -> None:
         try:
             self.domain.platform.audit(ctx.actor, action, target, result, detail)
-        except Exception:
-            pass  # audit must never break the request it records
+        except Exception as exc:
+            # Audit must never break the request it records, but a
+            # failed audit write is never silent.
+            print(f"WARNING: audit write failed for {action} "
+                  f"by {ctx.actor}: {exc}", file=sys.stderr)
 
     def _mutate(self, ctx, action, target, operation):
         """Run a mutation, audit success or failure, return its result."""
@@ -1244,15 +1262,11 @@ class SOCApplication:
 
     def _profiles(self, ctx: _Context):
         try:
-            from .profiles import load_vm_profiles, load_workstation_template
+            from .profiles import victim_environment_catalogue
 
-            root = _REPO_ROOT / "automation" / "templates"
-            return 200, {
-                "vm_profiles": load_vm_profiles(root / "vm-profiles"),
-                "workstation": load_workstation_template(
-                    root / "workstation" / "employee-template.json"
-                ),
-            }, None
+            catalogue = victim_environment_catalogue()
+            catalogue["vm_profiles"] = catalogue["environments"]
+            return 200, catalogue, None
         except Exception as exc:
             raise ApiError(503, f"profiles unavailable: {exc}") from None
 
@@ -1317,10 +1331,20 @@ class SOCApplication:
     def _forensics_timeline(self, ctx: _Context):
         from .forensics import build_timeline
 
-        return 200, build_timeline(
+        timeline = build_timeline(
             self.domain.store, self.domain.platform,
             instance_id=ctx.query.get("instance_id") or None,
-            exercise_id=ctx.query.get("exercise_id") or None), None
+            exercise_id=ctx.query.get("exercise_id") or None)
+        entries = timeline.get("entries", [])
+        try:
+            limit = max(1, min(int(ctx.query.get("limit", "500")),
+                               5000))
+        except ValueError:
+            raise ApiError(400, "limit must be a whole number") from None
+        timeline["entries_total"] = len(entries)
+        timeline["entries"] = entries[-limit:]
+        timeline["entries_truncated"] = len(entries) > limit
+        return 200, timeline, None
 
     def _forensics_report(self, ctx: _Context):
         from .forensics import investigation_report, report_markdown
@@ -2519,6 +2543,394 @@ class SOCApplication:
 
     # -- routes -------------------------------------------------------
 
+    # -- Red Team / Blue Team / training / research / runs -----------
+
+    def _redteam_overview(self, ctx: _Context):
+        svc = self.domain.redteam
+        return 200, {
+            "targets": svc.list_targets(),
+            "assessments": svc.list_assessments(),
+            "vulnerabilities": svc.list_findings(),
+            "scenarios": svc.advanced_scenarios(),
+            "campaigns": [
+                svc.campaign_progress(a["assessment_id"])
+                for a in svc.list_assessments()
+            ],
+            "mitre": svc.mitre_catalogue(),
+            "mode": self.mode,
+            "generated_at": _now(),
+            "note": "Approved lab targets only. Nothing here runs "
+                    "on a target by itself.",
+        }, None
+
+    def _redteam_create_target(self, ctx: _Context):
+        body = ctx.body
+        assets = self.domain.platform.list_assets()
+        asset_id = str(body.get("asset_id") or "").strip()
+        name = str(body.get("name") or "").strip()
+        if not asset_id:
+            match = [a for a in assets if a.get("name") == name]
+            if not match:
+                raise ApiError(
+                    400, "target must be a registered asset; add it "
+                         "under Assets first, then approve it here")
+            asset_id = match[0]["asset_id"]
+        data = {
+            "asset_id": asset_id,
+            "name": name,
+            "instructor_approved": True,
+            "scope_note": str(body.get("scope")
+                              or body.get("description") or "").strip(),
+            "approved_by": ctx.actor,
+        }
+        result = self._mutate(
+            ctx, "redteam_target", asset_id,
+            lambda: self.domain.redteam.register_target(
+                data, registered_assets=assets))
+        return 201, result, None
+
+    def _redteam_create_assessment(self, ctx: _Context):
+        body = ctx.body
+        data = {
+            "title": str(body.get("title") or body.get("name") or ""),
+            "requested_by": ctx.actor,
+            "target_ids": [body.get("target_id")],
+            "scenario_ids": ([body["scenario_id"]]
+                             if body.get("scenario_id") else []),
+            "scope_note": str(body.get("objective")
+                              or body.get("scope_note") or ""),
+        }
+        if body.get("window_end"):
+            data["expires_at"] = body["window_end"]
+        result = self._mutate(
+            ctx, "redteam_assessment", data["title"],
+            lambda: self.domain.redteam.create_assessment(data))
+        return 201, result, None
+
+    def _redteam_approve(self, ctx: _Context):
+        role = ctx.user.get("role", "faculty")
+        result = self._mutate(
+            ctx, "redteam_approve", ctx.params["id"],
+            lambda: self.domain.redteam.approve_assessment(
+                ctx.params["id"], ctx.actor,
+                approver_role="instructor" if role == "faculty"
+                else role))
+        return 200, result, None
+
+    def _redteam_stop(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "redteam_stop", ctx.params["id"],
+            lambda: self.domain.redteam.emergency_stop(
+                ctx.params["id"], ctx.actor,
+                str(ctx.body.get("reason") or "stopped by instructor")))
+        return 200, result, None
+
+    def _redteam_import_findings(self, ctx: _Context):
+        findings = ctx.body.get("findings")
+        if not isinstance(findings, list) or not findings:
+            raise ApiError(400, "findings must be a non-empty list")
+        result = self._mutate(
+            ctx, "redteam_findings", "",
+            lambda: self.domain.redteam.import_findings(
+                findings, source=ctx.body.get("source"),
+                actor=ctx.actor))
+        return 201, result, None
+
+    def _blueteam_overview(self, ctx: _Context):
+        svc = self.domain.blueteam
+        incidents = self.domain.store.list_incidents()
+        alerts = self._alerts({})
+        svc.sync_queue(incidents, alerts, actor=ctx.actor)
+        return 200, {
+            "queue": svc.queue(),
+            "hunts": svc.list_hunts(),
+            "remediations": svc.list_remediations(),
+            "summary": svc.summary(),
+            "mode": self.mode,
+            "generated_at": _now(),
+            "note": "Triage and remediation are human decisions "
+                    "recorded here; nothing is applied automatically.",
+        }, None
+
+    def _blueteam_triage(self, ctx: _Context):
+        body = ctx.body
+        case_id = str(body.get("queue_id") or body.get("item_id") or "")
+        decision = str(body.get("decision") or body.get("status") or "")
+        state_map = {
+            "acknowledged": "triaging",
+            "investigating": "investigating",
+            "escalated": "investigating",
+            "false_positive": "closed",
+            "closed": "closed",
+        }
+        if decision not in state_map:
+            raise ApiError(400, f"unknown triage decision: {decision}")
+        svc = self.domain.blueteam
+
+        def work():
+            case = svc.get_case(case_id)
+            if case is None:
+                raise ApiError(404, "queue item not found")
+            if body.get("assigned_to"):
+                svc.assign(case_id, str(body["assigned_to"]),
+                           actor=ctx.actor)
+            note = str(body.get("note") or decision.replace("_", " "))
+            target = state_map[decision]
+            # Walk the state machine one legal step at a time.
+            order = ["new", "triaging", "investigating", "contained",
+                     "recovered", "closed"]
+            current = svc.get_case(case_id)["triage_state"]
+            while current != target:
+                nxt = order[order.index(current) + 1]
+                if nxt == "investigating" and not svc.get_case(
+                        case_id).get("assigned_to"):
+                    svc.assign(case_id, ctx.actor, actor=ctx.actor)
+                if nxt == "recovered":
+                    svc.record_recovery(
+                        case_id, summary=note, actor=ctx.actor,
+                        status="recovered")
+                svc.transition(case_id, nxt, actor=ctx.actor, note=note)
+                current = nxt
+            return svc.get_case(case_id)
+
+        result = self._mutate(ctx, "blueteam_triage", case_id, work)
+        return 200, result, None
+
+    def _blueteam_create_hunt(self, ctx: _Context):
+        body = ctx.body
+        conditions = body.get("conditions")
+        if not conditions:
+            # Simple form: hunt by keyword in the summary field.
+            keyword = str(body.get("hypothesis") or body.get("title")
+                          or "").strip()
+            conditions = [{"field": "summary", "operator": "contains",
+                           "value": keyword}] if keyword else []
+        data = {
+            "name": str(body.get("title") or body.get("name") or ""),
+            "description": str(body.get("hypothesis") or ""),
+            "conditions": conditions,
+        }
+        result = self._mutate(
+            ctx, "blueteam_hunt", data["name"],
+            lambda: self.domain.blueteam.create_hunt(
+                data, actor=ctx.actor))
+        return 201, result, None
+
+    def _blueteam_create_remediation(self, ctx: _Context):
+        body = ctx.body
+        case_id = str(body.get("related_id") or body.get("case_id")
+                      or "")
+        svc = self.domain.blueteam
+        if not case_id or svc.get_case(case_id) is None:
+            raise ApiError(
+                400, "remediation needs a related queue item "
+                     "reference that exists")
+        data = {
+            "title": str(body.get("title") or body.get("name") or ""),
+            "description": str(body.get("action")
+                               or body.get("description") or ""),
+        }
+        result = self._mutate(
+            ctx, "blueteam_remediation", case_id,
+            lambda: svc.propose_remediation(
+                case_id, data, proposed_by=ctx.actor))
+        return 201, result, None
+
+    def _training_overview(self, ctx: _Context):
+        faculty = self.domain.faculty
+        tracks = []
+        for track in faculty.learning_tracks():
+            item = dict(track)
+            item["module_count"] = len(track.get("modules", []))
+            tracks.append(item)
+        if ctx.user.get("role") == "student":
+            assignments = faculty.list_training_assignments(
+                student_username=ctx.actor)
+        else:
+            assignments = faculty.list_training_assignments()
+        return 200, {
+            "tracks": tracks,
+            "assignments": assignments,
+            "mode": self.mode,
+            "generated_at": _now(),
+        }, None
+
+    def _training_create_assignment(self, ctx: _Context):
+        body = ctx.body
+        students = body.get("student_usernames") or []
+        if isinstance(students, str):
+            students = [u.strip() for u in students.split(",")
+                        if u.strip()]
+        result = self._mutate(
+            ctx, "training_assignment", str(body.get("title", "")),
+            lambda: self.domain.faculty.create_training_assignment(
+                str(body.get("title") or ""),
+                str(body.get("exercise_pack_id") or ""),
+                track_id=str(body.get("track_id") or ""),
+                module_id=str(body.get("module_id") or ""),
+                mode=str(body.get("mode") or "individual"),
+                class_group=str(body.get("class_group") or ""),
+                student_usernames=students,
+                due_at=body.get("due_at") or None,
+                created_by=ctx.actor))
+        return 201, result, None
+
+    def _training_submit_evidence(self, ctx: _Context):
+        body = ctx.body
+        student = (ctx.actor if ctx.user.get("role") == "student"
+                   else str(body.get("student_username") or ""))
+        result = self._mutate(
+            ctx, "training_evidence", str(body.get("assignment_id", "")),
+            lambda: self.domain.faculty.submit_evidence(
+                str(body.get("assignment_id") or ""), student,
+                title=str(body.get("title") or ""),
+                evidence_type=str(body.get("evidence_type")
+                                  or "report"),
+                reference=str(body.get("reference") or ""),
+                summary=str(body.get("summary") or ""),
+                sha256=body.get("sha256") or None))
+        return 201, result, None
+
+    def _research_overview(self, ctx: _Context):
+        from . import research_metrics
+        from .validation_engine import list_campaigns
+
+        data_kind = "lab" if self.laboratory else "synthetic"
+        campaigns = []
+        try:
+            campaigns = list_campaigns(self.domain.campaign_store)
+        except Exception:
+            campaigns = []
+        # Precision/recall need labelled outcomes. Stored alerts
+        # alone cannot provide them, so report undefined with a
+        # reason instead of a tautological 1.0.
+        undefined = {
+            "value": None,
+            "undefined_reason": "no labelled detection outcomes "
+                                "recorded yet; run a validation "
+                                "campaign or faculty evaluation",
+            "data_kind": data_kind,
+        }
+        metrics = {
+            "precision": dict(undefined),
+            "recall": dict(undefined),
+            "false_positive_rate": dict(undefined),
+            "false_negative_rate": dict(undefined),
+            "validation_campaigns": {
+                "value": len(campaigns), "unit": "campaigns",
+                "data_kind": data_kind},
+        }
+        return 200, {
+            "metrics": metrics,
+            "experiments": campaigns,
+            "data_kind": data_kind,
+            "data_label": ("Laboratory measurements" if self.laboratory
+                           else "Simulated training data"),
+            "mode": self.mode,
+            "generated_at": _now(),
+            "note": "Metrics need labelled outcomes. Missing "
+                    "metrics are unknown, not zero and not perfect.",
+        }, None
+
+    def _exercise_runs_list(self, ctx: _Context):
+        svc = self.domain.exercise_runs
+        return 200, {
+            "runs": svc.list_runs(),
+            "summary": svc.summary(),
+            "mode": self.mode,
+            "generated_at": _now(),
+        }, None
+
+    def _exercise_runs_create(self, ctx: _Context):
+        body = ctx.body
+        data = {
+            "exercise_id": str(body.get("exercise_id")
+                               or body.get("scenario_id")
+                               or "exercise"),
+            "title": str(body.get("title") or body.get("name") or ""),
+            "requested_by": ctx.actor,
+            "victim_ref": str(body.get("victim_ref")
+                              or body.get("instance_id")
+                              or "Windows Workstation"),
+            "campaign_ref": body.get("campaign_ref"),
+            "simulated": not self.laboratory,
+        }
+        result = self._mutate(
+            ctx, "exercise_run_create", data["title"],
+            lambda: self.domain.exercise_runs.create_run(data))
+        return 201, result, None
+
+    def _exercise_runs_authorize(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "exercise_run_authorize", ctx.params["id"],
+            lambda: self.domain.exercise_runs.authorize(
+                ctx.params["id"], ctx.actor,
+                str(ctx.body.get("note") or "")))
+        return 200, result, None
+
+    def _exercise_runs_advance(self, ctx: _Context):
+        svc = self.domain.exercise_runs
+        run = svc.get_run(ctx.params["id"])
+        if run is None:
+            raise ApiError(404, "exercise run not found")
+        if run.get("next_stage") is None:
+            raise ApiError(
+                400, f"run is already {run['stage']}; "
+                     "it cannot advance further")
+        stage = str(ctx.body.get("stage") or run.get("next_stage") or "")
+        if stage == "authorized":
+            raise ApiError(
+                400, "authorization needs an instructor; use the "
+                     "authorize action")
+        result = self._mutate(
+            ctx, "exercise_run_advance", ctx.params["id"],
+            lambda: svc.advance(
+                ctx.params["id"], stage, ctx.actor,
+                str(ctx.body.get("note") or ""),
+                ctx.body.get("evidence_refs") or []))
+        return 200, result, None
+
+    def _exercise_runs_stop(self, ctx: _Context):
+        result = self._mutate(
+            ctx, "exercise_run_stop", ctx.params["id"],
+            lambda: self.domain.exercise_runs.stop(
+                ctx.params["id"], ctx.actor,
+                str(ctx.body.get("reason") or "stopped by instructor")))
+        return 200, result, None
+
+    def _exercise_runs_report(self, ctx: _Context):
+        try:
+            report = self.domain.exercise_runs.report(ctx.params["id"])
+        except ValueError as exc:
+            raise ApiError(404, str(exc)) from None
+        return 200, report, None
+
+    def _emergency_stop_all(self, ctx: _Context):
+        """Stop every running validation and exercise run at once."""
+        stopped = {"autonomous": None, "exercise_runs": []}
+
+        def work():
+            autonomous = self.domain.autonomous
+            if autonomous is not None and hasattr(
+                    autonomous, "stop_all"):
+                stopped["autonomous"] = autonomous.stop_all(
+                    ctx.actor, ctx.user.get("role", "admin"))
+            for run in self.domain.exercise_runs.list_runs():
+                if not run["complete"] and run["stage"] != "stopped":
+                    self.domain.exercise_runs.stop(
+                        run["run_id"], ctx.actor, "emergency stop")
+                    stopped["exercise_runs"].append(run["run_id"])
+            for assessment in self.domain.redteam.list_assessments():
+                if assessment["status"] in ("running", "scheduled",
+                                            "approved"):
+                    self.domain.redteam.emergency_stop(
+                        assessment["assessment_id"], ctx.actor,
+                        "emergency stop")
+            return stopped
+
+        result = self._mutate(ctx, "emergency_stop_all", "", work)
+        return 200, result, None
+
     def _build_routes(self):
         routes = []
 
@@ -2768,6 +3180,51 @@ class SOCApplication:
         add("POST", r"/api/users", "admin", self._create_user)
         add("POST", r"/api/backup", "admin", self._backup)
         add("POST", r"/api/restore", "admin", self._restore)
+
+        # Red Team / Blue Team / training / research / exercise runs
+        add("GET", r"/api/redteam", "viewer", self._redteam_overview)
+        add("POST", r"/api/redteam/targets", None,
+            self._redteam_create_target, allowed=("admin", "faculty"))
+        add("POST", r"/api/redteam/assessments", "analyst",
+            self._redteam_create_assessment)
+        add("POST", r"/api/redteam/assessments/(?P<id>[^/]+)/approve",
+            None, self._redteam_approve, allowed=("admin", "faculty"))
+        add("POST", r"/api/redteam/assessments/(?P<id>[^/]+)/stop",
+            None, self._redteam_stop, allowed=("admin", "faculty"))
+        add("POST", r"/api/redteam/findings", "analyst",
+            self._redteam_import_findings)
+        add("GET", r"/api/blueteam", "viewer", self._blueteam_overview)
+        add("POST", r"/api/blueteam/triage", "analyst",
+            self._blueteam_triage)
+        add("POST", r"/api/blueteam/hunts", "analyst",
+            self._blueteam_create_hunt)
+        add("POST", r"/api/blueteam/remediations", "analyst",
+            self._blueteam_create_remediation)
+        add("GET", r"/api/training", None, self._training_overview,
+            allowed=("admin", "faculty", "analyst", "viewer", "student"))
+        add("POST", r"/api/training/assignments", None,
+            self._training_create_assignment,
+            allowed=("admin", "faculty"))
+        add("POST", r"/api/training/evidence", None,
+            self._training_submit_evidence,
+            allowed=("admin", "faculty", "student"))
+        add("GET", r"/api/research", "viewer", self._research_overview)
+        add("GET", r"/api/exercise-runs", "viewer",
+            self._exercise_runs_list)
+        add("POST", r"/api/exercise-runs", "analyst",
+            self._exercise_runs_create)
+        add("POST", r"/api/exercise-runs/(?P<id>[^/]+)/advance",
+            "analyst", self._exercise_runs_advance)
+        add("POST", r"/api/exercise-runs/(?P<id>[^/]+)/authorize",
+            None, self._exercise_runs_authorize,
+            allowed=("admin", "faculty"))
+        add("POST", r"/api/exercise-runs/(?P<id>[^/]+)/stop",
+            None, self._exercise_runs_stop,
+            allowed=("admin", "faculty"))
+        add("GET", r"/api/exercise-runs/(?P<id>[^/]+)/report",
+            "viewer", self._exercise_runs_report)
+        add("POST", r"/api/emergency-stop", None,
+            self._emergency_stop_all, allowed=("admin", "faculty"))
         return routes
 
     # -- auth / overview / health ------------------------------------
@@ -3445,7 +3902,9 @@ class SOCApplication:
             try:
                 ai_enabled = _truthy(platform.get_setting("ai_enabled", True))
             except Exception:
-                ai_enabled = True
+                # Fail closed: unreadable settings never enable the
+                # model path.
+                ai_enabled = False
         model_client = None
         endpoint_note = None
         if ai_enabled:

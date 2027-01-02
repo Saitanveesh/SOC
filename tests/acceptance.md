@@ -30,6 +30,16 @@ check below as passed. See [README.md](README.md).
 | T18 | Continuous validation | One validation campaign run in the lab; controls/gaps reviewed against reality; phrase-based rules checked against genuine tool wording; blind techniques recorded honestly |
 | T19 | Approval-gated autonomous validation | Registered victim + approved pack only; different-admin approval of exact scope; fresh isolation attestation; instructor runs pack steps by hand; evidence hashes reviewed; emergency stop tested before first real run |
 
+| T20 | Red Team workspace | Approved target only; assessment approved by a different instructor; emergency stop ends the assessment; findings recorded with evidence |
+| T21 | Blue Team workspace | Genuine incident triaged, investigated with evidence, remediation approved by a different person, retest recorded |
+| T22 | Exercise run | One run ID traces authorization, victim preparation, campaign, telemetry, alerts, twin update, investigation, actions, recovery and report |
+| T23 | Training | Student sees only own track assignments and evidence; faculty review recorded; detection and response assessment from genuine exercise |
+| T24 | Research | Metrics labelled laboratory, reproducible experiment config and dataset hash recorded; synthetic results never mixed in |
+| T25 | Startup and health | Startup order followed; health check passes with real services and fails when a service is down |
+| T26 | Backup and recovery | Backup taken, manifest verified, restore proven on a spare database before exercises |
+| T27 | Credential and licence audit | Unique lab admin, no demo users, official media checksums and licences recorded privately |
+| T28 | Offline package and failure stop | Offline package verified without development warnings; disconnecting a service shows disconnected state and stops the exercise |
+
 Initial targets: alert visible within 10 seconds under pilot load; restore within 5 minutes if feasible. These are unverified engineering targets.
 
 Record date, reviewer, result, private evidence reference and open issues. Failed or untested safety checks block exercises. Scaling requires an accepted pilot and faculty approval.
