@@ -116,8 +116,9 @@ def _ref_make_alert(rule, title, severity, evidence):
         "severity": severity,
         "evidence_event_ids": evidence_ids,
         "status": "open",
-        "source": "synthetic" if synthetic else "manual",
+        "source": "correlation",
         "source_event_id": f"correlation-{rule}",
+        "category": rule,
         "fingerprint": fingerprint,
     }
     if synthetic:

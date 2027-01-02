@@ -660,7 +660,7 @@ class ResponseWorkflow:
         approver = str(approver or "").strip()
         if not approver:
             raise ValueError("approver must not be empty")
-        if approver == record["requester"]:
+        if approver.strip().casefold() == str(record["requester"]).strip().casefold():
             raise ValueError(
                 "the requester cannot approve or reject their own "
                 "request; a second person must decide"

@@ -144,7 +144,7 @@ class KnowledgeGraph:
                             continue
                         distances[neighbour] = distances[current] + 1
                         queue.append(neighbour)
-                    if neighbour in distances:
+                    if neighbour in distances and edge not in used:
                         used.append(edge)
         return distances, used
 

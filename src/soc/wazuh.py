@@ -255,8 +255,7 @@ class WazuhClient:
 
     # -- read methods ----------------------------------------------
 
-    def agents(self, limit: int = 500) -> list[dict]:
-        """Agent records from the manager (id, name, status, ip...)."""
+    def _agents_payload(self, limit: int) -> tuple[list[dict], dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not (
             1 <= limit <= 100000
         ):
@@ -266,17 +265,57 @@ class WazuhClient:
         data = self._request(
             "GET", f"/agents?limit={limit}&select=id,name,status,ip,os.name"
         )
+        meta = {"total_reported": None, "failed_items": 0,
+                "truncated": False, "limit": limit}
         if isinstance(data, dict):
             items = data.get("affected_items")
             if isinstance(items, list):
-                return [item for item in items if isinstance(item, dict)]
+                total = data.get("total_affected_items")
+                if isinstance(total, int) and not isinstance(total, bool):
+                    meta["total_reported"] = total
+                    meta["truncated"] = total > len(items)
+                failed = data.get("failed_items")
+                if isinstance(failed, list):
+                    meta["failed_items"] = len(failed)
+                elif isinstance(failed, int) and not isinstance(failed, bool):
+                    meta["failed_items"] = failed
+                agents = [item for item in items if isinstance(item, dict)]
+                if len(agents) != len(items):
+                    raise WazuhError(
+                        "the Wazuh manager returned agent entries that "
+                        "were not objects; agent state is unknown, "
+                        "not empty"
+                    )
+                return agents, meta
         if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)]
-        return []
+            agents = [item for item in data if isinstance(item, dict)]
+            if len(agents) != len(data):
+                raise WazuhError(
+                    "the Wazuh manager returned agent entries that "
+                    "were not objects; agent state is unknown, not empty"
+                )
+            meta["total_reported"] = len(agents)
+            return agents, meta
+        # A malformed reply is not "zero agents": that reading made a
+        # broken manager look like a clean, empty one.
+        raise WazuhError(
+            "the Wazuh manager reply did not contain an agent list; "
+            "agent state is unknown, not empty"
+        )
+
+    def agents(self, limit: int = 500) -> list[dict]:
+        """Agent records from the manager (id, name, status, ip...).
+
+        Raises WazuhError on a malformed reply instead of returning
+        an empty list. Use agent_health() when truncation beyond
+        ``limit`` matters.
+        """
+        agents, _meta = self._agents_payload(limit)
+        return agents
 
     def agent_health(self) -> dict:
         """Counts by agent status, plus a trimmed agent list."""
-        agents = self.agents()
+        agents, meta = self._agents_payload(500)
         counts: dict[str, int] = {}
         trimmed = []
         for agent in agents:
@@ -287,6 +326,13 @@ class WazuhClient:
                 "id": agent.get("id"),
                 "name": agent.get("name"),
                 "status": status,
+                "status_label": {
+                    "active": "Active",
+                    "disconnected": "Disconnected",
+                    "pending": "Pending",
+                    "never_connected": "Never connected",
+                }.get(status, status.replace("_", " ").capitalize()),
+                "connected": status == "active",
                 "ip": agent.get("ip"),
                 "os": os_info.get("name") if os_info else None,
             })
@@ -301,6 +347,19 @@ class WazuhClient:
             "never_connected": counts.get("never_connected", 0),
             "counts": counts,
             "agents": trimmed,
+            "total_reported": meta["total_reported"],
+            "truncated": meta["truncated"],
+            "failed_items": meta["failed_items"],
+            "detail": (
+                f"manager reported {meta['total_reported']} agent(s) "
+                f"but only {len(agents)} were returned (limit "
+                f"{meta['limit']}); counts cover the returned agents only"
+                if meta["truncated"] else
+                f"{len(agents)} agent(s) returned by the manager"
+            ) + (
+                f"; {meta['failed_items']} agent item(s) failed"
+                if meta["failed_items"] else ""
+            ),
         }
 
     def manager_status(self) -> Any:
@@ -328,6 +387,9 @@ class WazuhClient:
                 "detail": sanitize_secret_text(exc, self._secrets()),
                 "mock": False,
                 "connected": False,
+                "status_label": "Down",
+                "source": "wazuh",
+                "source_label": "Wazuh",
                 "base_url": self.base_url,
             }
         daemons = status if isinstance(status, dict) else {}
@@ -362,6 +424,14 @@ class WazuhClient:
                     f"{bad} agent(s) disconnected or never connected")
             if agents["pending"]:
                 reasons.append(f"{agents['pending']} agent(s) pending")
+            if agents.get("truncated"):
+                reasons.append(
+                    "agent list was truncated at the query limit, so "
+                    "unreturned agents were not checked")
+            if agents.get("failed_items"):
+                reasons.append(
+                    f"{agents['failed_items']} agent item(s) failed "
+                    "in the manager reply")
         if not reasons:
             health_status = "healthy"
         elif not daemons and agents is None:
@@ -383,6 +453,9 @@ class WazuhClient:
             "detail": detail,
             "mock": False,
             "connected": True,
+            "status_label": health_status.capitalize(),
+            "source": "wazuh",
+            "source_label": "Wazuh",
             "base_url": self.base_url,
             "manager_status": daemons or None,
             "agents": agents,

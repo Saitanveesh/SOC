@@ -412,5 +412,45 @@ class BackupRestoreTests(RetentionCase):
         self.assertEqual(len(self.event_ids()), 6)
 
 
+
+class OwnerOnlyAndThresholdTests(unittest.TestCase):
+    @unittest.skipUnless(__import__("os").name == "posix", "POSIX modes")
+    def test_backup_restore_and_archive_are_owner_only(self):
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db = folder / "soc.db"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE events (event_id TEXT, kind TEXT, "
+                "timestamp TEXT, record_json TEXT)")
+            conn.execute(
+                "INSERT INTO events VALUES ('e1', 'endpoint_event', "
+                "'2020-01-01T00:00:00+00:00', '{\"event_id\": \"e1\"}')")
+            conn.commit(); conn.close()
+            result = create_backup(db, folder / "backup.db")
+            for path in (folder / "backup.db", Path(result["manifest"])):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            restored = folder / "restored.db"
+            restore_backup(folder / "backup.db", restored)
+            self.assertEqual(stat.S_IMODE(restored.stat().st_mode), 0o600)
+            report = archive_old_events(
+                db, archive_dir=folder / "archives", dry_run=False,
+                now=NOW)
+            self.assertEqual(report["deleted"], 1)
+            self.assertEqual(
+                stat.S_IMODE(Path(report["archive"]).stat().st_mode), 0o600)
+
+    def test_storage_thresholds_must_be_finite_and_in_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "soc.db"
+            sqlite3.connect(db).close()
+            for bad in ({"disk_free_warn_percent": float("nan")},
+                        {"db_warn_bytes": -1},
+                        {"disk_free_warn_percent": float("inf")}):
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    storage_stats(db, bad)
+
 if __name__ == "__main__":
     unittest.main()

@@ -202,7 +202,16 @@ class _Checker:
             return None
 
 
-def _check_forbidden_keys(data: Any, path: str, checker: _Checker) -> None:
+_MAX_DEPTH = 32
+_MAX_FILE_BYTES = 1024 * 1024
+
+
+def _check_forbidden_keys(
+    data: Any, path: str, checker: _Checker, depth: int = 0
+) -> None:
+    if depth > _MAX_DEPTH:
+        checker.error(path or "configuration", "nested too deeply")
+        return
     if isinstance(data, dict):
         for key, value in data.items():
             key_path = f"{path}.{key}" if path else str(key)
@@ -211,10 +220,10 @@ def _check_forbidden_keys(data: Any, path: str, checker: _Checker) -> None:
                     key_path,
                     "passwords and secrets must never be stored in this file",
                 )
-            _check_forbidden_keys(value, key_path, checker)
+            _check_forbidden_keys(value, key_path, checker, depth + 1)
     elif isinstance(data, list):
         for index, value in enumerate(data):
-            _check_forbidden_keys(value, f"{path}[{index}]", checker)
+            _check_forbidden_keys(value, f"{path}[{index}]", checker, depth + 1)
 
 
 def validate_config(data: Any, *, strict: bool = True) -> list[str]:
@@ -447,6 +456,11 @@ def load_config(path: str | Path, *, strict: bool = True) -> dict:
     """
     config_path = Path(path)
     try:
+        if config_path.stat().st_size > _MAX_FILE_BYTES:
+            raise ConfigError(
+                [f"{config_path} is larger than 1 MB; a lab "
+                 "configuration is a small JSON file"]
+            )
         raw = config_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise ConfigError(
@@ -454,11 +468,28 @@ def load_config(path: str | Path, *, strict: bool = True) -> dict:
         ) from None
     except OSError as exc:
         raise ConfigError([f"cannot read {config_path}: {exc.strerror}"]) from None
+
+    def no_duplicates(pairs: list) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate field {key!r}")
+            obj[key] = value
+        return obj
+
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        data = json.loads(raw, object_pairs_hook=no_duplicates)
+    except ValueError as exc:
+        # Duplicate keys: silently keeping the last value could hide
+        # a safety field set twice with different values.
+        if isinstance(exc, json.JSONDecodeError):
+            raise ConfigError(
+                [f"{config_path} is not valid JSON (line {exc.lineno}: {exc.msg})"]
+            ) from None
+        raise ConfigError([f"{config_path}: {exc}"]) from None
+    except RecursionError:
         raise ConfigError(
-            [f"{config_path} is not valid JSON (line {exc.lineno}: {exc.msg})"]
+            [f"{config_path} is nested too deeply"]
         ) from None
     errors = validate_config(data, strict=strict)
     if errors:

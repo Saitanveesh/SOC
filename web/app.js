@@ -28,6 +28,104 @@ function escapeHtml(value) {
 }
 const esc = escapeHtml;
 
+/* Presentation layer: operators see plain English; raw values stay in
+   expandable detail, tooltips and evidence. Evidence itself is never
+   rewritten. */
+const DISPLAY_NAMES = {
+  "fictional-windows-victim": "Windows Workstation",
+  "fictional-monitor-host": "Monitoring Server",
+  "fictional-attacker-host": "Attacker Workstation",
+  "fictional-blue-team-host": "Blue Team Workstation",
+  "windows-victim": "Windows Workstation",
+  "monitor-host": "Monitoring Server",
+};
+const STATUS_LABELS = {
+  stale: "Last update overdue", inferred: "Unconfirmed",
+  configured: "Registered", observed: "Seen in telemetry",
+  unknown: "Unknown", not_connected: "Not connected",
+  disconnected: "Disconnected", unavailable: "Unavailable",
+  never_seen: "Not yet connected", synthetic: "Training record",
+  mock: "Not connected", demo: "Training data",
+  open: "Open", closed: "Closed", acknowledged: "Acknowledged",
+  high: "High", medium: "Medium", low: "Low", critical: "Critical",
+  info: "Information", pass: "Pass", fail: "Fail", ok: "OK",
+  degraded: "Degraded", healthy: "Healthy", down: "Down",
+  running: "Running", stopped: "Stopped", prediction: "Prediction",
+  endpoint_event: "Endpoint event", security_alert: "Security alert",
+  network_event: "Network event", blue_team: "Blue Team",
+  configured_and_observed: "Configured and observed",
+  not_passed: "Not passed",
+  verified_training_record: "Verified (training record)",
+  not_isolated: "Not isolated", verified: "Verified", soc: "SOC", exercise: "Exercise",
+  management: "Management", boundary: "Boundary", attacker: "Attacker",
+  victim: "Victim", monitor: "Monitor",
+};
+const TEXT_REPLACEMENTS = [
+  [/synthetic file integrity check:\s*fictional document changed/gi, "Training document modified"],
+  [/file integrity check:\s*fictional document changed/gi, "Training document modified"],
+  [/suricata flow event/gi, "Network connection recorded"],
+  [/synthetic low-severity network observation/gi, "Low-priority network activity"],
+  [/endpoint authentication failure/gi, "Failed login attempt"],
+  [/synthetic repeated authentication failures/gi, "Repeated failed login attempts"],
+  [/repeated authentication failures/gi, "Repeated failed login attempts"],
+  [/synthetic exercise traffic to training service/gi, "Training network traffic"],
+  [/network alert correlated with endpoint activity[^.]*/gi, "Network and endpoint activity match"],
+  [/configured\s*[—-]\s*never seen/gi, "Registered — not yet connected"],
+  [/fictional-windows-victim/gi, "Windows Workstation"],
+  [/fictional-monitor-host/gi, "Monitoring Server"],
+  [/fictional-attacker-host/gi, "Attacker Workstation"],
+  [/fictional-blue-team-host/gi, "Blue Team Workstation"],
+  [/training-training/gi, "training"],
+  [/\bsynthetic\b/gi, "training"],
+  [/\bfictional\b/gi, "training"],
+];
+function displayName(value) {
+  const raw = String(value === null || value === undefined ? "" : value);
+  return DISPLAY_NAMES[raw] || displayText(raw);
+}
+function displayText(value) {
+  let out = String(value === null || value === undefined ? "" : value);
+  TEXT_REPLACEMENTS.forEach(([re, text]) => { out = out.replace(re, text); });
+  // Raw ISO timestamps anywhere in operator text become local time.
+  out = out.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?/g,
+    (m) => fmtTime(m));
+  // Absolute server paths are not operator information; show the file name.
+  out = out.replace(/\/(?:home|Users|root|var|opt|srv)(?:\/[A-Za-z0-9._-]+)+\//g, "");
+  // Known snake_case tokens read as plain English.
+  out = out.replace(/\b[a-z]+(?:_[a-z]+)+\b/g,
+    (m) => STATUS_LABELS[m] || m);
+  // Long durations read as human durations.
+  out = out.replace(/Gap of ([\d.]+) minutes/g, (m, mins) => {
+    const n = Number(mins);
+    if (n >= 525600) return "Gap of about " + (n / 525600).toFixed(1) + " years";
+    if (n >= 1440) return "Gap of about " + (n / 1440).toFixed(1) + " days";
+    if (n >= 60) return "Gap of about " + (n / 60).toFixed(1) + " hours";
+    return m;
+  });
+  out = out.replace(/(\d+) second\(s\) ago/g, (m, secs) => {
+    const n = Number(secs);
+    if (n >= 86400) return "about " + Math.round(n / 86400) + " days ago";
+    if (n >= 3600) return "about " + Math.round(n / 3600) + " hours ago";
+    return m;
+  });
+  return out;
+}
+function displayStatus(value) {
+  const raw = String(value === null || value === undefined ? "" : value);
+  return STATUS_LABELS[raw.toLowerCase()] || displayText(raw.replace(/_/g, " "));
+}
+function fmtTime(value) {
+  if (!value) return "Not recorded";
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return String(value);
+  return d.toLocaleString(undefined, { day: "2-digit", month: "short",
+    year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function truncateText(value, max) {
+  const text = String(value || "");
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
 async function api(path, options) {
   const opts = Object.assign({ credentials: "same-origin", headers: {} }, options || {});
   if (opts.body !== undefined && typeof opts.body !== "string") {
@@ -63,23 +161,49 @@ function isObj(v) { return v !== null && typeof v === "object"; }
 function fmtVal(v) {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "boolean") return v ? "yes" : "no";
-  if (Array.isArray(v)) return v.map(fmtVal).join(", ") || "—";
-  if (isObj(v)) return JSON.stringify(v);
-  return String(v);
+  if (typeof v === "number") {
+    if (!isFinite(v)) return "—";
+    if (Number.isInteger(v)) return String(v);
+    return String(Math.round(v * 10000) / 10000);
+  }
+  if (Array.isArray(v)) {
+    if (!v.length) return "—";
+    if (v.length === 2 && v.every((x) => typeof x === "number"))
+      return fmtVal(v[0]) + " – " + fmtVal(v[1]);
+    return v.map(fmtVal).join(", ");
+  }
+  if (isObj(v)) return Object.keys(v).map(
+    (k) => label(k) + ": " + fmtVal(v[k])).join("; ") || "—";
+  return displayText(String(v));
+}
+function fmtBytes(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return fmtVal(v);
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+  return n + " bytes";
 }
 function chip(value) {
   const s = String(value === null || value === undefined ? "" : value).toLowerCase();
-  return '<span class="chip ' + esc(s.replace(/[^a-z0-9_-]/g, "")) + '">' + esc(fmtVal(value)) + "</span>";
+  return '<span class="chip ' + esc(s.replace(/[^a-z0-9_-]/g, "")) + '" title="' + esc(fmtVal(value)) + '">' + esc(displayStatus(value)) + "</span>";
 }
 function badges(row) {
   let out = "";
-  if (row && (row.synthetic === true || row.demo === true || row.demo_data === true))
-    out += ' <span class="chip synthetic">synthetic</span>';
   if (row && (row.mock === true || row.connected === false || row.not_connected === true))
-    out += ' <span class="chip mock">mock / not connected</span>';
+    out += ' <span class="chip mock">Not connected</span>';
   return out;
 }
-function label(key) { return key.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
+function label(key) {
+  const special = { vms: "VMs", vm: "VM", id: "ID", ids: "IDs",
+    synthetic: "Training record", demo_data: "Training data",
+    mock_services: "Not-connected services", last_seen: "Last update",
+    provenance: "Evidence basis", os_provenance: "OS evidence basis",
+    soc: "SOC", db_bytes: "Database size", tls: "TLS",
+    configured: "Registered", tls_enabled: "TLS enabled",
+    tls_required: "TLS required" };
+  if (special[key]) return special[key];
+  return String(key).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 /* In-memory context shared across pages (twin / reconstruction /
    coverage keep the selected asset and filters). Deliberately not
@@ -98,9 +222,10 @@ function stateBox(kind, message) {
     esc(message) + "</div>";
 }
 function sourceLine(source, generatedAt) {
-  return '<p class="source-line">Source: ' + esc(source) +
+  return '<p class="source-line">Source: ' + esc(displayText(source)) +
     " · Freshness: " +
-    esc(generatedAt || "not provided by the API") + "</p>";
+    esc(generatedAt ? fmtTime(generatedAt)
+        : "not provided by the API") + "</p>";
 }
 function openInspector(title, html) {
   document.getElementById("inspector-title").textContent = title;
@@ -195,8 +320,22 @@ function paginateRows(rows, st) {
 }
 function denseCell(row, col, first) {
   const v = row ? row[col] : null;
-  let cell = (col === "severity" || col === "status" || col === "state" ||
-    col === "provenance") ? chip(v) : esc(fmtVal(v));
+  let cell;
+  if (/_id$|^id$|sha256/.test(col) && !isObj(v))
+    cell = esc(v === null || v === undefined ? "—" : String(v));
+  else if (isObj(v)) cell = esc(fmtVal(v));
+  else if (col === "severity" || col === "status" || col === "state" ||
+      col === "provenance") cell = chip(v);
+  else if (["kind", "category", "type", "role", "segment",
+            "agent_status", "sensor_status", "mode"].includes(col))
+    cell = esc(displayStatus(v));
+  else if (/timestamp|_at$|last_seen|first_seen/.test(col))
+    cell = '<span title="' + esc(fmtVal(v)) + '">' + esc(fmtTime(v)) + "</span>";
+  else if (["name", "label", "title", "summary", "description", "host",
+            "asset", "system", "peer", "source", "target"].includes(col))
+    cell = '<span title="' + esc(fmtVal(v)) + '">' +
+      esc(displayName(v)) + "</span>";
+  else cell = esc(displayText(fmtVal(v)));
   if (first) cell += badges(row);
   const mono = /(_id$|^id$|timestamp|_at$|last_seen|sha256|address)/.test(col);
   return '<td' + (mono ? ' class="mono-cell"' : "") + ">" + cell + "</td>";
@@ -366,6 +505,25 @@ function table(rows, preferred, actions, emptyText, opts) {
     return stateBox("empty", emptyText ||
       "No records. Nothing has been created or imported yet.");
   let cols = (preferred || []).filter((c) => rows.some((r) => r && c in r));
+  cols = cols.filter((c, i) => cols.indexOf(c) === i);
+  if (cols.includes("id") && cols.some((c) => /_id$/.test(c)) &&
+      rows.every((r) => !r.id ||
+        cols.filter((c) => /_id$/.test(c)).some((c) => r[c] === r.id)))
+    cols = cols.filter((c) => c !== "id");
+  if (cols.length < 4) {
+    const priority = ["title", "summary", "name", "label", "id",
+      "alert_id", "incident_id", "event_id", "severity", "status",
+      "timestamp", "created_at", "source", "role", "detail",
+      "description", "mock", "connected"];
+    priority.forEach((c) => {
+      if (cols.length < 9 && !cols.includes(c) &&
+          rows.some((r) => r && c in r)) cols.push(c);
+    });
+    rows.forEach((r) => Object.keys(r || {}).forEach((k) => {
+      if (cols.length < 9 && !cols.includes(k) &&
+          !isObj(r[k])) cols.push(k);
+    }));
+  }
   if (!cols.length) {
     const seen = [];
     rows.forEach((r) => Object.keys(r || {}).forEach((k) => { if (!seen.includes(k)) seen.push(k); }));
@@ -388,23 +546,30 @@ function kvTable(obj, emptyText) {
   let html = '<div class="table-wrap"><table class="kv"><tbody>';
   Object.keys(obj).forEach((k) => {
     const v = obj[k];
-    html += "<tr><td>" + esc(label(k)) + "</td><td>" +
-      (isObj(v) ? esc(JSON.stringify(v, null, 1)) : esc(fmtVal(v))) + "</td></tr>";
+    let cell;
+    if (k === "db_bytes" || /_bytes$/.test(k)) cell = esc(fmtBytes(v));
+    else if (isObj(v) && !Array.isArray(v)) cell = kvTable(v);
+    else if (Array.isArray(v) && v.length && v.every(isObj))
+      cell = v.map((item) => kvTable(item)).join("");
+    else cell = esc(displayText(fmtVal(v)));
+    html += "<tr><td>" + esc(label(k)) + "</td><td>" + cell + "</td></tr>";
   });
   return html + "</tbody></table></div>";
 }
 function section(title, inner) { return "<h2>" + esc(title) + "</h2>" + inner; }
 function note(text) { return '<p class="muted">' + esc(text) + "</p>"; }
-function actionBtn(action, id, text, cls) {
+function actionBtn(action, id, text, cls, disabledReason) {
   return '<button type="button" class="btn small ' + esc(cls || "") + '" data-action="' +
-    esc(action) + '" data-id="' + esc(id) + '">' + esc(text) + "</button>";
+    esc(action) + '" data-id="' + esc(id) + '"' +
+    (disabledReason ? ' disabled title="' + esc(disabledReason) + '"' : "") +
+    ">" + esc(text) + "</button>";
 }
 function options(list, valueKey, textKey, selected) {
   return list.map((o) => {
     const v = isObj(o) ? o[valueKey] : o;
     const t = isObj(o) ? (o[textKey] || o[valueKey]) : o;
     return '<option value="' + esc(v) + '"' + (String(v) === String(selected) ? " selected" : "") +
-      ">" + esc(t) + "</option>";
+      ">" + esc(displayText(t)) + "</option>";
   }).join("");
 }
 function flash(message, isError) {
@@ -486,11 +651,11 @@ async function refreshChrome() {
     const mode = await get("/api/mode");
     const lab = mode && mode.laboratory;
     const badge = document.getElementById("mode-badge");
-    badge.textContent = lab ? "LABORATORY MODE" : "DEVELOPMENT MODE — DEMO DATA";
+    badge.textContent = lab ? (mode.verified_laboratory ? "Laboratory — verified" : "Laboratory — not verified") : "Training mode";
     badge.className = "badge " + (lab ? "lab" : "warn");
-    document.getElementById("lab-banner").hidden = !lab;
+    document.getElementById("lab-banner").hidden = !(lab && !mode.verified_laboratory);
     if (lab) document.getElementById("demo-banner").hidden = true;
-    setStatusBar(lab ? "laboratory" : "development (demo data)", null, null);
+    setStatusBar(lab ? "laboratory" : "training", null, null);
   } catch (e) { /* mode badge stays as checking */ }
   try {
     const ov = await get("/api/overview");
@@ -544,8 +709,7 @@ async function pageOverview() {
   const counts = (ov && ov.counts) || {};
   let html = "";
   if (ov && ov.demo_data)
-    html += '<div class="panel"><strong>Demo data is loaded.</strong> Counts below include ' +
-      "synthetic / demo records, labelled as such. They are not real lab evidence.</div>";
+    html += '<div class="panel"><strong>Training mode.</strong> Counts include training records, not real lab evidence.</div>';
   const keys = Object.keys(counts);
   html += section("Counts", keys.length
     ? table(keys.map((k) => ({ metric: label(k), count: counts[k] })),
@@ -555,7 +719,7 @@ async function pageOverview() {
   const mocks = items(ov && ov.mock_services) .length ? items(ov.mock_services)
     : (Array.isArray(ov && ov.mock_services) ? ov.mock_services : []);
   html += section("Services", mocks.length
-    ? table(mocks.map((m) => isObj(m) ? m : { service: m, status: "mock / not connected" }),
+    ? table(mocks.map((m) => isObj(m) ? m : { service: m, status: "Not connected" }),
         ["service", "name", "status", "connected", "detail"],
         null, "No mock services reported.")
     : note("No mock / not-connected services reported by the API."));
@@ -580,7 +744,7 @@ async function pageAssets() {
   const form = '<div class="panel"><h3>Add asset</h3><form class="inline" id="asset-form">' +
     '<label>Name <input name="name" required placeholder="monitor-01"></label>' +
     '<label>Role <select name="role">' + options(["attacker", "victim", "monitor", "blue_team"]) + "</select></label>" +
-    '<label>Host <input name="host" placeholder="role name, not a real address"></label>' +
+    '<label>Host <input name="host" placeholder="role name only"></label>' +
     '<label>Address <input name="address" placeholder="lab address from the config"></label>' +
     '<label>OS <input name="operating_system" placeholder="Windows / Linux"></label>' +
     '<label>Status <select name="status">' + options(["active", "planned", "offline", "retired"]) + "</select></label>" +
@@ -615,7 +779,10 @@ async function pageVms() {
       "the API labels the result as such — no real machine is started.") + "</div>";
   content(form + section("Virtual machines", table(vms,
     ["id", "name", "role", "template", "template_id", "os", "status", "state", "instance_id", "snapshot", "updated_at"],
-    (r) => actionBtn("vm-start", r.id, "Start") + actionBtn("vm-stop", r.id, "Stop") +
+    (r) => actionBtn("vm-start", r.id, "Start", "",
+        /running/i.test(r.status || r.state || "") ? "Already running" : "") +
+      actionBtn("vm-stop", r.id, "Stop", "",
+        /running/i.test(r.status || r.state || "") ? "" : "Not running") +
       actionBtn("vm-snapshot", r.id, "Snapshot") + actionBtn("vm-restore", r.id, "Restore") +
       actionBtn("vm-isolation", r.id, "Isolation") + actionBtn("vm-delete", r.id, "Delete", "danger"),
     "No virtual machines yet. Create one from a template above.")) +
@@ -637,13 +804,26 @@ async function pageNetwork() {
     html += table(items(net), ["id", "name", "role", "cidr", "subnet", "gateway", "status", "mock"],
       null, "No networks returned by the API.");
   } else if (isObj(net)) {
-    Object.keys(net).forEach((k) => {
-      const v = net[k];
-      html += section(label(k), Array.isArray(v)
-        ? table(v, ["id", "name", "role", "cidr", "subnet", "address", "status", "mock", "detail"])
-        : isObj(v) ? kvTable(v) : "<p>" + esc(fmtVal(v)) + badges(net) + "</p>");
+    html += section("Isolation", kvTable({
+      isolation_status: net.isolation_status,
+      all_isolated: net.all_isolated,
+    }) + table(net.isolation || [],
+      ["vm_id", "name", "isolated", "passed", "mock", "connected", "detail"],
+      null, "No isolation checks returned. Unknown is not isolated."));
+    const byRole = net.assets_by_role || {};
+    Object.keys(byRole).forEach((role) => {
+      html += section("Assets — " + displayStatus(role),
+        table(byRole[role] || [],
+          ["id", "name", "host", "address", "operating_system", "status",
+           "instance_id", "updated_at"],
+          null, "No assets in this role."));
     });
-    if (!Object.keys(net).length) html += '<div class="empty">No network data returned by the API.</div>';
+    if (Array.isArray(net.services) && net.services.length)
+      html += section("Services", table(net.services,
+        ["name", "service", "status", "connected", "mock", "detail",
+         "checked_at"], null, "No services returned."));
+    if (!Object.keys(net).length)
+      html += '<div class="empty">No network data returned by the API.</div>';
   } else {
     html += '<div class="empty">No network data returned by the API.</div>';
   }
@@ -658,7 +838,7 @@ async function pageEvents() {
     '<label>Exercise ID <input name="exercise_id" required placeholder="required"></label>' +
     '<label class="check"><input type="checkbox" name="synthetic" checked> Synthetic / demo data</label>' +
     '<button class="btn primary" type="submit">Import</button></div>' +
-    '<label style="margin-top:8px">Log text (one record per line, exported from the tool)' +
+    '<label class="stacked-label">Log text (one record per line, exported from the tool)' +
     '<textarea name="text" required placeholder="Paste exported log lines here"></textarea></label>' +
     note("Imported text is treated as untrusted data, never as instructions. " +
       "Tick synthetic for demo data so it stays labelled.") + "</form></div>";
@@ -750,9 +930,17 @@ async function pageExercises() {
       "they do not launch attacks by themselves.") + "</div>";
   content(form + section("Exercises", table(rows,
     ["id", "name", "scenario", "scenario_id", "status", "state", "instance_id", "started_at", "ended_at", "created_at"],
-    (r) => actionBtn("exercise-start", r.id, "Start") + actionBtn("exercise-stop", r.id, "Stop") +
-      actionBtn("exercise-complete", r.id, "Complete") + actionBtn("exercise-retest", r.id, "Retest") +
-      actionBtn("exercise-response", r.id, "Record response"),
+    (r) => { const running = /running/i.test(r.status || r.state || "");
+      const done = /complete|stopped|ended/i.test(r.status || r.state || "");
+      return actionBtn("exercise-start", r.id, "Start", "",
+          running ? "Already running" : done ? "Use Retest for a finished exercise" : "") +
+        actionBtn("exercise-stop", r.id, "Stop", "",
+          running ? "" : "Not running") +
+        actionBtn("exercise-complete", r.id, "Complete", "",
+          done ? "Already finished" : "") +
+        actionBtn("exercise-retest", r.id, "Retest", "",
+          running ? "Stop it before retesting" : "") +
+        actionBtn("exercise-response", r.id, "Record response"); },
     "No exercises yet. Create one above.")) +
     section("Scenarios", table(scenarios, ["id", "name", "title", "description", "severity", "synthetic"],
       null, "No scenarios returned by the API.")));
@@ -869,7 +1057,7 @@ async function pageAi() {
         if (evidence.length) out += "<h3>Evidence</h3>" + table(evidence, ["id", "kind", "severity", "title", "message", "source"]);
         const recs = Array.isArray(r.recommendations) ? r.recommendations : [];
         if (recs.length) out += "<h3>Recommendations</h3><ul>" + recs.map((x) =>
-          "<li>" + esc(isObj(x) ? (x.title || x.action || JSON.stringify(x)) : x) + "</li>").join("") + "</ul>";
+          "<li>" + esc(isObj(x) ? (x.title || x.action || fmtVal(x)) : x) + "</li>").join("") + "</ul>";
         const rest = Object.assign({}, r);
         ["summary", "evidence", "evidence_ids", "recommendations"].forEach((k) => delete rest[k]);
         if (Object.keys(rest).length) out += "<h3>Details</h3>" + kvTable(rest);
@@ -898,7 +1086,7 @@ async function pageReports() {
     '<label>SHA-256 <input name="sha256" required pattern="[0-9a-fA-F]{64}" placeholder="64 hex characters"></label>' +
     '<label>Exercise ID <input name="exercise_id"></label>' +
     '<label>Incident ID <input name="incident_id"></label>' +
-    '<label>Note <input name="description" placeholder="Where the file is kept (outside Git)"></label>' +
+    '<label>Note <input name="description" placeholder="where kept, outside Git"></label>' +
     '<label class="check"><input type="checkbox" name="synthetic"> Synthetic</label>' +
     '<button class="btn primary" type="submit">Add evidence</button></form>' +
     note("Keep real evidence files outside Git; record only a reference here.") + "</div>";
@@ -917,7 +1105,7 @@ async function pageReports() {
       lastReport = { id: String(id), text: text };
       const dl = document.getElementById("report-download");
       dl.disabled = false; dl.title = "";
-      out.innerHTML = '<pre class="report">' + esc(text) + "</pre>";
+      out.innerHTML = '<pre class="report">' + esc(displayText(text)) + "</pre>";
     } catch (err) { out.innerHTML = '<div class="empty error">' + esc(err.message) + "</div>"; }
   });
   document.getElementById("report-download").addEventListener("click", () => {
@@ -993,10 +1181,14 @@ async function pageSettings() {
     '<button class="btn" type="submit">Enrol / re-enrol MFA</button></form>' +
     '<form class="inline" id="mfa-confirm-form">' +
     '<label>Code <input name="code" inputmode="numeric" required></label>' +
-    '<button class="btn primary" type="submit">Confirm MFA</button></form>' +
+    '<button class="btn primary" type="submit"' +
+    (mfa.enrolled && !mfa.confirmed ? "" : ' disabled title="Enrol MFA first"') +
+    '>Confirm MFA</button></form>' +
     '<form class="inline" id="mfa-disable-form">' +
     '<label>Password <input name="password" type="password" required></label>' +
-    '<button class="btn" type="submit">Disable MFA</button></form>' +
+    '<button class="btn" type="submit"' +
+    (mfa.enrolled ? "" : ' disabled title="MFA is not enrolled"') +
+    '>Disable MFA</button></form>' +
     '<form class="inline" id="sessions-revoke-form">' +
     '<button class="btn" type="submit">Revoke my other sessions</button></form>' +
     '<div id="mfa-result"></div>' +
@@ -1130,7 +1322,7 @@ async function pageForensics() {
       ["timestamp", "type", "kind", "summary", "title", "actor"], null,
       "No timeline entries yet. Import logs or run an exercise first.")) +
     section("Investigation report", '<div class="panel"><pre class="report">' +
-      esc(report.markdown || JSON.stringify(report, null, 1)) + "</pre></div>"));
+      esc(displayText(report.markdown || fmtVal(report))) + "</pre></div>"));
   document.getElementById("verify-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1194,20 +1386,21 @@ async function pageTopology() {
       '" y2="' + esc(b.y) + '" stroke="' + (observed ? "#205c20" : "#5c6b7a") +
       '" stroke-width="' + (observed ? 2.5 : 1.5) + '"' +
       (observed ? "" : ' stroke-dasharray="6 4"') + "><title>" +
-      esc((e.kind || "") + " count=" + (e.count || 0)) + "</title></line>";
+      esc(displayStatus(e.kind || "") + " · count " + (e.count || 0)) + "</title></line>";
   });
   nodes.forEach((n) => {
     const p = pos[n.id] || pos[n.node_id] || { x: 500, y: 280 };
     const colour = colours[n.role] || "#45566a";
     svg += '<g><rect x="' + esc(p.x - 78) + '" y="' + esc(p.y - 24) +
       '" width="156" height="48" rx="2" fill="#ffffff" stroke="' + colour +
-      '" stroke-width="2.5"><title>' + esc(JSON.stringify(n)) + "</title></rect>" +
+      '" stroke-width="2.5"><title>' + esc(fmtVal(n)) + "</title></rect>" +
       '<text x="' + esc(p.x) + '" y="' + esc(p.y - 2) +
       '" text-anchor="middle" font-size="13" font-weight="bold">' +
-      esc(n.label || n.name || n.id) + "</text>" +
+      esc(truncateText(displayName(n.label || n.name || n.id), 26)) + "</text>" +
       '<text x="' + esc(p.x) + '" y="' + esc(p.y + 15) +
       '" text-anchor="middle" font-size="11" fill="#45566a">' +
-      esc([n.role, n.segment, n.kind].filter(Boolean).join(" · ")) +
+      esc([n.role, n.segment, n.kind].filter(Boolean)
+        .map(displayStatus).join(" · ")) +
       "</text></g>";
   });
   svg += "</svg>";
@@ -1280,7 +1473,7 @@ async function pageFaculty() {
     '<label>Title <input name="title" required></label>' +
     '<label>Exercise pack <input name="exercise_pack_id" required placeholder="win-failed-logon"></label>' +
     '<label>Class group <input name="class_group"></label>' +
-    '<label>Due <input name="due_at" placeholder="2027-01-10T10:00:00+00:00"></label>' +
+    '<label>Due <input name="due_at" type="datetime-local"></label>' +
     '<button class="btn primary" type="submit">Create assignment</button></form>' +
     note("Default rubric: detection 25, investigation 25, remediation 20, report 20, time 10.") + "</div>";
   const resultForm = '<div class="panel"><h3>Record result (rubric scores)</h3>' +
@@ -1294,7 +1487,13 @@ async function pageFaculty() {
     '<label>Remediation /20 <input name="remediation" type="number" min="0" max="20" required></label>' +
     '<label>Report /20 <input name="report" type="number" min="0" max="20" required></label>' +
     '<label>Time /10 <input name="time" type="number" min="0" max="10" required></label>' +
-    '<button class="btn primary" type="submit">Record result</button></form></div>';
+    '<button class="btn primary" type="submit"' +
+    (assignments.length && students.length ? "" :
+      ' disabled title="Add a student and an assignment first"') +
+    '>Record result</button>' +
+    (assignments.length && students.length ? "" :
+      '<span class="disabled-reason">Add a student and an assignment first.</span>') +
+    '</form></div>';
   content(studentForm + assignForm + resultForm +
     section("Students", table(students,
       ["username", "display_name", "class_group"], null, "No students yet.",
@@ -1304,7 +1503,7 @@ async function pageFaculty() {
       "No assignments yet.",
       { id: "faculty-assignments", title: "Assignment" })) +
     section("Class report", '<div class="panel"><pre class="report">' +
-      esc(report.markdown || "No results recorded yet.") + "</pre></div>"));
+      esc(displayText(report.markdown || "No results recorded yet.")) + "</pre></div>"));
   document.getElementById("student-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     try { await post("/api/faculty/students", formData(e.target)); flash("Student added."); navigate("faculty"); }
@@ -1429,6 +1628,10 @@ function twinGroupKey(node, groupBy, view) {
 /* Deterministic layout: groups in a fixed order, nodes sorted by
    label then id inside each column. No randomness, stable between
    refreshes for the same data. */
+function twinNodeWidth(node) {
+  const name = displayName(node.label || node.name || node.id || "");
+  return Math.max(168, Math.min(248, 92 + name.length * 7));
+}
 function twinLayout(nodes, groupBy, view) {
   const groups = {};
   nodes.forEach((n) => {
@@ -1443,19 +1646,28 @@ function twinLayout(nodes, groupBy, view) {
     return a.localeCompare(b);
   });
   const pos = {};
-  order.forEach((key, col) => {
-    groups[key].slice().sort((a, b) =>
-      String(a.label || a.id).localeCompare(String(b.label || b.id)) ||
-      String(a.id).localeCompare(String(b.id)))
-      .forEach((n, row) => {
-        pos[n.id] = { x: 118 + col * 216, y: 84 + row * 92, group: key };
-      });
+  let colX = 24;
+  const groupBounds = {};
+  order.forEach((key) => {
+    const sorted = groups[key].slice().sort((a, b) =>
+      String(a.id).localeCompare(String(b.id)));
+    const widths = sorted.map((n) => twinNodeWidth(n));
+    const colWidth = Math.max.apply(null, widths.concat([170])) + 28;
+    let y = 76;
+    sorted.forEach((n) => {
+      const w = twinNodeWidth(n), h = 62;
+      pos[n.id] = { x: colX + colWidth / 2, y: y + h / 2,
+                    width: w, height: h, group: key };
+      y += h + 30;
+    });
+    groupBounds[key] = { x: colX, width: colWidth, height: y };
+    colX += colWidth + 18;
   });
-  const maxRows = Math.max.apply(null,
-    order.map((k) => groups[k].length).concat([1]));
-  return { pos: pos, groups: order,
-           width: Math.max(640, 118 + order.length * 216),
-           height: Math.max(300, 84 + maxRows * 92) };
+  const maxHeight = Math.max.apply(null,
+    order.map((k) => groupBounds[k].height).concat([300]));
+  return { pos: pos, groups: order, groupBounds: groupBounds,
+           width: Math.max(640, colX + 8),
+           height: Math.max(300, maxHeight + 18) };
 }
 function twinFilteredNodes(nodes) {
   const st = appState.twin;
@@ -1483,23 +1695,34 @@ function renderTwinGraph(twin, viewState) {
     'aria-label="Digital twin topology. Drag to pan, mouse wheel to zoom.">' +
     '<g id="twin-viewport" transform="translate(' + esc(viewState.panX) +
     " " + esc(viewState.panY) + ") scale(" + esc(viewState.zoom) + ')">';
-  layout.groups.forEach((key, col) => {
-    const x = 118 + col * 216;
-    svg += '<rect x="' + esc(x - 96) + '" y="36" width="192" height="' +
-      esc(layout.height - 52) + '" rx="2" fill="#fbfcfc" ' +
+  layout.groups.forEach((key) => {
+    const b = layout.groupBounds[key];
+    svg += '<rect x="' + esc(b.x) + '" y="36" width="' + esc(b.width) +
+      '" height="' + esc(layout.height - 52) + '" rx="2" fill="#fbfcfc" ' +
       'stroke="#c3ccd4" stroke-dasharray="5 4"/>' +
-      '<text x="' + esc(x) + '" y="26" text-anchor="middle" ' +
+      '<text x="' + esc(b.x + b.width / 2) + '" y="26" text-anchor="middle" ' +
       'font-size="12" font-weight="bold" fill="#45566a">' +
-      esc(label(key)) + "</text>";
+      esc(displayName(label(key))) + "</text>";
   });
+  const pairSeen = {};
   edges.forEach((e) => {
     const a = layout.pos[e.source], b = layout.pos[e.target];
     if (!a || !b) return;
     const prov = e.provenance || (e.observed ? "observed" : "configured");
-    svg += '<line class="' + twinEdgeClass(e) + '" x1="' + esc(a.x) +
-      '" y1="' + esc(a.y) + '" x2="' + esc(b.x) + '" y2="' + esc(b.y) +
-      '"><title>' + esc(prov + " " + (e.label || e.id || "") +
-        (e.basis ? " — basis: " + e.basis : "")) + "</title></line>";
+    const pair = [e.source, e.target].sort().join("|");
+    const lane = pairSeen[pair] = (pairSeen[pair] || 0) + 1;
+    const bend = (lane - 1) * 14;
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2 - bend;
+    const path = e.source === e.target
+      ? "M " + a.x + " " + (a.y - a.height / 2) + " C " +
+        (a.x + 52) + " " + (a.y - 58) + ", " + (a.x - 52) + " " +
+        (a.y - 58) + ", " + a.x + " " + (a.y - a.height / 2)
+      : "M " + a.x + " " + a.y + " Q " + mx + " " + my + " " +
+        b.x + " " + b.y;
+    svg += '<path class="' + twinEdgeClass(e) + '" d="' + esc(path) +
+      '" fill="none"><title>' +
+      esc(displayStatus(prov) + " " + displayText(e.label || e.id || "") +
+        (e.basis ? " — basis: " + e.basis : "")) + "</title></path>";
   });
   nodes.forEach((n) => {
     const p = layout.pos[n.id];
@@ -1510,28 +1733,29 @@ function renderTwinGraph(twin, viewState) {
     const dimmed = query && !hit;
     const frameStroke = prov === "observed" ? "#205c20"
       : prov === "inferred" ? "#6b5510" : "#5c6b7a";
+    const w = p.width, h = p.height;
+    const name = displayName(n.label || n.name || n.id);
+    const statusText = displayStatus(n.status || prov);
     svg += '<g class="twin-node' + (dimmed ? " dimmed" : "") +
       (hit ? " search-hit" : "") +
       (st.selectedNodeId === n.id ? " selected" : "") +
       '" data-twin-node="' + esc(n.id) + '" tabindex="0" role="button" ' +
-      'aria-label="Inspect ' + esc(n.label || n.id) + '">' +
-      '<rect class="node-frame" x="' + esc(p.x - 88) + '" y="' +
-      esc(p.y - 34) + '" width="176" height="68" rx="2" fill="#ffffff" ' +
-      'stroke="' + frameStroke + '" stroke-width="2"><title>' +
-      esc((n.label || n.id) + " · " + type + " · " + prov) +
+      'aria-label="Inspect ' + esc(name) + '">' +
+      '<rect class="node-frame" x="' + esc(p.x - w / 2) + '" y="' +
+      esc(p.y - h / 2) + '" width="' + esc(w) + '" height="' + esc(h) +
+      '" rx="2" fill="#ffffff" stroke="' + frameStroke +
+      '" stroke-width="2"><title>' +
+      esc(name + " · " + label(type) + " · " + displayStatus(prov) +
+        (n.last_seen ? " · last update " + fmtTime(n.last_seen)
+                     : " · not yet connected")) +
       "</title></rect>" +
-      nodeSymbol(type, p.x - 58, p.y) +
-      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y - 14) +
+      nodeSymbol(type, p.x - w / 2 + 24, p.y) +
+      '<text x="' + esc(p.x + 18) + '" y="' + esc(p.y - 6) +
       '" text-anchor="middle" font-size="12" font-weight="bold" ' +
-      'fill="#1c2733">' + esc(n.label || n.name || n.id) + "</text>" +
-      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y + 2) +
-      '" text-anchor="middle" font-size="11" fill="#45566a">' +
-      esc([type, n.role, n.segment].filter(Boolean).join(" · ")) +
-      "</text>" +
-      '<text x="' + esc(p.x + 16) + '" y="' + esc(p.y + 18) +
+      'fill="#1c2733">' + esc(truncateText(name, 28)) + "</text>" +
+      '<text x="' + esc(p.x + 18) + '" y="' + esc(p.y + 13) +
       '" text-anchor="middle" font-size="11" fill="' + frameStroke +
-      '">' + esc(prov + (n.last_seen
-        ? " · " + n.last_seen : " · never seen")) + "</text></g>";
+      '">' + esc(label(type) + " · " + statusText) + "</text></g>";
   });
   if (!nodes.length)
     svg += '<text x="320" y="120" text-anchor="middle" font-size="13" ' +
@@ -1539,7 +1763,8 @@ function renderTwinGraph(twin, viewState) {
       "or clear the filters.</text>";
   svg += "</g></svg>";
   return { svg: svg, capped: capped, shown: nodes.length,
-           total: filtered.length, all: all.length };
+           total: filtered.length, all: all.length,
+           width: layout.width, height: layout.height };
 }
 function twinHierarchyHtml(twin) {
   const nodes = twinFilteredNodes(twin.nodes || []);
@@ -1560,7 +1785,7 @@ function twinHierarchyHtml(twin) {
       "No nodes in the hierarchy. Register assets or clear filters.");
   let shown = 0, html = "";
   order.forEach((seg) => {
-    html += '<div class="hierarchy-segment">' + esc(label(seg)) +
+    html += '<div class="hierarchy-segment">' + esc(displayStatus(seg)) +
       " (" + bySegment[seg].length + ")</div>";
     bySegment[seg].slice().sort((a, b) =>
       String(a.label || a.id).localeCompare(String(b.label || b.id)))
@@ -1570,7 +1795,7 @@ function twinHierarchyHtml(twin) {
         html += '<button type="button" class="hierarchy-node' +
           (appState.twin.selectedNodeId === n.id ? " selected" : "") +
           '" data-twin-node="' + esc(n.id) + '">' +
-          esc(n.label || n.id) + " " + provenanceChip(n.provenance) +
+          esc(displayName(n.label || n.id)) + " " + provenanceChip(n.provenance) +
           "</button>";
       });
   });
@@ -1598,7 +1823,7 @@ function selectTwinNode(twin, nodeId) {
     last_seen: e.last_seen, basis: e.basis,
   }));
   const health = isObj(node.health) ? node.health : {};
-  openInspector("Twin node — " + (node.label || node.id),
+  openInspector("Twin node — " + displayName(node.label || node.name || node.id),
     sourceLine("/api/twin", twin.generated_at) +
     "<p>Status " + chip(node.status || "unknown") + " Provenance " +
     provenanceChip(node.provenance) + " Type " +
@@ -1612,7 +1837,7 @@ function selectTwinNode(twin, nodeId) {
       first_seen: node.first_seen, last_seen: node.last_seen,
       confidence: node.confidence,
       health: health.status || node.health,
-      event_counts: JSON.stringify(node.event_counts || {}),
+      event_counts: node.event_counts || {},
       event_sources: (node.event_sources || []).join(", "),
     })) +
     section("Dependencies", table(depRows,
@@ -1641,13 +1866,21 @@ function twinTimelineHtml(itemsList) {
     return stateBox("empty",
       "No events or alerts yet. Import logs or run an exercise; " +
       "the timeline fills from stored records.");
-  return '<div class="timeline-strip">' + itemsList.map((item, i) =>
-    '<button type="button" class="timeline-item" data-timeline-index="' +
-    esc(i) + '"><span class="ts">' +
-    esc(item.timestamp || item.created_at || "no timestamp") +
-    "</span><br>" + chip(item.severity || item.kind || "event") + " " +
-    esc(item.summary || item.title || item.kind || "record") +
-    "</button>").join("") + "</div>";
+  const rows = itemsList.map((item) => ({
+    timestamp: item.timestamp || item.created_at,
+    title: displayText(item.summary || item.title || item.kind || "Record"),
+    severity: item.severity || "info",
+    system: displayName(item.system_label || item.system ||
+      item.role || item.source_role || "Not recorded"),
+    category: item.category_label || item.category || item.kind || "Event",
+    source: item.source_label || item.source || "Not recorded",
+    status: item.status_label || item.status || "Recorded",
+    raw: item,
+  }));
+  return table(rows, ["timestamp", "title", "severity", "system",
+    "category", "source", "status"], null, "No timeline records.",
+    { id: "twin-timeline-table", title: "Timeline record",
+      timeField: "timestamp", pageSize: 10 });
 }
 async function pageTwin() {
   const [twin, snapshots, events, alerts] = await Promise.all([
@@ -1693,15 +1926,17 @@ async function pageTwin() {
     '<span class="toolbar-group" role="group" aria-label="Zoom">' +
     '<button type="button" class="btn small" data-twin-zoom="in">Zoom in</button>' +
     '<button type="button" class="btn small" data-twin-zoom="out">Zoom out</button>' +
-    '<button type="button" class="btn small" data-twin-zoom="reset">Reset view</button></span>' +
+    '<button type="button" class="btn small" data-twin-zoom="reset">Reset view</button>' +
+    '<button type="button" class="btn small" data-twin-zoom="fit">Fit to screen</button>' +
+    '<button type="button" class="btn small" id="twin-fullscreen">Full screen</button></span>' +
     '<button type="button" class="btn small" id="twin-left-toggle" ' +
     'aria-expanded="true">Hierarchy panel</button>' +
     '<button type="button" class="btn small" id="twin-timeline-toggle" ' +
     'aria-expanded="true">Timeline</button>' +
     '<span class="twin-sync" id="twin-sync-status">Sync: generated ' +
-    esc(twin.generated_at || "unknown") + " · mode " +
+    esc(twin.generated_at ? fmtTime(twin.generated_at) : "unknown") + " · mode " +
     esc(twin.mode || "unknown") + " · source /api/twin " +
-    (twin.demo_data ? chip("synthetic") + " " : "") +
+    (twin.demo_data ? chip("training") + " " : "") +
     (isStale ? chip("stale") : chip("observed")) + "</span></div>" +
     '<div class="graph-guard" id="twin-graph-guard" hidden></div>' +
     '<div class="twin-body">' +
@@ -1711,8 +1946,8 @@ async function pageTwin() {
     provenances.map((p) =>
       '<label><input type="checkbox" data-twin-provenance="' + esc(p) +
       '"' + (st.provenance[p] === false ? "" : " checked") + "> " +
-      esc(p) + "</label>").join("") + "</div>" +
-    '<label style="margin-top:8px">Node type <select id="twin-type-filter">' +
+      esc(displayStatus(p)) + "</label>").join("") + "</div>" +
+    '<label class="stacked-label">Node type <select id="twin-type-filter">' +
     '<option value="">all types</option>' +
     options(types, null, null, st.type) + "</select></label>" +
     "<h3>Hierarchy by segment</h3>" +
@@ -1721,13 +1956,13 @@ async function pageTwin() {
     '<div class="twin-canvas-wrap" id="twin-canvas-wrap"></div>' +
     '<details class="twin-legend" id="twin-legend" open>' +
     "<summary>Legend</summary>" +
-    '<span><span class="legend-line"></span>observed</span>' +
-    '<span><span class="legend-line configured"></span>configured</span>' +
-    '<span><span class="legend-line inferred"></span>inferred</span>' +
-    '<span><span class="legend-line stale"></span>stale</span>' +
-    '<span><span class="legend-line incident"></span>incident</span>' +
+    '<span><span class="legend-line"></span>Seen in telemetry</span>' +
+    '<span><span class="legend-line configured"></span>Registered</span>' +
+    '<span><span class="legend-line inferred"></span>Unconfirmed</span>' +
+    '<span><span class="legend-line stale"></span>Last update overdue</span>' +
+    '<span><span class="legend-line incident"></span>Incident</span>' +
     "<span>Symbols: server, endpoint, VM (dashed), switch, firewall, " +
-    "segment, agent, service. Inferred is never confirmed.</span>" +
+    "segment, agent, service. Unconfirmed links are never shown as confirmed.</span>" +
     "</details></div></div>" +
     '<div class="twin-timeline" id="twin-timeline">' +
     "<h3>Timeline — recent events and alerts</h3>" +
@@ -1783,21 +2018,19 @@ async function pageTwin() {
     agents: (n.agents || []).map((a) => a.name || a).join(", "),
     unknown: (n.unknown_fields || []).map((u) => u.field || u).join(", "),
   }));
-  content(contextBar() + note("Observed = seen in telemetry. Configured = planned or " +
-      "registered only. Inferred = suggested by a stated basis, never " +
-      "confirmed. Stale = not seen within the threshold. Unknown = " +
-      "no information; nothing is invented.") +
+  content(contextBar() + note("Seen in telemetry, registered, unconfirmed and overdue states are kept separate; nothing is invented.") +
     sourceLine("/api/twin", twin.generated_at) +
     (isStale ? stateBox("stale",
-      "Stale twin state: generated " + twin.generated_at +
+      "Twin state may be out of date: generated " +
+      fmtTime(twin.generated_at) +
       ", older than the " + twin.stale_after_seconds +
       "s threshold. Refresh before relying on it.") : "") +
     workspace + whatif +
     section("Summary", kvTable({
       generated_at: twin.generated_at, mode: twin.mode,
       demo_data: twin.demo_data, nodes: nodes.length, edges: edges.length,
-      stale_nodes: JSON.stringify(summary.stale_nodes || []),
-      provenance: JSON.stringify(summary.nodes_by_provenance || {}),
+      overdue_nodes: (summary.stale_nodes || []).map(displayName).join(", ") || "none",
+      evidence_basis: summary.nodes_by_provenance || {},
     })) + form +
     section("Assets and roles", table(nodeRows,
       ["label", "role", "segment", "type", "provenance", "operating_system",
@@ -1836,7 +2069,7 @@ async function pageTwin() {
           encodeURIComponent(body.a) + "&b=" + encodeURIComponent(body.b));
         document.getElementById("twin-diff-result").innerHTML =
           '<pre class="report">' +
-          esc(JSON.stringify(diff, null, 1)) + "</pre>";
+          esc(displayText(fmtVal(diff))) + "</pre>";
       } catch (err) { flash(err.message, true); }
     });
 }
@@ -1924,9 +2157,23 @@ function wireTwinWorkspace(twin, snapshots, timelineItems) {
         viewState.zoom = Math.min(3, viewState.zoom * 1.2);
       else if (action === "out")
         viewState.zoom = Math.max(0.3, viewState.zoom / 1.2);
-      else { viewState.zoom = 1; viewState.panX = 0; viewState.panY = 0; }
+      else if (action === "fit") {
+        const svg = document.getElementById("twin-canvas");
+        const vb = svg ? svg.viewBox.baseVal : null;
+        viewState.zoom = vb ? Math.min(1.5, Math.max(0.2,
+          Math.min(wrap.clientWidth / vb.width,
+                   Math.max(320, wrap.clientHeight) / vb.height))) : 1;
+        viewState.panX = 0; viewState.panY = 0;
+      } else { viewState.zoom = 1; viewState.panX = 0; viewState.panY = 0; }
       applyTransform();
     });
+  });
+  const fsBtn = document.getElementById("twin-fullscreen");
+  if (fsBtn) fsBtn.addEventListener("click", () => {
+    const ws = document.getElementById("twin-workspace");
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (ws.requestFullscreen) ws.requestFullscreen();
+    else flash("Full screen is not available in this browser.", true);
   });
   document.getElementById("twin-left-toggle")
     .addEventListener("click", (e) => {
@@ -2100,7 +2347,7 @@ async function pageReconstruction() {
         ["evidence_id", "name", "integrity_status", "sha256"], null,
         "No evidence registered for this scope.")) +
       section("Report", '<div class="panel"><pre class="report">' +
-        esc(report.markdown || "") + "</pre></div>");
+        esc(displayText(report.markdown || "")) + "</pre></div>");
   }
   document.getElementById("recon-form").addEventListener("submit",
     async (e) => {
@@ -2128,7 +2375,7 @@ async function pageCoverage() {
     '<form class="inline" id="validate-form">' +
     '<button class="btn primary" type="submit">' +
     "Run labelled synthetic validation</button></form>" +
-    note("Configured coverage means an enabled rule exists. Validated " +
+    note("Registered coverage means an enabled rule exists. Validated " +
       "coverage means labelled tests or observed alerts proved it. " +
       "Synthetic validation runs in an isolated store.") +
     '<div id="validate-result"></div></div>';
@@ -2140,9 +2387,9 @@ async function pageCoverage() {
       blind: summary.blind,
       configured_percent: summary.configured_percent,
       validated_percent: summary.validated_percent,
-      detection_latency: JSON.stringify(coverage.detection_latency || {}),
-      false_positive: JSON.stringify(coverage.false_positive || {}),
-      false_negative: JSON.stringify(coverage.false_negative || {}),
+      detection_latency: coverage.detection_latency || {},
+      false_positive: coverage.false_positive || {},
+      false_negative: coverage.false_negative || {},
     })) +
     section("MITRE ATT&CK coverage matrix", table(matrix,
       ["technique", "tactic", "name", "status", "rules",
@@ -2170,7 +2417,7 @@ async function pageCoverage() {
         const run = await post("/api/detection/validate", {});
         document.getElementById("validate-result").innerHTML =
           kvTable({ run_id: run.id, dataset_size: run.dataset_size,
-            totals: JSON.stringify(run.totals || {}), data: run.data });
+            totals: run.totals || {}, data: run.data });
         flash("Rule validation complete. Refresh for updated coverage.");
       } catch (err) { flash(err.message, true); }
     });
@@ -2190,17 +2437,16 @@ async function pagePosture() {
     label: a.label || a.asset_id, role: a.role, segment: a.segment,
     provenance: a.provenance, score: a.score,
     confidence_percent: a.confidence_percent,
-    score_range: JSON.stringify(a.score_range || []),
+    score_range: a.score_range || [],
   }));
   content(note("Every score shows its calculation and evidence. " +
       "Missing information lowers confidence and widens the score " +
       "range; it never silently means secure or insecure.") +
     section("Range posture", kvTable({
       score: range.score, confidence_percent: range.confidence_percent,
-      score_range: JSON.stringify(range.score_range || []),
+      score_range: range.score_range || [],
       generated_at: posture.generated_at, mode: posture.mode,
-      method: posture.method_text ||
-        JSON.stringify(posture.method || {}),
+      method: posture.method_text || posture.method || {},
     })) +
     section("Score components", table(components,
       ["component", "weight", "score", "confidence", "provenance",
@@ -2220,7 +2466,7 @@ async function pageAdaptive() {
     recommendation_id: r.recommendation_id, title: r.title,
     category: r.category, priority: r.priority,
     expected_impact: r.expected_impact, confidence: r.confidence,
-    target: JSON.stringify(r.target || {}),
+    target: r.target || {},
     evidence: (r.evidence || []).join("; "),
     rollback_plan: r.rollback_plan,
   }));
@@ -2291,13 +2537,13 @@ async function pageReplay() {
           frame: frames.length ? (index + 1) + " / " + frames.length : 0,
           consistency_hash: replay.consistency_hash,
           executes: replay.executes,
-          before: JSON.stringify(replay.before || {}),
-          after: JSON.stringify(replay.after || {}),
+          before: replay.before || {},
+          after: replay.after || {},
         })) +
         '<div class="panel"><form class="inline" id="replay-controls">' +
         '<button class="btn" type="button" id="replay-prev">Previous</button>' +
         '<button class="btn" type="button" id="replay-play">Play</button>' +
-        '<button class="btn" type="button" id="replay-pause">Pause</button>' +
+        '<button class="btn" type="button" id="replay-pause" disabled title="Press Play first">Pause</button>' +
         '<button class="btn" type="button" id="replay-next">Next</button>' +
         '<label>Speed <input id="replay-speed" type="range" min="1" ' +
         'max="10" value="2"></label>' +
@@ -2309,11 +2555,11 @@ async function pageReplay() {
           kind: frame.kind, title: frame.title,
           summary: frame.summary, severity: frame.severity,
           role: frame.role, provenance: frame.provenance,
-          active_edges: JSON.stringify(frame.active_edges || []),
+          active_edges: frame.active_edges || [],
           events_so_far: state.events_so_far,
           alerts_so_far: state.alerts_so_far,
           open_incidents: state.open_incidents,
-          affected_roles: JSON.stringify(state.affected_roles || []),
+          affected_roles: state.affected_roles || [],
         })) +
         section("Annotations", table(replay.annotations || [],
           ["frame_index", "author", "author_role", "note", "created_at"],
@@ -2344,6 +2590,7 @@ async function pageReplay() {
           if (replayTimer) clearInterval(replayTimer);
           const speed = Number(
             document.getElementById("replay-speed").value) || 2;
+          document.getElementById("replay-pause").disabled = false;
           replayTimer = setInterval(() => {
             if (index >= frames.length - 1) {
               clearInterval(replayTimer); replayTimer = null; return;
@@ -2355,6 +2602,7 @@ async function pageReplay() {
         .addEventListener("click", () => {
           if (replayTimer) clearInterval(replayTimer);
           replayTimer = null;
+          document.getElementById("replay-pause").disabled = true;
         });
       document.getElementById("replay-annotate-form")
         .addEventListener("submit", async (e) => {
@@ -2397,11 +2645,17 @@ async function pageValidation() {
     "a pass is not real-world proof. Controls and gaps judge stored " +
     "state only; unknown is never counted as a pass. Source: " +
     fmtVal(controls.generated_at) + " · mode " + fmtVal(controls.mode));
+  const sev = gsum.by_severity || {};
   html += section("Control effectiveness", kvTable({
     pass: csum.pass, fail: csum.fail, unknown: csum.unknown,
-    total: csum.total, effectiveness_percent: csum.effectiveness_percent,
+    total: csum.total,
+    effectiveness: (csum.effectiveness_percent === null ||
+      csum.effectiveness_percent === undefined)
+      ? "unknown" : csum.effectiveness_percent +
+        "% of decided controls (unknown excluded)",
     gaps_total: gsum.total,
-    gaps_by_severity: JSON.stringify(gsum.by_severity || {}),
+    gaps_by_severity: ["critical", "high", "medium", "low", "info"]
+      .filter((x) => sev[x]).map((x) => x + " " + sev[x]).join(" · ") || "none",
   }));
   const campaignForm = '<div class="panel"><h3>Create campaign</h3>' +
     '<form class="inline" id="campaign-form">' +
@@ -2413,7 +2667,9 @@ async function pageValidation() {
     '<label>Interval minutes <input name="schedule_interval_minutes" ' +
     'type="number" min="1" placeholder="manual"></label>' +
     '<button class="btn primary" type="submit">Create campaign</button>' +
-    '<button class="btn" type="button" id="run-due-btn">Run due campaigns</button>' +
+    '<button class="btn" type="button" id="run-due-btn"' +
+    (campaigns.length ? "" : ' disabled title="No campaigns yet"') +
+    '>Run due campaigns</button>' +
     '</form><div id="campaign-result"></div></div>';
   html += campaignForm + section("Validation campaigns", table(campaigns,
     ["id", "name", "instance_id", "exercise_id",
@@ -2530,7 +2786,7 @@ async function pageValidation() {
           { before: validationBeforeState, after: after });
         document.getElementById("compare-result").innerHTML =
           '<div class="panel"><pre class="report">' +
-          esc(JSON.stringify(r, null, 1)) + "</pre></div>";
+          esc(displayText(fmtVal(r))) + "</pre></div>";
       } catch (err) { flash(err.message, true); }
     });
   document.getElementById("assessment-form").addEventListener("submit",
@@ -2547,7 +2803,7 @@ async function pageValidation() {
           '<p><a class="btn" href="' + esc(url) +
           '" download="assessment.md">Download Markdown</a></p>' +
           '<div class="panel"><pre class="report">' +
-          esc(r.markdown || JSON.stringify(r, null, 1)) +
+          esc(displayText(r.markdown || fmtVal(r))) +
           "</pre></div>";
       } catch (err) { flash(err.message, true); }
     });
@@ -2752,8 +3008,7 @@ async function runAction(action, id) {
       if (box) box.innerHTML = kvTable({
         run_id: r.id, status: r.status, cached: r.cached,
         outcome: r.outcome || (r.result && r.result.outcome),
-        failures: JSON.stringify(
-          (r.result && r.result.failures) || []) });
+        failures: (r.result && r.result.failures) || [] });
       flash("Campaign run recorded."); return;
     }
     case "campaign-history": {
@@ -2771,10 +3026,9 @@ async function runAction(action, id) {
       const box = document.getElementById("simulation-result");
       if (box) box.innerHTML = kvTable({
         simulation_id: r.simulation_id, status: r.status,
-        expected: JSON.stringify(r.expected_rule_ids || r.expected || []),
-        generated: JSON.stringify(
-          r.generated_rule_ids || r.generated_alerts || []),
-        missed: JSON.stringify(r.missed || []),
+        expected: r.expected_rule_ids || r.expected || [],
+        generated: r.generated_rule_ids || r.generated_alerts || [],
+        missed: r.missed || [],
         latency_ms: r.latency_ms, synthetic: r.synthetic });
       flash("Simulation complete (isolated, synthetic)."); return;
     }
@@ -2790,7 +3044,7 @@ async function runAction(action, id) {
       const box = document.getElementById("autonomous-result");
       if (box) box.innerHTML = kvTable({
         status: r.status, outcome: r.outcome,
-        detail: JSON.stringify(r).slice(0, 800) });
+        detail: r.detail || r.outcome || "recorded" });
       flash("Autonomous validation run recorded."); return;
     }
     case "autonomous-stop": {
@@ -2805,7 +3059,7 @@ async function runAction(action, id) {
         "/report");
       const box = document.getElementById("autonomous-result");
       if (box) box.innerHTML = '<div class="panel"><pre class="report">' +
-        esc(r.markdown || JSON.stringify(r, null, 1)) + "</pre></div>";
+        esc(displayText(r.markdown || fmtVal(r))) + "</pre></div>";
       return;
     }
     case "lifecycle-validate": case "lifecycle-approve":

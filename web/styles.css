@@ -254,6 +254,7 @@ label {
   display: flex; flex-direction: column; gap: 3px; font-size: 12px;
   color: var(--grey-dark); font-weight: 600;
 }
+.stacked-label { margin-top: 8px; }
 label.check { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px; }
 input, select, textarea {
   font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
@@ -427,3 +428,10 @@ svg.twin-canvas:active { cursor: grabbing; }
   .content { padding: 10px; }
   h1 { font-size: 20px; }
 }
+
+/* QA cycle: legend spacing, resizable inspector, fullscreen twin */
+.twin-legend > summary, .twin-legend > span { margin-right: 14px; }
+#inspector { resize: horizontal; overflow: auto; min-width: 280px; max-width: 70vw; }
+.twin-workspace:fullscreen { background: var(--surface, #fff); overflow: auto; padding: 8px; }
+.twin-left { resize: horizontal; overflow: auto; min-width: 180px; max-width: 420px; }
+.twin-node text { pointer-events: none; }

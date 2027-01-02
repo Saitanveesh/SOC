@@ -11,6 +11,7 @@ sent in clear text. Certificates come from the lab's own CA; see
 from __future__ import annotations
 
 import os
+import stat
 import ssl
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,12 @@ def tls_errors(
         errors.append(
             "tls.require_tls is true but no certificate/key is configured"
         )
+    if key and os.name == "posix" and Path(key).is_file():
+        if stat.S_IMODE(Path(key).stat().st_mode) & 0o077:
+            errors.append(
+                "tls.key_path is readable by group/other; restrict "
+                "the private key to its owner (chmod 600)"
+            )
     if cert and key and Path(cert).is_file() and Path(key).is_file():
         # Files existing is not enough: a mismatched cert/key pair
         # or a corrupt file must fail preflight, not first start.
@@ -96,6 +103,7 @@ def build_ssl_context(settings: dict) -> ssl.SSLContext | None:
         return None
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.options |= ssl.OP_NO_COMPRESSION
     context.load_cert_chain(certfile=cert, keyfile=key)
     ca = settings.get("ca_path") or ""
     if ca:

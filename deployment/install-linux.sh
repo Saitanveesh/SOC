@@ -3,6 +3,7 @@
 # packages. Default is check / dry-run; pass --apply to create local files.
 # Usage: deployment/install-linux.sh [--check|--apply] [--data-dir DIR]
 set -eu
+umask 077
 MODE="check"
 DATA_DIR="${SOC_DATA_DIR:-$HOME/.local/share/soc-platform}"
 for arg in "$@"; do
@@ -39,8 +40,19 @@ if [ "$MODE" = "check" ]; then
 fi
 
 mkdir -p "$DATA_DIR" "$DATA_DIR/backups" "$DATA_DIR/logs"
+chmod 700 "$DATA_DIR" "$DATA_DIR/backups" "$DATA_DIR/logs" 2>/dev/null || true
 if [ ! -f "$DATA_DIR/soc.env" ]; then
-  sed "s|{{SOC_DATA_DIR}}|$DATA_DIR|g" "$ROOT/deployment/env.example" > "$DATA_DIR/soc.env"
+  # Python replacement, not sed: a data dir containing |, & or a
+  # backslash must land in the env file literally.
+  SOC_DATA_DIR_VALUE="$DATA_DIR" python3 - "$ROOT/deployment/env.example" "$DATA_DIR/soc.env" <<'PY'
+import os, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+Path(sys.argv[2]).write_text(
+    text.replace("{{SOC_DATA_DIR}}", os.environ["SOC_DATA_DIR_VALUE"]),
+    encoding="utf-8")
+PY
+  chmod 600 "$DATA_DIR/soc.env"
   echo "Wrote $DATA_DIR/soc.env (edit before first start; contains no secrets by default)."
 else
   echo "Keeping existing $DATA_DIR/soc.env"

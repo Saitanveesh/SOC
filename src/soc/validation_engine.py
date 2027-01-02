@@ -301,7 +301,7 @@ def _gaps_list(context: dict) -> list[dict] | None:
         raw = raw["gaps"]
     if not isinstance(raw, list):
         return None
-    return [gap for gap in raw if isinstance(gap, dict)]
+    return [gap if isinstance(gap, dict) else {"severity": "high", "malformed": True} for gap in raw]
 
 
 def _gap_severity(gap: dict) -> str:
@@ -556,6 +556,14 @@ def _check_simulations_pass(
              "named no simulations, so simulation outcome is unknown"],
         )
     rows = [r for r in results if isinstance(r, dict)]
+    if len(rows) != len(results):
+        return _check_result(
+            check_id, "all simulations pass",
+            {"total": len(results), "malformed": len(results) - len(rows)},
+            "unknown",
+            ["some simulation results were unreadable, so the "
+             "outcome is unknown, not a pass"])
+
     failed = [
         str(r.get("simulation_id") or "recorded_replay")
         for r in rows

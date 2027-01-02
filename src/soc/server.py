@@ -1087,7 +1087,7 @@ class SOCApplication:
         mapping = {
             "proxmox": "proxmox",
             "wazuh": "wazuh-manager",
-            "ingestion": "suricata",
+            "ingestion": "ingestion",
         }
         external = {}
         for key, service in mapping.items():
@@ -1102,6 +1102,23 @@ class SOCApplication:
                 f"laboratory mode refuses synthetic {what}; "
                 "use genuine lab data",
             )
+
+    def _verified_laboratory(self) -> bool:
+        if not self.laboratory or self._demo_data():
+            return False
+        if self._mock_services():
+            return False
+        config = getattr(self.domain, "lab_config", None)
+        isolation = getattr(config, "isolation", None) if config else None
+        checks = {}
+        if isinstance(isolation, dict):
+            checks = isolation.get("checks") or {}
+            verified_by = isolation.get("verified_by")
+        else:
+            checks = getattr(isolation, "checks", {}) or {}
+            verified_by = getattr(isolation, "verified_by", None)
+        return bool(checks) and all(v is True for v in checks.values()) \
+            and bool(str(verified_by or "").strip())
 
     def _mode_info(self, ctx: _Context):
         config = getattr(self.domain, "lab_config", None)
@@ -1120,8 +1137,10 @@ class SOCApplication:
         return 200, {
             "mode": self.mode,
             "laboratory": self.laboratory,
-            "demo_data": self._demo_data() if not self.laboratory else False,
-            "mock_services": [] if self.laboratory else self._mock_services(),
+            "verified_laboratory": self._verified_laboratory(),
+            "training_data_present": self._demo_data(),
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
             "adapters": self._adapter_health(),
             "isolation": isolation,
         }, None
@@ -1497,7 +1516,7 @@ class SOCApplication:
             adapter_health=adapter_health)
         state["mode"] = self.mode
         state["demo_data"] = (
-            self._demo_data() if not self.laboratory else False)
+            self._demo_data())
         with self._twin_cache_lock:
             if len(self._twin_cache) > 32:
                 self._twin_cache.clear()
@@ -2863,8 +2882,8 @@ class SOCApplication:
             "health": health,
             "mode": self.mode,
             "adapters": self._adapter_health(),
-            "demo_data": self._demo_data() if not self.laboratory else False,
-            "mock_services": [] if self.laboratory else self._mock_services(),
+            "demo_data": self._demo_data(),
+            "mock_services": self._mock_services(),
         }, None
 
     def _health(self, ctx: _Context):
@@ -2936,6 +2955,7 @@ class SOCApplication:
         return 200, _page(list(assets), ctx.query), None
 
     def _create_asset(self, ctx: _Context):
+        self._refuse_synthetic(bool(ctx.body.get("synthetic")), "assets")
         if not ctx.body.get("name") or not ctx.body.get("role"):
             raise ApiError(400, "asset needs at least a name and a role")
         asset = self._mutate(
@@ -2945,6 +2965,7 @@ class SOCApplication:
         return 201, asset, None
 
     def _update_asset(self, ctx: _Context):
+        self._refuse_synthetic(bool(ctx.body.get("synthetic")), "assets")
         asset = self._mutate(
             ctx, "update_asset", ctx.params["id"],
             lambda: self.domain.platform.update_asset(ctx.params["id"], ctx.body),
@@ -2956,7 +2977,7 @@ class SOCApplication:
             ctx, "delete_asset", ctx.params["id"],
             lambda: self.domain.platform.delete_asset(ctx.params["id"]),
         )
-        return 200, result or {"deleted": ctx.params["id"]}, None
+        return 200, result, None
 
     def _assign_roles(self, ctx: _Context):
         config = ctx.body.get("config", ctx.body)
@@ -3069,7 +3090,23 @@ class SOCApplication:
             "assets_by_role": by_role,
             "services": services,
             "isolation": isolation,
-            "all_isolated": all(item.get("isolated") for item in isolation),
+            "all_isolated": bool(isolation) and all(
+                item.get("isolated", item.get("passed")) for item in isolation),
+            # "verified" is a laboratory claim: it needs every check
+            # isolated, no mock/not-connected item, and a verified
+            # laboratory. Training records say so explicitly.
+            "isolation_status": (
+                "verified" if isolation and all(
+                    item.get("isolated", item.get("passed"))
+                    for item in isolation)
+                and not any(item.get("mock") or
+                            item.get("connected") is False
+                            for item in isolation)
+                and self._verified_laboratory()
+                else "verified_training_record" if isolation and all(
+                    item.get("isolated", item.get("passed"))
+                    for item in isolation)
+                else "unknown" if not isolation else "not_isolated"),
             "demo_data": self._demo_data(),
             "mock_services": self._mock_services(),
         }, None
@@ -3085,8 +3122,10 @@ class SOCApplication:
                 record["isolation"] = {"isolated": False, "detail": str(exc)}
             try:
                 record["snapshots"] = list(self.domain.vms.list_snapshots(vm_id))
-            except Exception:
+            except Exception as exc:
                 record["snapshots"] = []
+                record["snapshots_status"] = "unavailable"
+                record["snapshots_detail"] = str(exc)
             vms.append(record)
         return 200, {
             "vms": vms,
@@ -3491,11 +3530,14 @@ class SOCApplication:
         return 200, _page(list(items), ctx.query), None
 
     def _create_evidence(self, ctx: _Context):
+        self._refuse_synthetic(bool(ctx.body.get("synthetic")), "evidence")
         if not (ctx.body.get("name") or ctx.body.get("title")):
             raise ApiError(400, "evidence needs a name")
+        body = dict(ctx.body)
+        body["registered_by"] = ctx.actor
         result = self._mutate(
-            ctx, "register_evidence", str(ctx.body.get("name", "")),
-            lambda: self.domain.platform.register_evidence(ctx.body),
+            ctx, "register_evidence", str(body.get("name", "")),
+            lambda: self.domain.platform.register_evidence(body),
         )
         return 201, result, None
 

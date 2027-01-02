@@ -50,6 +50,7 @@ from statistics import mean
 from typing import Any
 
 from .detection import MITRE_TECHNIQUES
+from .monitoring import ROLE_LABELS, humanize_code, source_label
 
 # Technique -> telemetry sources that can feed a rule for it.
 # Endpoint sources: wazuh, sysmon, linux. Network sources:
@@ -99,6 +100,17 @@ NETWORK_SOURCES = ("suricata", "zeek")
 STALE_AFTER_SECONDS = 24 * 3600
 _STATUS_RANK = {"blind": 0, "telemetry_missing": 1, "configured": 2,
                 "validated": 3}
+_STATUS_LABELS = {
+    "blind": "Blind (no enabled rule)",
+    "telemetry_missing": "Telemetry missing",
+    "configured": "Configured, not validated",
+    "validated": "Validated",
+    "observed": "Observed",
+    "stale": "Stale",
+    "unknown": "Unknown",
+    "configured_not_observed": "Configured, not observed",
+    "missing": "Missing",
+}
 _MITRE_IN_TITLE = re.compile(r"MITRE\s+(T\d{4}(?:\.\d{3})?)")
 # Platform service registry name -> telemetry source it represents.
 _SERVICE_SOURCE = {
@@ -138,10 +150,15 @@ def _dicts(value: Any) -> list[dict]:
 
 
 def _store_records(store: Any, instance_id: str,
-                   exercise_id: str | None) -> list[dict]:
-    """All records for the instance from a store-like object."""
+                   exercise_id: str | None) -> tuple[list[dict], str | None]:
+    """(records, error) for the instance from a store-like object.
+
+    An unreadable store is reported, not read as "no records":
+    that distinction decides whether telemetry is *missing* or
+    merely *unknown*.
+    """
     if store is None:
-        return []
+        return [], None
     records_after = getattr(store, "records_after", None)
     if callable(records_after):
         try:
@@ -149,32 +166,48 @@ def _store_records(store: Any, instance_id: str,
                 0, instance_id=instance_id, exercise_id=exercise_id
             )
             return [record for _rowid, record in rows
-                    if isinstance(record, dict)]
+                    if isinstance(record, dict)], None
         except TypeError:
-            pass
+            pass  # older store shape; fall through to query()
+        except Exception as exc:
+            return [], f"event store could not be read: {exc}"
     query = getattr(store, "query", None)
     if callable(query):
         records: list[dict] = []
         offset = 0
-        while True:
-            batch = query(
-                exercise_id=exercise_id, instance_id=instance_id,
-                limit=1000, offset=offset,
-            )
-            records.extend(r for r in batch if isinstance(r, dict))
-            if len(batch) < 1000:
-                return records
-            offset += len(batch)
-    return []
+        try:
+            while True:
+                batch = query(
+                    exercise_id=exercise_id, instance_id=instance_id,
+                    limit=1000, offset=offset,
+                )
+                records.extend(r for r in batch if isinstance(r, dict))
+                if len(batch) < 1000:
+                    return records, None
+                offset += len(batch)
+        except Exception as exc:
+            return [], f"event store could not be read: {exc}"
+    return [], (
+        "the supplied event store has no records_after() or query() "
+        "method, so its records could not be read"
+    )
 
 
 def _twin_records(twin: dict) -> list[dict]:
+    # Merge every list the twin carries (deduplicated by ID);
+    # returning only the first non-empty list silently dropped
+    # alerts that lived under a different key.
+    merged: list[dict] = []
+    seen: set = set()
     for key in ("records", "events", "alerts"):
-        records = _dicts(twin.get(key))
-        if records:
-            # ``alerts`` alone is still evidence of observed alerts.
-            return records
-    return []
+        for record in _dicts(twin.get(key)):
+            record_id = record.get("event_id") or record.get("alert_id")
+            if record_id is not None:
+                if record_id in seen:
+                    continue
+                seen.add(record_id)
+            merged.append(record)
+    return merged
 
 
 def _twin_assets(twin: dict) -> list[dict]:
@@ -436,7 +469,14 @@ def _endpoint_coverage(assets: list[dict], records: list[dict],
                     or "unknown"
                 ),
                 "asset_status": asset_status,
+                "asset_status_label": _STATUS_LABELS.get(
+                    asset_status, humanize_code(asset_status)),
                 "agent_status": agent_status,
+                "agent_status_label": _STATUS_LABELS.get(
+                    agent_status, humanize_code(agent_status)),
+                "role_label": ROLE_LABELS.get(role, humanize_code(role)),
+                "system": role,
+                "system_label": ROLE_LABELS.get(role, humanize_code(role)),
                 "last_seen": last_seen,
                 "synthetic": bool(asset.get("synthetic")),
                 "provenance": provenance,
@@ -457,7 +497,12 @@ def _endpoint_coverage(assets: list[dict], records: list[dict],
                 "name": None,
                 "operating_system": "unknown",
                 "asset_status": "unknown",
+                "asset_status_label": "Unknown",
                 "agent_status": "stale" if stale else "observed",
+                "agent_status_label": "Stale" if stale else "Observed",
+                "role_label": ROLE_LABELS.get(role, humanize_code(role)),
+                "system": role,
+                "system_label": ROLE_LABELS.get(role, humanize_code(role)),
                 "last_seen": text,
                 "synthetic": False,
                 "provenance": (
@@ -619,6 +664,10 @@ def _network_coverage(twin: dict, records: list[dict],
                 {
                     "segment": name,
                     "sensor_status": sensor_status,
+                    "sensor_status_label": _STATUS_LABELS.get(
+                        sensor_status, humanize_code(sensor_status)),
+                    "observed_source_labels": [
+                        source_label(x) for x in matched],
                     "sensors": sensors,
                     "observed_sources": matched,
                     "last_seen": row_last_seen,
@@ -632,6 +681,9 @@ def _network_coverage(twin: dict, records: list[dict],
             {
                 "segment": "exercise-network",
                 "sensor_status": "observed",
+                "sensor_status_label": "Observed",
+                "observed_source_labels": [
+                    source_label(x) for x in observed_sources],
                 "sensors": observed_sources,
                 "observed_sources": observed_sources,
                 "last_seen": last_seen,
@@ -651,6 +703,10 @@ def _network_coverage(twin: dict, records: list[dict],
                 "sensor_status": (
                     "configured" if network_configured else "unknown"
                 ),
+                "sensor_status_label": (
+                    "Configured, not observed"
+                    if network_configured else "Unknown"),
+                "observed_source_labels": [],
                 "sensors": network_configured,
                 "observed_sources": [],
                 "last_seen": None,
@@ -688,7 +744,7 @@ def analyze_coverage(
         rules = _dicts(twin.get("rules"))
     rules = _dicts(rules)
 
-    records = _store_records(store, instance_id, exercise_id)
+    records, store_error = _store_records(store, instance_id, exercise_id)
     twin_records = _twin_records(twin)
     if twin_records:
         known_ids = {
@@ -698,9 +754,13 @@ def analyze_coverage(
             r for r in twin_records
             if (r.get("event_id") or r.get("alert_id")) not in known_ids
         ]
-    telemetry_known = store is not None or bool(twin_records) or bool(
-        _as_list(twin.get("observed_telemetry"))
-        or _as_list(twin.get("telemetry_sources"))
+    telemetry_known = (
+        (store is not None and store_error is None)
+        or bool(twin_records)
+        or bool(
+            _as_list(twin.get("observed_telemetry"))
+            or _as_list(twin.get("telemetry_sources"))
+        )
     )
     _now = datetime.now(timezone.utc)
     observed_sources = {
@@ -818,6 +878,9 @@ def analyze_coverage(
                 "tactic": tactic,
                 "name": name,
                 "status": status,
+                "status_label": _STATUS_LABELS.get(status, humanize_code(status)),
+                "category": tactic,
+                "category_label": tactic,
                 "configured": is_configured,
                 "validated": is_validated,
                 "telemetry_missing": telemetry_missing,
@@ -840,7 +903,15 @@ def analyze_coverage(
                 "available_telemetry": available,
                 "configured_telemetry": configured_here,
                 "missing_telemetry": missing,
+                "required_telemetry_labels": [
+                    source_label(x) for x in required],
+                "available_telemetry_labels": [
+                    source_label(x) for x in available],
+                "missing_telemetry_labels": [
+                    source_label(x) for x in missing],
                 "telemetry_state": telemetry_state,
+                "telemetry_state_label": _STATUS_LABELS.get(
+                    telemetry_state, humanize_code(telemetry_state)),
                 "gap_reason": TECHNIQUE_GAP_REASONS.get(technique),
             }
         )
@@ -937,6 +1008,11 @@ def analyze_coverage(
         "status counts; configured_percent counts every technique "
         "with an enabled rule, including validated ones",
     ]
+    if store_error:
+        notes.append(
+            store_error + "; telemetry state is unknown rather than "
+            "missing, and no technique was downgraded on absent "
+            "evidence")
     if not telemetry_known:
         notes.append(
             "no event records were supplied, so telemetry state is "
@@ -971,7 +1047,17 @@ def analyze_coverage(
         "false_positive": dict(fp_fn),
         "false_negative": dict(fp_fn),
         "observed_telemetry": sorted(observed_sources),
+        "observed_telemetry_labels": [
+            source_label(x) for x in sorted(observed_sources)],
         "configured_telemetry": sorted(configured_sources),
+        "configured_telemetry_labels": [
+            source_label(x) for x in sorted(configured_sources)],
+        "data_quality": {
+            "store_connected": store is not None and store_error is None,
+            "store_error": store_error,
+            "records_examined": len(records),
+            "telemetry_known": telemetry_known,
+        },
         "source_notes": notes,
     }
 
@@ -1013,7 +1099,11 @@ def compare_coverage(before: dict, after: dict) -> dict:
         entry = {
             "technique": technique,
             "before": old_status,
+            "before_label": _STATUS_LABELS.get(
+                old_status, humanize_code(old_status)),
             "after": new_status,
+            "after_label": _STATUS_LABELS.get(
+                new_status, humanize_code(new_status)),
         }
         changed.append(entry)
         if _STATUS_RANK.get(new_status, 0) > _STATUS_RANK.get(old_status, 0):

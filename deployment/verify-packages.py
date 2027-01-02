@@ -25,8 +25,8 @@ SKIP_SUFFIXES = {".pyc", ".pyo"}
 
 def iter_files(root: Path, manifest: Path):
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
+        if path.is_symlink() or not path.is_file():
+            continue  # a link target outside root is not packaged
         if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         if path.suffix in SKIP_SUFFIXES or path.resolve() == manifest.resolve():
@@ -43,6 +43,11 @@ def digest(path: Path) -> str:
 
 
 def generate(root: Path, manifest: Path) -> int:
+    for p in iter_files(root, manifest):
+        if "\n" in p.relative_to(root).as_posix():
+            print(f"Refusing: file name contains a newline: {p}",
+                  file=sys.stderr)
+            return 2
     lines = [
         f"{digest(p)}  {p.relative_to(root).as_posix()}"
         for p in iter_files(root, manifest)
@@ -76,18 +81,25 @@ def verify(root: Path, manifest: Path) -> int:
             print(f"UNSAFE PATH {rel}")
             failures += 1
             continue
+        if rel in listed:
+            print(f"DUPLICATE {rel}")
+            failures += 1
+            continue
         listed.add(rel)
         if not target.is_file():
             print(f"MISSING  {rel}")
             failures += 1
-        elif digest(target) != expected.strip():
+        elif digest(target) != expected.strip().lower():
             print(f"MISMATCH {rel}")
             failures += 1
     extra = [p.relative_to(root).as_posix()
              for p in iter_files(root, manifest)
              if p.relative_to(root).as_posix() not in listed]
     for rel in extra:
+        # An unlisted file is exactly how a tampered copy hides:
+        # it must fail verification, not merely be reported.
         print(f"EXTRA    {rel} (not in manifest)")
+        failures += 1
     print(f"Checked {checked} files, {failures} failure(s), "
           f"{len(extra)} extra file(s).")
     return 1 if failures else 0

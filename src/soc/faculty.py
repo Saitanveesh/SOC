@@ -199,6 +199,11 @@ def _number(value: Any) -> float:
     return int(value) if float(value).is_integer() else round(float(value), 2)
 
 
+def _csv_safe(value):
+    text = str(value or "")
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+
 class FacultyService:
     """Students, assignments and rubric results in the local database.
 
@@ -369,6 +374,10 @@ class FacultyService:
         username = _username(username)
         if not isinstance(fields, dict):
             raise ValueError("fields must be an object")
+        unknown = set(fields) - {"display_name", "class_group"}
+        if unknown:
+            raise ValueError(
+                "unknown student field(s): " + ", ".join(sorted(unknown)))
         with self._lock:
             row = self._get_student_row(username)
             if row is None:
@@ -626,6 +635,13 @@ class FacultyService:
     def update_assignment(self, assignment_id: str, fields: dict) -> dict:
         if not isinstance(fields, dict):
             raise ValueError("fields must be an object")
+        unknown = set(fields) - {
+            "title", "exercise_pack_id", "class_group",
+            "student_usernames", "due_at", "rubric"}
+        if unknown:
+            raise ValueError(
+                "unknown assignment field(s): "
+                + ", ".join(sorted(unknown)))
         with self._lock:
             current = self.get_assignment(assignment_id)
             if current is None:
@@ -1166,9 +1182,9 @@ class FacultyService:
                 student = student_by_name[result["student_username"]]
                 assignment = assignment_by_id[result["assignment_id"]]
                 writer.writerow([
-                    student["username"], student["display_name"],
+                    student["username"], _csv_safe(student["display_name"]),
                     student["class_group"], assignment["assignment_id"],
-                    assignment["title"], assignment["exercise_pack_id"],
+                    _csv_safe(assignment["title"]), assignment["exercise_pack_id"],
                     result["total"], result["max_total"],
                     result["percentage"], result["assessor"],
                     result["exercise_id"], result["recorded_at"],

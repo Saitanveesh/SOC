@@ -27,7 +27,10 @@ from __future__ import annotations
 import argparse
 import json
 import random
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None  # type: ignore[assignment]
 import sys
 import tempfile
 import time
@@ -151,6 +154,8 @@ class _Generator:
 
 def _rss_peak_mb() -> float:
     # ru_maxrss is kilobytes on Linux (this project's platform).
+    if resource is None:
+        return 0.0
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 

@@ -40,7 +40,218 @@ SEVERITIES = ("info", "low", "medium", "high", "critical")
 # tools whose exported logs soc.ingest can read.
 SOURCES = (
     "wazuh", "suricata", "sysmon", "zeek", "linux", "synthetic", "manual",
+    # Local producers. Their alerts used to be labelled "manual" (or
+    # "synthetic" when the evidence was), which hid who raised them;
+    # synthetic-ness is the separate ``synthetic`` flag.
+    "correlation", "detection", "threat_intel",
 )
+# Human-readable labels for the raw codes above. Presentation code
+# must send both: the raw code (stable, filterable, evidence) and
+# the label (what a person reads). Never replace one with the other.
+SOURCE_LABELS = {
+    "wazuh": "Wazuh",
+    "suricata": "Suricata",
+    "sysmon": "Sysmon",
+    "zeek": "Zeek",
+    "linux": "Linux logs",
+    "synthetic": "Synthetic sample",
+    "manual": "Entered manually",
+    "correlation": "Correlation",
+    "detection": "Detection rule",
+    "threat_intel": "Threat intelligence",
+}
+SEVERITY_LABELS = {
+    "info": "Info", "low": "Low", "medium": "Medium",
+    "high": "High", "critical": "Critical",
+}
+ROLE_LABELS = {
+    "attacker": "Attacker system",
+    "victim": "Victim system",
+    "monitor": "Monitor system",
+    "blue_team": "Blue-team system",
+}
+KIND_LABELS = {
+    "endpoint_event": "Endpoint event",
+    "network_event": "Network event",
+    "security_alert": "Security alert",
+    "asset": "Asset",
+    "monitoring_health": "Monitoring health",
+    "exercise": "Exercise",
+    "incident": "Incident",
+}
+STATUS_LABELS = {
+    "open": "Open",
+    "acknowledged": "Acknowledged",
+    "closed": "Closed",
+    "investigating": "Investigating",
+    "resolved": "Resolved",
+    "healthy": "Healthy",
+    "degraded": "Degraded",
+    "down": "Down",
+    "unknown": "Unknown",
+    "planned": "Planned",
+    "running": "Running",
+    "completed": "Completed",
+    "stopped": "Stopped",
+    "recorded": "Recorded",
+    "registered": "Registered",
+    "active": "Active",
+    "expired": "Expired",
+    "disconnected": "Disconnected",
+    "never_connected": "Never connected",
+    "pending": "Pending",
+    "unavailable": "Unavailable",
+    "stale": "Stale",
+    "error": "Error",
+    "ok": "OK",
+    "verified": "Verified",
+    "mismatch": "Mismatch",
+    "missing": "Missing",
+}
+CATEGORY_LABELS = {
+    "authentication_failure": "Authentication failure",
+    "authentication_success": "Authentication success",
+    "sudo_command": "Sudo command",
+    "sudo_session": "Sudo session",
+    "process_creation": "Process creation",
+    "network_connection": "Network connection",
+    "dns_query": "DNS query",
+    "security_alert": "Security alert",
+    "endpoint_event": "Endpoint event",
+    "network_event": "Network event",
+    "auth-failures": "Repeated authentication failures",
+    "network-endpoint": "Network and endpoint activity",
+    "escalation": "Escalation",
+}
+
+
+def humanize_code(value: Any) -> str:
+    """Readable label for a raw code, preserving acronyms/IDs.
+
+    ``authentication_failure`` -> ``Authentication failure``;
+    ``T1110`` and ``DET-AUTH-001`` are left as they are because
+    rewriting an identifier would destroy evidence.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return "Not recorded"
+    text = value.strip()
+    if text in CATEGORY_LABELS:
+        return CATEGORY_LABELS[text]
+    if text in SOURCE_LABELS:
+        return SOURCE_LABELS[text]
+    if text in STATUS_LABELS:
+        return STATUS_LABELS[text]
+    if text in SEVERITY_LABELS:
+        return SEVERITY_LABELS[text]
+    if text in ROLE_LABELS:
+        return ROLE_LABELS[text]
+    if text in KIND_LABELS:
+        return KIND_LABELS[text]
+    if any(char.isdigit() for char in text) and "_" not in text:
+        return text
+    words = text.replace("-", " ").replace("_", " ").split()
+    if not words:
+        return "Not recorded"
+    label = " ".join(words)
+    return label[0].upper() + label[1:]
+
+
+def source_label(source: Any) -> str:
+    return SOURCE_LABELS.get(source, humanize_code(source)) \
+        if isinstance(source, str) and source.strip() else "Not recorded"
+
+
+def status_label(status: Any) -> str:
+    return STATUS_LABELS.get(status, humanize_code(status)) \
+        if isinstance(status, str) and status.strip() else "Not recorded"
+
+
+def severity_label(severity: Any) -> str:
+    return SEVERITY_LABELS.get(severity, humanize_code(severity)) \
+        if isinstance(severity, str) and severity.strip() else "Not recorded"
+
+
+def record_category(record: dict) -> str | None:
+    """Raw category code for a record, from explicit then legacy fields."""
+    for field in ("category", "event_type"):
+        value = record.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    source_event_id = str(record.get("source_event_id") or "")
+    if source_event_id.startswith("correlation-"):
+        return source_event_id.removeprefix("correlation-")
+    if source_event_id.startswith("suricata-"):
+        return source_event_id.removeprefix("suricata-")
+    if source_event_id.startswith("zeek-"):
+        return source_event_id.removeprefix("zeek-")
+    kind = record.get("kind")
+    return kind if isinstance(kind, str) and kind else None
+
+
+def record_system(record: dict) -> str | None:
+    """Raw system/role code(s) a record is about, or None if unknown."""
+    role = record.get("role")
+    if isinstance(role, str) and role.strip():
+        return role.strip()
+    source_role = record.get("source_role")
+    destination_role = record.get("destination_role")
+    if source_role and destination_role:
+        return f"{source_role} -> {destination_role}"
+    for value in (source_role, destination_role):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def record_presentation(record: dict) -> dict:
+    """Display fields for one record; raw codes are kept alongside.
+
+    ``status`` is ``recorded`` for plain events (they have no
+    workflow status) rather than blank, so a timeline never shows
+    an unexplained empty status. ``evidence_event_ids`` is the
+    alert's evidence, or the event's own ID for a plain event.
+    """
+    category = record_category(record)
+    system = record_system(record)
+    status = record.get("status")
+    if not (isinstance(status, str) and status.strip()):
+        status = "recorded" if record.get("kind") in (
+            "endpoint_event", "network_event") else None
+    evidence = record.get("evidence_event_ids")
+    if not isinstance(evidence, list):
+        own = record.get("event_id") or record.get("alert_id")
+        evidence = [own] if own else []
+    return {
+        "category": category,
+        "category_label": (
+            record.get("category_label")
+            if isinstance(record.get("category_label"), str)
+            and record["category_label"].strip()
+            else humanize_code(category)
+        ),
+        "source": record.get("source"),
+        "source_label": source_label(record.get("source")),
+        "source_event_id": record.get("source_event_id"),
+        "raw_event_id": record.get("raw_event_id"),
+        "status": status,
+        "status_label": status_label(status),
+        "severity": record.get("severity"),
+        "severity_label": severity_label(record.get("severity")),
+        "system": system,
+        "system_label": (
+            " -> ".join(ROLE_LABELS.get(part.strip(), humanize_code(part))
+                        for part in system.split("->"))
+            if system else "Not recorded"
+        ),
+        "kind_label": KIND_LABELS.get(
+            record.get("kind"), humanize_code(record.get("kind"))),
+        "evidence_event_ids": list(evidence),
+        "evidence_count": len(evidence),
+        "evidence_status": "linked" if evidence else "missing",
+        "fingerprint": record.get("fingerprint"),
+        "synthetic": record.get("synthetic") is True,
+    }
+
 # Log text is untrusted and can be huge; cap stored text so one bad
 # record cannot bloat local storage or a report.
 MAX_TEXT_LENGTH = 2000
@@ -111,7 +322,8 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
 # offline import pipeline (soc.ingest): which tool produced the
 # record, that tool's own ID when it has one, and a SHA-256
 # fingerprint of the original log entry used for duplicate detection.
-_PROVENANCE = ("source", "source_event_id", "fingerprint")
+_PROVENANCE = ("source", "source_event_id", "fingerprint",
+               "category", "category_label", "raw_event_id")
 _OPTIONAL: dict[str, tuple[str, ...]] = {
     "endpoint_event": ("user", "process_name", "synthetic", *_PROVENANCE),
     "network_event": ("destination_port", "synthetic", *_PROVENANCE),
@@ -119,7 +331,8 @@ _OPTIONAL: dict[str, tuple[str, ...]] = {
     "asset": ("synthetic",),
     "monitoring_health": ("synthetic",),
     "exercise": ("started_at", "ended_at", "synthetic"),
-    "incident": ("assigned_to", "resolution", "synthetic"),
+    "incident": ("assigned_to", "resolution", "synthetic",
+                 "created_at", "updated_at", *_PROVENANCE),
 }
 _ALLOWED = {
     kind: {"kind", *_REQUIRED[kind], *_OPTIONAL[kind]} for kind in RECORD_KINDS
@@ -176,7 +389,8 @@ def validate_record(record: Any) -> list[str]:
             if not isinstance(record[field], str) or not record[field].strip():
                 errors.append(f"{field}: must be non-empty text")
 
-    for field in ("user", "process_name", "assigned_to", "resolution"):
+    for field in ("user", "process_name", "assigned_to", "resolution",
+                  "category", "category_label", "raw_event_id"):
         if field in record and not isinstance(record[field], str):
             errors.append(f"{field}: must be text")
     if "synthetic" in record and type(record["synthetic"]) is not bool:
@@ -211,10 +425,11 @@ def validate_record(record: Any) -> list[str]:
                 f"{field}: ID is too long (over {MAX_ID_LENGTH} characters)"
             )
 
-    for field in ("timestamp", "started_at", "ended_at"):
+    for field in ("timestamp", "started_at", "ended_at",
+                  "created_at", "updated_at"):
         if field in record and isinstance(record[field], str) and record[field].strip():
             _check_timestamp(record[field], field, errors)
-    for field in ("started_at", "ended_at"):
+    for field in ("started_at", "ended_at", "created_at", "updated_at"):
         if field in record and (not isinstance(record[field], str) or not record[field].strip()):
             errors.append(f"{field}: must be non-empty timestamp text")
     if "severity" in record and record["severity"] not in SEVERITIES:
@@ -279,6 +494,10 @@ class InMemoryMonitorAdapter:
     def records(
         self, *, kind: str | None = None, exercise_id: str | None = None
     ) -> list[dict]:
+        if kind is not None and kind not in RECORD_KINDS:
+            raise ValueError(
+                f"kind must be one of {', '.join(RECORD_KINDS)} (got {kind!r})"
+            )
         result = self._records
         if kind is not None:
             result = [r for r in result if r["kind"] == kind]
@@ -289,7 +508,13 @@ class InMemoryMonitorAdapter:
     def health(self) -> dict:
         latest: dict[str, dict] = {}
         for record in self._records:
-            if record["kind"] == "monitoring_health":
+            if record["kind"] != "monitoring_health":
+                continue
+            current = latest.get(record["component"])
+            # Latest by event time, not insertion order: an older
+            # health record imported late must not overwrite a newer
+            # one and resurrect a stale "healthy".
+            if current is None or record["timestamp"] >= current["timestamp"]:
                 latest[record["component"]] = deepcopy(record)
         return latest
 

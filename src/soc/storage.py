@@ -46,7 +46,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .monitoring import SEVERITIES, validate_record
+from .monitoring import (KIND_LABELS, SEVERITIES, SEVERITY_LABELS,
+                         SOURCES, STATUS_LABELS, source_label,
+                         validate_record)
 
 _EVENT_KINDS = ("endpoint_event", "network_event", "security_alert")
 _SEVERITY_RANK = {name: rank for rank, name in enumerate(SEVERITIES)}
@@ -216,6 +218,49 @@ class EventStore:
                     json.dumps(record, sort_keys=True),
                 )
             )
+        # An ID already stored with *different* content is not a
+        # duplicate: silently ignoring it would lose the new record
+        # while reporting success. Detect that (and the same clash
+        # inside one batch) and reject it with a reason; identical
+        # fingerprints remain plain duplicates.
+        seen: dict[str, str] = {}
+        unique_rows = []
+        for row in rows:
+            prior = seen.get(row[0])
+            if prior is not None and prior != row[1]:
+                rejected.append(
+                    f"event ID {row[0]!r} appears twice in this batch "
+                    "with different content; refusing the second copy"
+                )
+                continue
+            seen[row[0]] = row[1]
+            unique_rows.append(row)
+        rows = unique_rows
+        if rows:
+            existing: dict[str, str] = {}
+            ids = [row[0] for row in rows]
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ", ".join("?" for _ in chunk)
+                for found in self._db.execute(
+                    f"SELECT event_id, fingerprint FROM events "
+                    f"WHERE event_id IN ({marks})", chunk
+                ):
+                    existing[found["event_id"]] = found["fingerprint"]
+            kept = []
+            for row in rows:
+                stored_fingerprint = existing.get(row[0])
+                if (stored_fingerprint is not None
+                        and stored_fingerprint != row[1]):
+                    rejected.append(
+                        f"event ID {row[0]!r} is already stored with "
+                        "different content; the new record was not "
+                        "stored (identical re-imports count as "
+                        "duplicates, changed content does not)"
+                    )
+                    continue
+                kept.append(row)
+            rows = kept
         # One transaction, one executemany: row-by-row inserts were
         # several times slower in benchmarks/benchmark_pipeline.py.
         with self._db:
@@ -269,6 +314,26 @@ class EventStore:
             raise ValueError(f"limit must be a whole number from 1 to {MAX_LIMIT}")
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("offset must be a whole number, 0 or more")
+        if source is not None and source not in SOURCES:
+            raise ValueError(
+                f"source must be one of {', '.join(SOURCES)} (got {source!r})"
+            )
+        for field, value in (("since", since), ("until", until)):
+            if value is not None:
+                try:
+                    parsed = datetime.fromisoformat(
+                        str(value).replace("Z", "+00:00"))
+                except ValueError:
+                    raise ValueError(
+                        f"{field} must be an ISO 8601 timestamp "
+                        f"(got {value!r})"
+                    ) from None
+                if parsed.tzinfo is None:
+                    raise ValueError(
+                        f"{field} must include a time zone offset"
+                    )
+        if text is not None and not isinstance(text, str):
+            raise ValueError("text must be text")
         clauses: list[str] = []
         params: list[Any] = []
         if kind is not None:
@@ -328,12 +393,22 @@ class EventStore:
         incident_rows = self._db.execute(
             "SELECT status AS name, COUNT(*) AS n FROM incidents GROUP BY status"
         ).fetchall()
+        by_kind, by_severity, by_source = (
+            counts("kind"), counts("severity"), counts("source"))
+        incidents = {row["name"]: row["n"] for row in incident_rows}
         return {
             "total_events": total,
-            "by_kind": counts("kind"),
-            "by_severity": counts("severity"),
-            "by_source": counts("source"),
-            "incidents_by_status": {row["name"]: row["n"] for row in incident_rows},
+            "by_kind": by_kind,
+            "by_severity": by_severity,
+            "by_source": by_source,
+            "incidents_by_status": incidents,
+            # Raw codes above stay filterable; labels are for people.
+            "kind_labels": {k: KIND_LABELS.get(k, k) for k in by_kind},
+            "severity_labels": {
+                k: SEVERITY_LABELS.get(k, k) for k in by_severity},
+            "source_labels": {k: source_label(k) for k in by_source},
+            "incident_status_labels": {
+                k: STATUS_LABELS.get(k, k) for k in incidents},
         }
 
     # -- incremental pipeline helpers ------------------------------
@@ -589,10 +664,20 @@ class EventStore:
         synthetic: bool = False,
     ) -> dict:
         """Open an incident for a stored alert (or event) ID."""
-        if self.get_event(alert_id) is None:
+        alert = self.get_event(alert_id)
+        if alert is None:
             raise ValueError(
                 f"alert {alert_id!r} is not in the store; import its "
                 "log first, then open the incident"
+            )
+        if (alert.get("exercise_id") != exercise_id
+                or alert.get("instance_id") != instance_id):
+            raise ValueError(
+                f"alert {alert_id!r} belongs to instance "
+                f"{alert.get('instance_id')!r} exercise "
+                f"{alert.get('exercise_id')!r}, not instance "
+                f"{instance_id!r} exercise {exercise_id!r}; an "
+                "incident must be opened in the alert's own scope"
             )
         record = {
             "kind": "incident",

@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .monitoring import humanize_code, record_presentation, status_label
+
 _SEVERITY_RANK = {
     name: rank
     for rank, name in enumerate(("info", "low", "medium", "high", "critical"))
@@ -119,12 +121,18 @@ def _custody_check(platform: Any, evidence_id: str) -> dict:
     between this item's IDs are normal and are not reported; what
     matters is order, a registration first step, and named actors.
     """
+    custody_error = None
     try:
         entries = platform.evidence_custody(evidence_id)
-    except ValueError:
+    except Exception as exc:
+        # Unknown custody is not empty custody.
         entries = []
+        custody_error = str(exc)
     problems: list[str] = []
-    chronological = True
+    chronological = custody_error is None
+    if custody_error:
+        problems.append(
+            f"custody chain could not be read: {custody_error}")
     previous_time: datetime | None = None
     previous_id: Any = None
     for entry in entries:
@@ -154,7 +162,7 @@ def _custody_check(platform: Any, evidence_id: str) -> dict:
             )
     if entries and entries[0].get("action") != "registered":
         problems.append("first custody entry is not the registration step")
-    if not entries:
+    if not entries and not custody_error:
         problems.append("no custody entries recorded")
     return {
         "entries": entries,
@@ -190,6 +198,7 @@ def verify_evidence_integrity(
         return {
             "evidence_id": evidence_id,
             "status": "missing",
+            "status_label": "Missing",
             "detail": f"evidence {evidence_id!r} is not registered",
             "expected_sha256": None,
             "actual_sha256": None,
@@ -204,6 +213,13 @@ def verify_evidence_integrity(
             },
         }
     expected = (record.get("sha256") or "").lower()
+    hash_problem = None
+    if len(expected) != 64 or any(
+            char not in "0123456789abcdef" for char in expected):
+        hash_problem = (
+            "the registered SHA-256 is missing or invalid, so "
+            "integrity cannot be verified"
+        )
     actual: str | None = None
     size: int | None = None
     detail = ""
@@ -236,9 +252,15 @@ def verify_evidence_integrity(
     else:
         status = "missing"
         detail = "no file or content was provided to check"
+    if hash_problem and status != "missing":
+        status = "missing"
+        detail = hash_problem
+    elif hash_problem:
+        detail = f"{detail}; {hash_problem}"
     return {
         "evidence_id": evidence_id,
         "status": status,
+        "status_label": status_label(status),
         "detail": detail,
         "name": record.get("name"),
         "expected_sha256": expected,
@@ -267,6 +289,59 @@ def _all_events(
         offset += len(batch)
 
 
+def _timeline_entry(**fields: Any) -> dict:
+    """One timeline entry with every display field present.
+
+    Raw codes (``severity``, ``source``, ``status``, ``category``,
+    ``system``) are preserved exactly; ``*_label`` fields are the
+    human-readable forms. Missing values are explicit: the raw
+    field is None and its label says "Not recorded", never blank.
+    """
+    entry = {
+        "timestamp": None,
+        "type": None,
+        "type_label": "Not recorded",
+        "kind": None,
+        "kind_label": "Not recorded",
+        "id": None,
+        "title": "",
+        "summary": "",
+        "severity": None,
+        "severity_label": "Not recorded",
+        "system": None,
+        "system_label": "Not recorded",
+        "category": None,
+        "category_label": "Not recorded",
+        "source": None,
+        "source_label": "Not recorded",
+        "source_event_id": None,
+        "raw_event_id": None,
+        "status": None,
+        "status_label": "Not recorded",
+        "evidence_event_ids": [],
+        "evidence_count": 0,
+        "evidence_status": "missing",
+        "fingerprint": None,
+        "synthetic": False,
+        "actor": None,
+        "exercise_id": None,
+        "instance_id": None,
+    }
+    entry.update(fields)
+    if not entry["summary"]:
+        entry["summary"] = entry["title"]
+    if not entry["title"]:
+        entry["title"] = entry["summary"]
+    entry["evidence_count"] = len(entry["evidence_event_ids"])
+    entry["evidence_status"] = (
+        "linked" if entry["evidence_event_ids"] else "missing"
+    )
+    entry["timestamp_status"] = (
+        "recorded" if _parse_time(entry["timestamp"]) else "missing"
+    )
+    return entry
+
+
 def build_timeline(
     store: Any,
     platform: Any = None,
@@ -276,12 +351,21 @@ def build_timeline(
 ) -> dict:
     """Merge events, alerts, incidents, evidence, custody and audit.
 
-    Returns ``{"entries": [...], "gaps": [...], "counts": {...}}``.
-    Entries are chronological; a ``gap`` entry is inserted wherever
-    consecutive entries are more than ``gap_minutes`` apart, and the
-    same gaps are listed separately. Audit entries carry no exercise
-    or instance, so when a filter is given only audit entries that
-    mention the filter, an incident or an evidence ID are included.
+    Returns ``{"entries": [...], "gaps": [...], "counts": {...},
+    "completeness": {...}}``. Every entry carries timestamp,
+    severity, system, category, source, status and evidence IDs
+    (raw code plus human-readable label; missing values are
+    labelled "Not recorded", never blank). Incidents inherit
+    severity/system/category/source from their linked alert when
+    it is in scope. Entries are chronological; a ``gap`` entry is
+    inserted wherever consecutive entries are more than
+    ``gap_minutes`` apart, and the same gaps are listed separately.
+    Audit entries carry no exercise or instance, so when a filter
+    is given only audit entries that mention the filter, an
+    incident or an evidence ID are included. When no platform is
+    supplied, evidence/custody/audit are absent and
+    ``completeness.platform_connected`` says so explicitly instead
+    of the timeline silently looking complete.
     """
     if (
         not isinstance(gap_minutes, (int, float))
@@ -290,86 +374,157 @@ def build_timeline(
     ):
         raise ValueError("gap_minutes must be a positive number")
     entries: list[dict] = []
+    events = _all_events(store, exercise_id, instance_id)
+    events_by_id = {
+        (event.get("alert_id") or event.get("event_id")): event
+        for event in events
+    }
 
-    for event in _all_events(store, exercise_id, instance_id):
+    for event in events:
         is_alert = event.get("kind") == "security_alert"
-        entries.append(
-            {
-                "timestamp": event.get("timestamp"),
-                "type": "alert" if is_alert else "event",
-                "kind": event.get("kind"),
-                "id": event.get("alert_id") or event.get("event_id"),
-                "title": event.get("title") or event.get("summary") or "",
-                "severity": event.get("severity"),
-                "status": event.get("status"),
-                "source": event.get("source"),
-                "exercise_id": event.get("exercise_id"),
-                "instance_id": event.get("instance_id"),
-            }
-        )
+        shown = record_presentation(event)
+        entries.append(_timeline_entry(
+            timestamp=event.get("timestamp"),
+            type="alert" if is_alert else "event",
+            type_label="Alert" if is_alert else "Event",
+            kind=event.get("kind"),
+            kind_label=shown["kind_label"],
+            id=event.get("alert_id") or event.get("event_id"),
+            title=event.get("title") or event.get("summary") or "",
+            summary=event.get("summary") or event.get("title") or "",
+            severity=shown["severity"],
+            severity_label=shown["severity_label"],
+            system=shown["system"],
+            system_label=shown["system_label"],
+            category=shown["category"],
+            category_label=shown["category_label"],
+            source=shown["source"],
+            source_label=shown["source_label"],
+            source_event_id=shown["source_event_id"],
+            raw_event_id=shown["raw_event_id"],
+            status=shown["status"],
+            status_label=shown["status_label"],
+            evidence_event_ids=shown["evidence_event_ids"],
+            fingerprint=shown["fingerprint"],
+            synthetic=shown["synthetic"],
+            exercise_id=event.get("exercise_id"),
+            instance_id=event.get("instance_id"),
+            # Raw evidence fields, preserved for inspection.
+            role=event.get("role"),
+            source_role=event.get("source_role"),
+            destination_role=event.get("destination_role"),
+            event_type=event.get("event_type"),
+            protocol=event.get("protocol"),
+            destination_port=event.get("destination_port"),
+            user=event.get("user"),
+            process_name=event.get("process_name"),
+        ))
 
     incidents = store.list_incidents(exercise_id=exercise_id)
     if instance_id:
         incidents = [i for i in incidents if i.get("instance_id") == instance_id]
     for incident in incidents:
-        entries.append(
-            {
-                "timestamp": incident.get("created_at"),
-                "type": "incident",
-                "kind": "incident",
-                "id": incident.get("incident_id"),
-                "title": incident.get("summary") or "",
-                "severity": None,
-                "status": incident.get("status"),
-                "source": None,
-                "exercise_id": incident.get("exercise_id"),
-                "instance_id": incident.get("instance_id"),
-            }
-        )
+        linked = events_by_id.get(incident.get("alert_id")) or {}
+        shown = record_presentation(linked) if linked else {}
+        evidence = [incident["alert_id"]] if incident.get("alert_id") else []
+        for event_id in shown.get("evidence_event_ids") or []:
+            if event_id not in evidence:
+                evidence.append(event_id)
+        entries.append(_timeline_entry(
+            timestamp=incident.get("created_at"),
+            type="incident",
+            type_label="Incident",
+            kind="incident",
+            kind_label="Incident",
+            id=incident.get("incident_id"),
+            title=incident.get("summary") or "",
+            severity=shown.get("severity"),
+            severity_label=shown.get("severity_label", "Not recorded"),
+            system=shown.get("system"),
+            system_label=shown.get("system_label", "Not recorded"),
+            category=shown.get("category") or "incident",
+            category_label=shown.get("category_label", "Incident"),
+            source=shown.get("source"),
+            source_label=shown.get("source_label", "Not recorded"),
+            source_event_id=shown.get("source_event_id"),
+            status=incident.get("status"),
+            status_label=status_label(incident.get("status")),
+            evidence_event_ids=evidence,
+            synthetic=incident.get("synthetic") is True,
+            actor=incident.get("assigned_to"),
+            exercise_id=incident.get("exercise_id"),
+            instance_id=incident.get("instance_id"),
+            alert_id=incident.get("alert_id"),
+            updated_at=incident.get("updated_at"),
+            resolution=incident.get("resolution"),
+        ))
 
     evidence_records: list[dict] = []
+    audit_total = 0
+    audit_included = 0
     if platform is not None:
         evidence_records = platform.list_evidence(
             instance_id=instance_id, exercise_id=exercise_id
         )
         for record in evidence_records:
-            entries.append(
-                {
-                    "timestamp": record.get("registered_at"),
-                    "type": "evidence",
-                    "kind": "evidence",
-                    "id": record.get("evidence_id"),
-                    "title": record.get("name") or "",
-                    "severity": None,
-                    "status": "registered",
-                    "source": record.get("registered_by"),
-                    "exercise_id": record.get("exercise_id") or None,
-                    "instance_id": record.get("instance_id"),
-                }
-            )
+            entries.append(_timeline_entry(
+                timestamp=record.get("registered_at"),
+                type="evidence",
+                type_label="Evidence",
+                kind="evidence",
+                kind_label="Evidence",
+                id=record.get("evidence_id"),
+                title=record.get("name") or "",
+                category="evidence",
+                category_label="Evidence registration",
+                source=record.get("registered_by"),
+                source_label=record.get("registered_by") or "Not recorded",
+                status="registered",
+                status_label="Registered",
+                evidence_event_ids=(
+                    [record["evidence_id"]]
+                    if record.get("evidence_id") else []
+                ),
+                actor=record.get("registered_by"),
+                exercise_id=record.get("exercise_id") or None,
+                instance_id=record.get("instance_id"),
+                sha256=record.get("sha256"),
+                size_bytes=record.get("size_bytes"),
+            ))
             for custody in platform.evidence_custody(record["evidence_id"]):
-                entries.append(
-                    {
-                        "timestamp": custody.get("timestamp"),
-                        "type": "custody",
-                        "kind": "custody",
-                        "id": record.get("evidence_id"),
-                        "title": (
-                            f"{custody.get('action')} by "
-                            f"{custody.get('actor')}: {custody.get('result')}"
-                        ),
-                        "severity": None,
-                        "status": custody.get("result"),
-                        "source": custody.get("actor"),
-                        "exercise_id": record.get("exercise_id") or None,
-                        "instance_id": record.get("instance_id"),
-                    }
-                )
+                entries.append(_timeline_entry(
+                    timestamp=custody.get("timestamp"),
+                    type="custody",
+                    type_label="Custody",
+                    kind="custody",
+                    kind_label="Chain of custody",
+                    id=record.get("evidence_id"),
+                    title=(
+                        f"{custody.get('action')} by "
+                        f"{custody.get('actor')}: {custody.get('result')}"
+                    ),
+                    category=custody.get("action"),
+                    category_label=humanize_code(custody.get("action")),
+                    source=custody.get("actor"),
+                    source_label=custody.get("actor") or "Not recorded",
+                    status=custody.get("result"),
+                    status_label=status_label(custody.get("result")),
+                    evidence_event_ids=(
+                        [record["evidence_id"]]
+                        if record.get("evidence_id") else []
+                    ),
+                    actor=custody.get("actor"),
+                    exercise_id=record.get("exercise_id") or None,
+                    instance_id=record.get("instance_id"),
+                    detail=custody.get("detail"),
+                ))
 
         known_ids = {i.get("incident_id") for i in incidents} | {
             r.get("evidence_id") for r in evidence_records
         }
-        for audit in platform.list_audit(limit=1000):
+        audit_rows = platform.list_audit(limit=1000)
+        audit_total = len(audit_rows)
+        for audit in audit_rows:
             if exercise_id or instance_id:
                 haystack = " ".join(
                     str(audit.get(field) or "")
@@ -380,23 +535,30 @@ def build_timeline(
                     known and known in haystack for known in known_ids
                 ):
                     continue
-            entries.append(
-                {
-                    "timestamp": audit.get("timestamp"),
-                    "type": "audit",
-                    "kind": "audit",
-                    "id": audit.get("id"),
-                    "title": (
-                        f"{audit.get('actor')} {audit.get('action')} "
-                        f"{audit.get('target')}: {audit.get('result')}"
-                    ).strip(),
-                    "severity": None,
-                    "status": audit.get("result"),
-                    "source": audit.get("actor"),
-                    "exercise_id": exercise_id,
-                    "instance_id": instance_id,
-                }
-            )
+            audit_included += 1
+            entries.append(_timeline_entry(
+                timestamp=audit.get("timestamp"),
+                type="audit",
+                type_label="Audit",
+                kind="audit",
+                kind_label="Audit record",
+                id=audit.get("id"),
+                title=(
+                    f"{audit.get('actor')} {audit.get('action')} "
+                    f"{audit.get('target')}: {audit.get('result')}"
+                ).strip(),
+                category=audit.get("action"),
+                category_label=humanize_code(audit.get("action")),
+                source=audit.get("actor"),
+                source_label=audit.get("actor") or "Not recorded",
+                status=audit.get("result"),
+                status_label=status_label(audit.get("result")),
+                actor=audit.get("actor"),
+                exercise_id=exercise_id,
+                instance_id=instance_id,
+                target=audit.get("target"),
+                detail=audit.get("detail"),
+            ))
 
     entries.sort(
         key=lambda entry: (
@@ -425,28 +587,53 @@ def build_timeline(
                         "minutes": round(minutes, 1),
                     }
                     gaps.append(gap)
-                    with_gaps.append(
-                        {
-                            "timestamp": previous.get("timestamp"),
-                            "type": "gap",
-                            "kind": "gap",
-                            "id": None,
-                            "title": (
-                                f"Gap of {gap['minutes']} minutes with no "
-                                "recorded activity"
-                            ),
-                            "severity": None,
-                            "status": None,
-                            "source": None,
-                            "exercise_id": exercise_id,
-                            "instance_id": instance_id,
-                            "gap": gap,
-                        }
-                    )
+                    with_gaps.append(_timeline_entry(
+                        timestamp=previous.get("timestamp"),
+                        type="gap",
+                        type_label="Gap",
+                        kind="gap",
+                        kind_label="Timeline gap",
+                        title=(
+                            f"Gap of {gap['minutes']} minutes with no "
+                            "recorded activity"
+                        ),
+                        category="timeline_gap",
+                        category_label="Timeline gap",
+                        status="unknown",
+                        status_label="Unknown",
+                        exercise_id=exercise_id,
+                        instance_id=instance_id,
+                        gap=gap,
+                    ))
         with_gaps.append(entry)
         previous = entry
 
     counts = Counter(entry["type"] for entry in entries)
+    completeness = {
+        "platform_connected": platform is not None,
+        "evidence_included": platform is not None,
+        "custody_included": platform is not None,
+        "audit_included": platform is not None,
+        "audit_rows_read": audit_total,
+        "audit_rows_included": audit_included,
+        # list_audit is capped at 1000 by the platform; hitting the
+        # cap may mean older audit rows are missing from here.
+        "audit_limit_reached": audit_total >= 1000,
+        "missing_timestamp": sum(
+            1 for entry in entries
+            if entry["timestamp_status"] == "missing"),
+        "missing_evidence": sum(
+            1 for entry in entries
+            if entry["evidence_status"] == "missing"
+            and entry["type"] in ("alert", "incident")),
+        "detail": (
+            "events, alerts and incidents from the event store; "
+            "evidence, custody and audit from the platform"
+            if platform is not None else
+            "platform not connected: evidence, custody and audit "
+            "records are NOT included in this timeline"
+        ),
+    }
     return {
         "entries": with_gaps,
         "gaps": gaps,
@@ -454,6 +641,7 @@ def build_timeline(
         "gap_minutes": gap_minutes,
         "instance_id": instance_id,
         "exercise_id": exercise_id,
+        "completeness": completeness,
     }
 
 
@@ -496,19 +684,36 @@ def investigation_report(
             event.get("timestamp") or "",
         ),
     )
-    findings = [
-        {
+    findings = []
+    for event in ranked:
+        if _SEVERITY_RANK.get(event.get("severity"), -1) < _SEVERITY_RANK["high"]:
+            continue
+        shown = record_presentation(event)
+        findings.append({
             "id": event.get("alert_id") or event.get("event_id"),
             "kind": event.get("kind"),
+            "kind_label": shown["kind_label"],
             "title": event.get("title") or event.get("summary") or "",
+            "summary": event.get("summary") or event.get("title") or "",
             "severity": event.get("severity"),
+            "severity_label": shown["severity_label"],
             "timestamp": event.get("timestamp"),
             "source": event.get("source"),
-        }
-        for event in ranked
-        if _SEVERITY_RANK.get(event.get("severity"), -1)
-        >= _SEVERITY_RANK["high"]
-    ][:20]
+            "source_label": shown["source_label"],
+            "source_event_id": shown["source_event_id"],
+            "category": shown["category"],
+            "category_label": shown["category_label"],
+            "system": shown["system"],
+            "system_label": shown["system_label"],
+            "status": shown["status"],
+            "status_label": shown["status_label"],
+            "evidence_event_ids": shown["evidence_event_ids"],
+            "evidence_count": shown["evidence_count"],
+            "fingerprint": shown["fingerprint"],
+            "synthetic": shown["synthetic"],
+        })
+        if len(findings) >= 20:
+            break
 
     return {
         "title": title.strip(),
@@ -526,6 +731,7 @@ def investigation_report(
             "high_or_critical": len(findings),
         },
         "timeline": timeline["entries"],
+        "timeline_completeness": timeline.get("completeness"),
         "gaps": timeline["gaps"],
         "evidence_integrity": integrity,
         "findings": findings,
@@ -566,20 +772,36 @@ def report_markdown(report: dict) -> str:
         f"- Timeline entries: {summary.get('timeline_entries', 0)} "
         f"({summary.get('timeline_gaps', 0)} gap(s) over 30 minutes)",
         f"- High or critical findings: {summary.get('high_or_critical', 0)}",
+        f"- Timeline completeness: "
+        f"{_cell((report.get('timeline_completeness') or {}).get('detail'))}",
         "",
         "## Findings (highest severity first)",
         "",
     ]
     if report.get("findings"):
         lines += [
-            "| Severity | Time | ID | Title |",
-            "| --- | --- | --- | --- |",
+            "| Severity | Time | System | Category | Source | Status | "
+            "Evidence | ID | Title |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for finding in report["findings"]:
             lines.append(
-                "| {severity} | {time} | {id} | {title} |".format(
-                    severity=_cell(finding.get("severity")),
+                "| {severity} | {time} | {system} | {category} | "
+                "{source} | {status} | {evidence} | {id} | {title} |".format(
+                    severity=_cell(finding.get("severity_label")
+                                   or finding.get("severity")),
                     time=_cell(finding.get("timestamp")),
+                    system=_cell(finding.get("system_label")
+                                 or finding.get("system")),
+                    category=_cell(finding.get("category_label")
+                                   or finding.get("category")),
+                    source=_cell(finding.get("source_label")
+                                 or finding.get("source")),
+                    status=_cell(finding.get("status_label")
+                                 or finding.get("status")),
+                    evidence=_cell(", ".join(
+                        finding.get("evidence_event_ids") or [])
+                        or "missing"),
                     id=_cell(finding.get("id")),
                     title=_cell(finding.get("title")),
                 )
@@ -588,12 +810,33 @@ def report_markdown(report: dict) -> str:
         lines.append("No high or critical findings.")
     lines += ["", "## Timeline", ""]
     if report.get("timeline"):
-        lines += ["| Time | Type | ID | Title |", "| --- | --- | --- | --- |"]
+        lines += [
+            "| Time | Type | Severity | System | Category | Source | "
+            "Status | Evidence | ID | Title |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
         for entry in report["timeline"]:
             lines.append(
-                "| {time} | {type} | {id} | {title} |".format(
+                "| {time} | {type} | {severity} | {system} | "
+                "{category} | {source} | {status} | {evidence} | "
+                "{id} | {title} |".format(
                     time=_cell(entry.get("timestamp")),
-                    type=_cell(entry.get("type")),
+                    type=_cell(entry.get("type_label")
+                               or entry.get("type")),
+                    severity=_cell(entry.get("severity_label")
+                                   or entry.get("severity")),
+                    system=_cell(entry.get("system_label")
+                                 or entry.get("system")),
+                    category=_cell(entry.get("category_label")
+                                   or entry.get("category")),
+                    source=_cell(entry.get("source_label")
+                                 or entry.get("source")),
+                    status=_cell(entry.get("status_label")
+                                 or entry.get("status")),
+                    evidence=_cell(", ".join(
+                        str(x) for x in
+                        entry.get("evidence_event_ids") or [])
+                        or "missing"),
                     id=_cell(entry.get("id")),
                     title=_cell(entry.get("title")),
                 )

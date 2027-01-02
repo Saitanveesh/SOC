@@ -78,5 +78,28 @@ class TlsConfigTests(unittest.TestCase):
         self.assertTrue(any("require_tls" in e for e in errors))
 
 
+
+class TlsKeyPermissionTests(unittest.TestCase):
+    @unittest.skipUnless(__import__("os").name == "posix", "POSIX modes")
+    def test_group_readable_private_key_is_an_error(self):
+        import os
+        import stat
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = Path(tmp) / "console.crt"
+            key = Path(tmp) / "console.key"
+            cert.write_text("not a cert")
+            key.write_text("not a key")
+            os.chmod(key, 0o644)
+            settings = {"cert_path": str(cert), "key_path": str(key),
+                        "ca_path": "", "require_tls": False}
+            errors = tls_errors(settings, host="127.0.0.1",
+                                laboratory=False)
+            self.assertTrue(any("chmod 600" in e for e in errors), errors)
+            os.chmod(key, 0o600)
+            errors = tls_errors(settings, host="127.0.0.1",
+                                laboratory=False)
+            self.assertFalse(any("chmod 600" in e for e in errors), errors)
+
 if __name__ == "__main__":
     unittest.main()
