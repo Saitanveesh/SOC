@@ -756,5 +756,44 @@ class OfflineInstallTests(unittest.TestCase):
         )
 
 
+
+class DoctorAndOfflineFailClosedTests(unittest.TestCase):
+    def test_env_laboratory_forces_gates_and_fails_mismatch(self):
+        # SOC_MODE=laboratory with a development config must not
+        # skip isolation/config gates or pass with a stored secret.
+        result = doctor.run_doctor(
+            config={"mode": "development",
+                    "security": {"password": "stored-secret"}},
+            environ={"SOC_MODE": "laboratory"},
+            check_port_available=False)
+        statuses = {c["name"]: c["status"] for c in result["checks"]}
+        self.assertFalse(result["ok"])
+        self.assertEqual(statuses["mode"], "fail")
+        self.assertEqual(statuses["config-slots"], "fail")
+        self.assertEqual(statuses["isolation-attestation"], "fail")
+        self.assertEqual(statuses["database"], "fail")
+
+    def test_doctor_db_path_with_uri_characters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "a?mode=rwc.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE t (a INTEGER)")
+            conn.commit(); conn.close()
+            facts = doctor._db_rows(db)
+            self.assertTrue(facts["integrity_ok"])
+
+    def test_config_duplicate_keys_and_deep_nesting_refused(self):
+        from soc.config import ConfigError, load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            dup = Path(tmp) / "dup.json"
+            dup.write_text('{"instance_id": "PTI-01", '
+                           '"instance_id": "PTI-02"}')
+            with self.assertRaises(ConfigError):
+                load_config(dup)
+            deep = Path(tmp) / "deep.json"
+            deep.write_text('{"a":' * 200 + '1' + '}' * 200)
+            with self.assertRaises(ConfigError):
+                load_config(deep)
+
 if __name__ == "__main__":
     unittest.main()

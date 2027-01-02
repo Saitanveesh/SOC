@@ -1007,7 +1007,7 @@ class AutonomousValidation:
                     f"only an admin may {decision} a validation "
                     f"request (role {role!r} refused)"
                 )
-            if actor == record["requested_by"]:
+            if actor.strip().casefold() == str(record["requested_by"]).strip().casefold():
                 raise ValueError(
                     "the requester cannot approve or reject their "
                     "own request; a different admin must decide"
@@ -1166,7 +1166,7 @@ class AutonomousValidation:
     def stop_all(
         self, actor: str, actor_role: str, *, now: Any = None
     ) -> dict:
-        """Emergency stop of every active run (admin/faculty)."""
+        """Emergency stop active runs and startable requests."""
         name = _text(actor, "actor")
         role = str(actor_role or "").strip().lower()
         if role not in ("admin", "faculty"):
@@ -1180,6 +1180,13 @@ class AutonomousValidation:
                 "WHERE status IN (?, ?, ?, ?)",
                 ACTIVE_RUN_STATUSES,
             ).fetchall()
+            startable = self._db.execute(
+                "SELECT id AS request_id FROM autonomous_requests "
+                "WHERE status IN ('pending_approval', 'approved')"
+            ).fetchall()
+            seen = {row["request_id"] for row in rows}
+            rows = list(rows) + [r for r in startable
+                                 if r["request_id"] not in seen]
         stopped = [
             self.stop(row["request_id"], name, role, now=now)["id"]
             for row in rows
@@ -1192,7 +1199,7 @@ class AutonomousValidation:
             "stopped_request_ids": stopped,
             "stopped_by": name,
             "note": "active runs stop between tests/steps; "
-                    "future requests still need their own approval",
+                    "pending and approved requests are also stopped; new requests need their own approval",
         }
 
     def _recovery_for(self, record: dict) -> list[str]:
@@ -1258,7 +1265,10 @@ class AutonomousValidation:
             problems_fn = getattr(isolation, "problems", None)
             if callable(problems_fn):
                 problems = [str(p) for p in problems_fn()]
-        if isinstance(checks, dict) and checks:
+        if True:
+            if not isinstance(checks, dict) or not checks:
+                problems.append("isolation checks are missing")
+                checks = {}
             for check in REQUIRED_ISOLATION_CHECKS:
                 if checks.get(check) is not True:
                     problems.append(
@@ -1742,6 +1752,10 @@ class AutonomousValidation:
                     "approval scope mismatch: the request no "
                     "longer matches the exact scope that was "
                     "approved; refused"
+                )
+            if moment < _parse_time(record["window_start"], "window_start"):
+                raise ValueError(
+                    "the approved window has not started yet; refused"
                 )
             if moment > _parse_time(record["window_end"], "window_end"):
                 raise ValueError(

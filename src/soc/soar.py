@@ -34,8 +34,10 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from copy import deepcopy
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -486,6 +488,14 @@ def builtin_playbooks() -> list[dict]:
 # ----------------------------------------------------------------------
 
 
+def _locked(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class SoarEngine:
     """Playbook catalogue and guided manual response runs.
 
@@ -497,7 +507,10 @@ class SoarEngine:
         self.path = Path(db_path)
         if self.path.parent != Path("") and not self.path.parent.exists():
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path)
+        self._lock = threading.RLock()
+        # ThreadingHTTPServer serves requests on worker threads; the
+        # connection must be usable across threads, serialised by _lock.
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
         # Migrate databases created before playbook snapshots.
@@ -512,6 +525,7 @@ class SoarEngine:
         if seed_builtins:
             self.seed_builtin_playbooks()
 
+    @_locked
     def close(self) -> None:
         self._db.close()
 
@@ -523,6 +537,7 @@ class SoarEngine:
 
     # -- playbooks --------------------------------------------------
 
+    @_locked
     def seed_builtin_playbooks(self) -> list[dict]:
         """Insert the builtin catalogue if missing; return it.
 
@@ -546,6 +561,7 @@ class SoarEngine:
                 )
         return self.list_playbooks()
 
+    @_locked
     def list_playbooks(self) -> list[dict]:
         rows = self._db.execute(
             "SELECT definition_json FROM soar_playbooks "
@@ -553,6 +569,7 @@ class SoarEngine:
         ).fetchall()
         return [json.loads(row["definition_json"]) for row in rows]
 
+    @_locked
     def get_playbook(self, playbook_id: str) -> dict | None:
         row = self._db.execute(
             "SELECT definition_json FROM soar_playbooks "
@@ -561,6 +578,7 @@ class SoarEngine:
         ).fetchone()
         return json.loads(row["definition_json"]) if row else None
 
+    @_locked
     def add_playbook(self, data: dict, *, replace: bool = False) -> dict:
         """Validate and store a playbook. Builtins cannot be replaced."""
         playbook = normalize_playbook(data)
@@ -595,6 +613,7 @@ class SoarEngine:
             )
         return self.get_playbook(playbook["playbook_id"])
 
+    @_locked
     def matching_playbooks(
         self,
         *,
@@ -716,12 +735,14 @@ class SoarEngine:
             "updated_at": row["updated_at"],
         }
 
+    @_locked
     def get_run(self, run_id: str) -> dict | None:
         row = self._db.execute(
             "SELECT * FROM soar_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
         return self._run_record(row) if row else None
 
+    @_locked
     def list_runs(
         self,
         *,
@@ -755,6 +776,7 @@ class SoarEngine:
         ).fetchall()
         return [self._run_record(row) for row in rows]
 
+    @_locked
     def start_run(
         self,
         playbook_id: str,
@@ -854,6 +876,7 @@ class SoarEngine:
             raise ValueError(f"run {run_id!r} does not exist")
         return run
 
+    @_locked
     def advance_step(
         self,
         run_id: str,
@@ -919,6 +942,7 @@ class SoarEngine:
         index = run["current_step_index"]
         state = run["step_states"][index]
         state["status"] = "completed"
+        state.pop("pending_approval", None)
         state["completed_by"] = actor
         state["approved_by"] = approver
         state["note"] = note
@@ -994,6 +1018,7 @@ class SoarEngine:
     # Short alias for callers that prefer it.
     advance = advance_step
 
+    @_locked
     def approve_step(self, run_id: str, *, approver: str,
                      approver_role: str = "") -> dict:
         """Record approval for the current step (phase one).
@@ -1020,6 +1045,10 @@ class SoarEngine:
                 "approver_role must be one of "
                 + ", ".join(APPROVER_ROLES))
         state = run["step_states"][run["current_step_index"]]
+        if state.get("pending_approval"):
+            raise ValueError(
+                "this step already has a recorded approval; it "
+                "cannot be silently replaced")
         state["pending_approval"] = {
             "approved_by": approver,
             "approved_by_role": role,
@@ -1080,6 +1109,7 @@ class SoarEngine:
         result["audit_entries"] = [result["audit_entry"]]
         return result
 
+    @_locked
     def cancel_run(self, run_id: str, *, actor: str, note: str) -> dict:
         """Cancel a run; recovery steps are surfaced for a human."""
         return self._end_run(
@@ -1087,6 +1117,7 @@ class SoarEngine:
             status="cancelled", action="run_cancelled",
         )
 
+    @_locked
     def fail_run(self, run_id: str, *, actor: str, note: str) -> dict:
         """Mark a run failed; recovery steps are surfaced for a human."""
         return self._end_run(

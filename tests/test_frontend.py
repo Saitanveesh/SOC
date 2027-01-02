@@ -78,7 +78,7 @@ class FrontendFilesTest(unittest.TestCase):
     def test_login_view_and_demo_banner(self):
         self.assertIn('id="login-form"', self.html)
         self.assertIn('id="demo-banner"', self.html)
-        self.assertIn("Demo data", self.html)
+        self.assertIn("Training mode", self.html)
         self.assertIn("synthetic", self.html.lower())
         self.assertIn("demo_data", self.js)
 
@@ -332,3 +332,37 @@ class TwinWorkspaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PresentationLayerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+
+    def test_human_readable_mapping(self):
+        for text in ("Training document modified",
+                     "Network connection recorded",
+                     "Failed login attempt", "Windows Workstation",
+                     "Monitoring Server", "Registered — not yet connected",
+                     "Last update overdue", "Unconfirmed",
+                     "function displayName(", "function displayText(",
+                     "function fmtTime("):
+            self.assertIn(text, self.js, text)
+
+    def test_twin_node_minimal_no_iso(self):
+        self.assertIn("function twinNodeWidth(", self.js)
+        self.assertIn('data-twin-zoom="fit"', self.js)
+        self.assertIn('id="twin-fullscreen"', self.js)
+        # Node body must not interpolate the raw ISO timestamp.
+        node = self.js.split("const name = displayName", 1)[1][:1600]
+        self.assertNotIn('esc(prov + (n.last_seen', node)
+        self.assertIn("truncateText(name, 28)", self.js)
+
+    def test_timeline_investigation_table(self):
+        self.assertIn('id: "twin-timeline-table"', self.js)
+        for col in ('"timestamp"', '"title"', '"severity"', '"system"',
+                    '"category"', '"source"', '"status"'):
+            self.assertIn(col, self.js, col)
+
+    def test_no_raw_json_validation_summary(self):
+        self.assertNotIn("gaps_by_severity: JSON.stringify", self.js)

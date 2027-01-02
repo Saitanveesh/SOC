@@ -29,6 +29,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 IOC_TYPES = ("ip", "domain", "url", "sha256", "md5", "email")
+_TYPE_LABELS = {
+    "ip": "IP address", "domain": "Domain", "url": "URL",
+    "sha256": "SHA-256 hash", "md5": "MD5 hash", "email": "Email address",
+}
+_STATUS_LABELS = {"active": "Active", "expired": "Expired"}
 _FIELDS = {
     "ioc_id",
     "type",
@@ -44,6 +49,8 @@ _FIELDS = {
     "updated_at",
     "expired",
     "active",
+    "type_label",
+    "status_label",
 }
 _DOMAIN = re.compile(
     r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
@@ -156,22 +163,37 @@ def normalize_ioc_value(ioc_type: str, value: Any) -> str:
             raise ValueError(
                 "url value must start with http:// or https:// and name a host"
             )
+        if parsed.username or parsed.password:
+            # Never silently strip credentials from an indicator:
+            # that would store a different URL than the one supplied
+            # (and credentials do not belong in threat intel).
+            raise ValueError(
+                "url value must not contain a username or password"
+            )
         host = parsed.hostname.lower()
+        is_ip = True
         try:
             ipaddress.ip_address(host)
         except ValueError:
+            is_ip = False
             if not _valid_domain(host):
                 raise ValueError(
                     f"url host {host!r} is not a valid domain or IP address"
                 ) from None
-        # Rebuild with a lower-case scheme and host; path/query keep
-        # their case because they can be case-sensitive.
-        netloc = host
-        if parsed.port:
-            netloc = f"{host}:{parsed.port}"
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError("url value has an invalid port") from None
+        # Rebuild with a lower-case scheme and host; path/query/
+        # fragment keep their case because they can be case-sensitive.
+        netloc = f"[{host}]" if is_ip and ":" in host else host
+        if port:
+            netloc = f"{netloc}:{port}"
         rebuilt = f"{parsed.scheme.lower()}://{netloc}{parsed.path or ''}"
         if parsed.query:
             rebuilt += f"?{parsed.query}"
+        if parsed.fragment:
+            rebuilt += f"#{parsed.fragment}"
         return rebuilt
     if ioc_type == "sha256":
         lowered = text.lower()
@@ -226,6 +248,19 @@ def validate_ioc(record: Any) -> list[str]:
                 _parse_time(record[field], field)
             except ValueError as exc:
                 errors.append(str(exc))
+    status = record.get("status")
+    if status is not None and status not in ("active", "expired"):
+        errors.append("status: must be 'active' or 'expired'")
+    try:
+        first = _parse_time(record.get("first_seen"), "first_seen")
+        last = _parse_time(record.get("last_seen"), "last_seen")
+        expires = _parse_time(record.get("expires_at"), "expires_at")
+    except ValueError:
+        first = last = expires = None
+    if first is not None and last is not None and last < first:
+        errors.append("last_seen: must not be earlier than first_seen")
+    if first is not None and expires is not None and expires < first:
+        errors.append("expires_at: must not be earlier than first_seen")
     tags = record.get("tags", [])
     if isinstance(tags, str):
         tags = [part for part in re.split(r"[;|]", tags) if part.strip()]
@@ -352,6 +387,10 @@ class ThreatIntel:
             "expires_at": row["expires_at"],
             "tags": json.loads(row["tags_json"]),
             "status": "expired" if expired else row["status"],
+            "status_label": _STATUS_LABELS.get(
+                "expired" if expired else row["status"],
+                "expired" if expired else row["status"]),
+            "type_label": _TYPE_LABELS.get(row["type"], row["type"]),
             "expired": expired,
             "active": not expired and row["status"] == "active",
             "created_at": row["created_at"],
@@ -389,7 +428,7 @@ class ThreatIntel:
                         "value, source, confidence, first_seen, "
                         "last_seen, expires_at, tags_json, status, "
                         "created_at, updated_at) VALUES "
-                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                        "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             ioc_id,
                             ioc_type,
@@ -400,6 +439,7 @@ class ThreatIntel:
                             _time_text(data.get("last_seen"), "last_seen"),
                             _time_text(data.get("expires_at"), "expires_at"),
                             json.dumps(_clean_tags(data.get("tags"))),
+                            data.get("status") or "active",
                             now_text,
                             now_text,
                         ),
@@ -408,11 +448,15 @@ class ThreatIntel:
             else:
                 with self._db:
                     self._db.execute(
+                        # A refresh reactivates the indicator: an
+                        # omitted expiry clears the old one instead
+                        # of leaving status='active' on a record that
+                        # still computes as expired.
                         "UPDATE threat_intel_iocs SET confidence = ?, "
                         "first_seen = COALESCE(first_seen, ?), "
                         "last_seen = COALESCE(?, last_seen), "
-                        "expires_at = COALESCE(?, expires_at), "
-                        "tags_json = ?, status = 'active', "
+                        "expires_at = ?, "
+                        "tags_json = ?, status = ?, "
                         "updated_at = ? WHERE ioc_id = ?",
                         (
                             data.get("confidence", existing["confidence"]),
@@ -425,6 +469,7 @@ class ThreatIntel:
                                     + _clean_tags(data.get("tags"))
                                 )
                             ),
+                            data.get("status") or "active",
                             now_text,
                             ioc_id,
                         ),
@@ -513,7 +558,7 @@ class ThreatIntel:
             if isinstance(record, dict) and isinstance(record.get("confidence"), str):
                 record = dict(record)
                 text = record["confidence"].strip()
-                record["confidence"] = int(text) if text.isdigit() else text
+                record["confidence"] = int(text) if text.lstrip("-").isdigit() else text
             errors = validate_ioc(record)
             if errors:
                 rejected.append({"index": index, "errors": errors})
@@ -546,6 +591,9 @@ class ThreatIntel:
             )
         records = []
         for row in reader:
+            if not any(isinstance(v, str) and v.strip()
+                       for v in row.values()):
+                continue  # blank line, not a rejected indicator
             record = {
                 key: (value.strip() if isinstance(value, str) else value)
                 for key, value in row.items()
@@ -664,16 +712,32 @@ class ThreatIntel:
                         "severity": severity,
                         "evidence_event_ids": [event_id],
                         "status": "open",
-                        "source": "synthetic" if synthetic else "manual",
+                        "source": "threat_intel",
                         "source_event_id": ioc["ioc_id"],
+                        "category": f"threat_intel_{ioc['type']}",
+                        "category_label": (
+                            f"Threat intelligence {_TYPE_LABELS[ioc['type']]} match"
+                        ),
                         "fingerprint": fingerprint,
-                        "synthetic": synthetic,
+                        **({"synthetic": True} if synthetic else {}),
                     }
                 )
                 matches.append(
                     {
                         "ioc_id": ioc["ioc_id"],
                         "type": ioc["type"],
+                        "type_label": ioc.get("type_label"),
+                        "category": f"threat_intel_{ioc['type']}",
+                        "severity": severity,
+                        "status": "open",
+                        "status_label": "Open",
+                        "system": (
+                            event.get("role")
+                            or (f"{event.get('source_role')} -> "
+                                f"{event.get('destination_role')}"
+                                if event.get("source_role") else None)
+                        ),
+                        "event_source": event.get("source"),
                         "value": ioc["value"],
                         "matched_value": matched_value,
                         "source": ioc["source"],
@@ -700,4 +764,18 @@ class ThreatIntel:
             "rejected": outcome["rejected"],
             "iocs_checked": len(iocs),
             "events_examined": len(events),
+            "status": (
+                "no_active_iocs" if not iocs
+                else "rejected_alerts" if outcome["rejected"] else "ok"
+            ),
+            "detail": (
+                "no active indicators; matching checked nothing and "
+                "absence of matches means nothing"
+                if not iocs else
+                f"{len(outcome['rejected'])} alert(s) were rejected "
+                "by the store; see rejected"
+                if outcome["rejected"] else
+                f"checked {len(iocs)} active indicator(s) against "
+                f"{len(events)} record(s), {len(matches)} match(es)"
+            ),
         }

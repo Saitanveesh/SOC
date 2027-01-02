@@ -404,9 +404,14 @@ def classify_and_recommend(alert: dict) -> dict:
     if not isinstance(classification, dict):
         classification = _rule_classification(alert)
         source = "rule_based"
-    if not isinstance(recommendations, list) or not all(
-        isinstance(item, str) for item in recommendations
-    ):
+    if isinstance(recommendations, list):
+        recommendations = [
+            item if isinstance(item, str) else str(
+                item.get("title") or item.get("recommendation")
+                or item.get("action") or item.get("detail") or item)
+            if isinstance(item, dict) else str(item)
+            for item in recommendations]
+    if not isinstance(recommendations, list) or not recommendations:
         recommendations = _rule_recommendations(alert, classification)
         if source == "automation":
             source = "automation+rule_based"

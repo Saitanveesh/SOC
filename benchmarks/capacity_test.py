@@ -39,7 +39,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None  # type: ignore[assignment]
 import sys
 import tempfile
 import time
@@ -163,6 +166,8 @@ def generate_records(
 def _rss_bytes() -> int:
     # ru_maxrss is kilobytes on Linux (this project's platform) and
     # is a peak, so the delta is a lower bound on growth.
+    if resource is None:
+        return 0
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
 
 

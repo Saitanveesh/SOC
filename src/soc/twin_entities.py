@@ -661,7 +661,7 @@ class EntityStore:
                 if created or resurrect or any(
                         f in ("agent_id", "vmid", "mac", "hostname",
                               "host", "name")
-                        for f in attrs):
+                        for f in (attributes or {})):
                     self._key_index = None
                 existing["version"] += 1
                 if stamp and (existing["updated_at"] is None
@@ -916,7 +916,7 @@ class EntityStore:
                 if created or resurrect or any(
                         f in ("agent_id", "vmid", "mac", "hostname",
                               "host", "name")
-                        for f in attrs):
+                        for f in (attributes or {})):
                     self._key_index = None
                 existing["version"] += 1
                 self._dirty_relationships.add(rel_id)

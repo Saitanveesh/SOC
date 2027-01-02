@@ -235,6 +235,17 @@ def _base_record(
     return record
 
 
+def _port(value: Any) -> int | None:
+    """Port from a number or numeric text (Wazuh writes dstport as text)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        port = int(value) if isinstance(value, (int, str)) else None
+    except ValueError:
+        return None
+    return port if port is not None and 0 <= port <= 65535 else None
+
+
 def _alert_companion(ctx: IngestContext, event: dict, title: str) -> dict:
     """A security_alert record pointing at its evidence event."""
     fingerprint = hashlib.sha256(
@@ -254,6 +265,9 @@ def _alert_companion(ctx: IngestContext, event: dict, title: str) -> dict:
         "source_event_id": event["source_event_id"],
         "fingerprint": fingerprint,
     }
+    for field in ("category", "category_label", "raw_event_id"):
+        if event.get(field):
+            alert[field] = event[field]
     if ctx.synthetic:
         alert["synthetic"] = True
     return alert
@@ -381,6 +395,14 @@ def parse_wazuh(text: str, ctx: IngestContext) -> ImportResult:
             source_event_id=str(rule_id) if rule_id is not None else "wazuh",
         )
         record["event_id"] = f"EVT-WAZUH-{record['fingerprint'][:16]}"
+        groups = _get(entry, "rule", "groups")
+        record["category"] = (
+            str(groups[0])[:256]
+            if isinstance(groups, list) and groups and str(groups[0]).strip()
+            else "wazuh_alert"
+        )
+        if entry.get("id") is not None and str(entry["id"]).strip():
+            record["raw_event_id"] = str(entry["id"])[:256]
         src_ip, dst_ip = data.get("srcip"), data.get("dstip")
         if isinstance(src_ip, str) and isinstance(dst_ip, str):
             source_role = ctx.role_for(src_ip)
@@ -401,10 +423,9 @@ def parse_wazuh(text: str, ctx: IngestContext) -> ImportResult:
                 destination_role=destination_role,
                 protocol=str(data.get("proto") or "ip").lower(),
             )
-            dst_port = data.get("dstport")
-            if isinstance(dst_port, int) and not isinstance(dst_port, bool):
-                if 0 <= dst_port <= 65535:
-                    record["destination_port"] = dst_port
+            dst_port = _port(data.get("dstport"))
+            if dst_port is not None:
+                record["destination_port"] = dst_port
         else:
             agent_name = _get(entry, "agent", "name")
             role = ctx.role_for(agent_name, src_ip)
@@ -470,7 +491,12 @@ def parse_suricata(text: str, ctx: IngestContext) -> ImportResult:
             continue
         alert = entry.get("alert") if isinstance(entry.get("alert"), dict) else {}
         if event_type == "alert":
-            severity = _SURICATA_SEVERITIES.get(alert.get("severity"))
+            severity = (
+                _SURICATA_SEVERITIES.get(alert.get("severity"))
+                if isinstance(alert.get("severity"), int)
+                and not isinstance(alert.get("severity"), bool)
+                else None
+            )
             if severity is None:
                 result.rejected.append(
                     RejectedEntry(
@@ -510,16 +536,18 @@ def parse_suricata(text: str, ctx: IngestContext) -> ImportResult:
             source_event_id=source_event_id,
         )
         record["event_id"] = f"EVT-SURICATA-{record['fingerprint'][:16]}"
+        record["category"] = event_type.strip().lower()[:256]
+        if entry.get("flow_id") is not None and str(entry["flow_id"]).strip():
+            record["raw_event_id"] = str(entry["flow_id"])[:256]
         record.update(
             kind="network_event",
             source_role=source_role,
             destination_role=destination_role,
             protocol=str(entry.get("proto") or "ip").lower(),
         )
-        dest_port = entry.get("dest_port")
-        if isinstance(dest_port, int) and not isinstance(dest_port, bool):
-            if 0 <= dest_port <= 65535:
-                record["destination_port"] = dest_port
+        dest_port = _port(entry.get("dest_port"))
+        if dest_port is not None:
+            record["destination_port"] = dest_port
         records = [record]
         if event_type == "alert" and alert.get("severity") in (1, 2):
             records.append(_alert_companion(ctx, record, str(summary)))
@@ -537,6 +565,11 @@ def _sysmon_record(
     fields: dict[str, Any],
 ) -> dict | str:
     """Build one endpoint_event, or return a rejection reason."""
+    if isinstance(event_id_value, bool) or (
+        isinstance(event_id_value, float)
+        and not event_id_value.is_integer()
+    ):
+        return f"Sysmon event ID must be a whole number (got {event_id_value!r})"
     try:
         sysmon_id = int(event_id_value)
     except (TypeError, ValueError):
@@ -571,7 +604,11 @@ def _sysmon_record(
         source_event_id=str(sysmon_id),
     )
     record["event_id"] = f"EVT-SYSMON-{record['fingerprint'][:16]}"
-    record.update(kind="endpoint_event", role=role, event_type=event_type)
+    record.update(kind="endpoint_event", role=role, event_type=event_type,
+                  category=event_type)
+    record_id_value = fields.get("EventRecordID") or fields.get("RecordNumber")
+    if record_id_value is not None and str(record_id_value).strip():
+        record["raw_event_id"] = str(record_id_value)[:256]
     user = fields.get("User")
     if isinstance(user, str) and user.strip():
         record["user"] = user[:256]
@@ -661,7 +698,7 @@ def parse_sysmon_xml(text: str, ctx: IngestContext) -> ImportResult:
         fields: dict[str, Any] = {}
         for element in event.iter():
             name = _local_name(element.tag)
-            if name in ("EventID", "Computer", "Channel"):
+            if name in ("EventID", "Computer", "Channel", "EventRecordID"):
                 system[name] = (element.text or "").strip()
             elif name == "TimeCreated":
                 system["SystemTime"] = element.get("SystemTime")
@@ -674,7 +711,7 @@ def parse_sysmon_xml(text: str, ctx: IngestContext) -> ImportResult:
             event_id_value=system.get("EventID"),
             timestamp_value=fields.get("UtcTime") or system.get("SystemTime"),
             computer=system.get("Computer"),
-            fields=fields,
+            fields={**fields, "EventRecordID": system.get("EventRecordID")},
         )
         if isinstance(record, str):
             result.rejected.append(RejectedEntry(line, record))
@@ -771,16 +808,14 @@ def _zeek_record(
         source_role=source_role,
         destination_role=destination_role,
         protocol=str(entry.get("proto") or "tcp").lower(),
+        category=log_type,
     )
     resp_port = (
         entry.get("id.resp_p") or nested.get("resp_p")
         or entry.get("resp_p") or entry.get("dest_port")
     )
-    try:
-        port = int(resp_port)
-    except (TypeError, ValueError):
-        port = None
-    if port is not None and 0 <= port <= 65535:
+    port = _port(resp_port)
+    if port is not None:
         record["destination_port"] = port
     return record
 
@@ -965,7 +1000,8 @@ def _linux_endpoint(
         source_event_id=source_event_id,
     )
     record["event_id"] = f"EVT-LINUX-{record['fingerprint'][:16]}"
-    record.update(kind="endpoint_event", role=role, event_type=event_type)
+    record.update(kind="endpoint_event", role=role, event_type=event_type,
+                  category=event_type)
     if user:
         record["user"] = user[:256]
     return record

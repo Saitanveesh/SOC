@@ -1224,10 +1224,15 @@ class DetectionEngine:
             "severity": rule["severity"],
             "evidence_event_ids": evidence_ids,
             "status": "open",
-            "source": "synthetic" if synthetic else "manual",
+            "source": "detection",
             "source_event_id": rule["rule_id"],
+            "category": technique or "detection_rule",
+            "category_label": (
+                f"{technique} {MITRE_TECHNIQUES[technique][1]}"
+                if technique in MITRE_TECHNIQUES else rule["title"]
+            ),
             "fingerprint": fingerprint,
-            "synthetic": synthetic,
+            **({"synthetic": True} if synthetic else {}),
         }
 
     def _run_rules(
@@ -1268,6 +1273,21 @@ class DetectionEngine:
             else {"imported": 0, "duplicates": 0, "rejected": []}
         )
         return {
+            "status": (
+                "no_enabled_rules" if not rules
+                else "rejected_alerts" if outcome["rejected"] else "ok"
+            ),
+            "detail": (
+                "no enabled detection rules; nothing was evaluated "
+                "and no alert absence should be inferred"
+                if not rules else
+                f"{len(outcome['rejected'])} alert(s) were rejected "
+                "by the store; see rejected"
+                if outcome["rejected"] else
+                f"evaluated {len(rules)} rule(s) over "
+                f"{len(events)} record(s), "
+                f"{outcome['imported']} new alert(s)"
+            ),
             "rules_evaluated": len(rules),
             "events_examined": len(events),
             "matched_events": matched_events,
@@ -1364,6 +1384,8 @@ class DetectionEngine:
             "pipeline": pipeline,
             "lookback_minutes": lookback_minutes,
             "incremental": True,
+            "status": "up_to_date",
+            "detail": "no records imported since the detection watermark",
         }
         if snapshot <= watermark_before:
             return result
@@ -1409,7 +1431,18 @@ class DetectionEngine:
             lookback_minutes=lookback_minutes,
             incremental=True,
         )
-        if not outcome["rejected"]:
+        if not rules:
+            result["status"] = "no_enabled_rules"
+            result["detail"] = (
+                "no enabled detection rules; watermark not advanced, "
+                "so records are still evaluated once a rule is enabled"
+            )
+        elif not outcome["rejected"]:
             store.set_watermark(pipeline, snapshot)
             result["watermark_after"] = snapshot
+        else:
+            result["detail"] = (
+                f"{len(outcome['rejected'])} alert(s) were rejected "
+                "by the store; watermark not advanced, next run retries"
+            )
         return result

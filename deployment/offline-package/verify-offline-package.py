@@ -53,11 +53,29 @@ def verify_manifest(manifest: dict, root: str | Path,
     failures: list[str] = []
     warnings: list[str] = []
     checked = 0
+    if not isinstance(manifest, dict):
+        return ["Manifest is not a JSON object"], [], 0
+    repo_files = manifest.get("repo_files", [])
+    slots = manifest.get("slots", [])
+    if not isinstance(repo_files, list) or not isinstance(slots, list):
+        return ["Manifest repo_files/slots must be lists"], [], 0
 
-    for entry in manifest.get("repo_files", []):
+    seen: set[str] = set()
+    for entry in repo_files:
+        if not isinstance(entry, dict):
+            failures.append("Manifest repo_files entry is not an object")
+            continue
         relative = entry.get("path", "")
-        target = root / relative
-        if Path(relative).is_absolute() or ".." in Path(relative).parts:
+        if not isinstance(relative, str) or not relative:
+            failures.append("Manifest entry has no path")
+            continue
+        if relative in seen:
+            failures.append(f"Duplicate path in manifest: {relative}")
+            continue
+        seen.add(relative)
+        target = (root / relative).resolve()
+        if Path(relative).is_absolute() or ".." in Path(relative).parts \
+                or (root not in target.parents and target != root):
             failures.append(f"Unsafe path in manifest: {relative}")
             continue
         if not target.is_file():
@@ -67,7 +85,10 @@ def verify_manifest(manifest: dict, root: str | Path,
         if digest(target) != str(entry.get("sha256", "")).lower():
             failures.append(f"CHECKSUM MISMATCH: {relative}")
 
-    for slot in manifest.get("slots", []):
+    for slot in slots:
+        if not isinstance(slot, dict):
+            failures.append("Manifest slot entry is not an object")
+            continue
         slot_id = slot.get("slot_id", "unnamed-slot")
         required = bool(slot.get("required", True))
         status = slot.get("status", "missing_configure")
@@ -79,17 +100,35 @@ def verify_manifest(manifest: dict, root: str | Path,
                 "checksum and local path, then rebuild.")
         else:
             package_path = slot.get("package_path")
-            if package_path:
-                target = root / package_path
-                if target.is_file():
+            expected = str(slot.get("sha256", "")).strip().lower()
+            if len(expected) != 64 or any(
+                    c not in "0123456789abcdef" for c in expected):
+                problem = (
+                    f"Slot {slot_id} is present but has no official "
+                    "SHA-256 checksum recorded; rebuild with the "
+                    "checksum from the official source.")
+            elif package_path:
+                target = None
+                if not isinstance(package_path, str) \
+                        or Path(package_path).is_absolute() \
+                        or ".." in Path(package_path).parts:
+                    problem = (
+                        f"Slot {slot_id} has an unsafe package_path: "
+                        f"{package_path!r}")
+                else:
+                    target = (root / package_path).resolve()
+                    if root not in target.parents:
+                        problem = (
+                            f"Slot {slot_id} package_path escapes the "
+                            f"package root: {package_path}")
+                        target = None
+                if target is not None and target.is_file():
                     checked += 1
-                    expected = str(slot.get("sha256", "")).lower()
-                    if expected and expected != "configure" and (
-                            digest(target) != expected):
+                    if digest(target) != expected:
                         problem = (
                             f"Slot {slot_id} checksum mismatch: "
                             f"{package_path}")
-                elif package_root:
+                elif target is not None and package_root:
                     problem = (
                         f"Slot {slot_id} file not found under the "
                         f"package root: {package_path}")

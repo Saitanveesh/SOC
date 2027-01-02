@@ -46,6 +46,7 @@ from typing import Any, Callable
 
 from .ingest import FORMATS, IngestContext, parse_log_text
 from .mode import LABORATORY
+from .monitoring import source_label, status_label
 
 MAX_CHUNK_BYTES = 8 * 1024 * 1024
 _MAX_XML_BYTES = 64 * 1024 * 1024
@@ -183,6 +184,7 @@ class IngestionService:
         for source in self.sources:
             self._status[source["name"]] = self._load_status(source)
         self._thread: threading.Thread | None = None
+        self._last_loop_error: str | None = None
         self._stop_event = threading.Event()
         self._thread_stores: dict[int, Any] = {}
 
@@ -308,8 +310,21 @@ class IngestionService:
         try:
             mtime = datetime.fromtimestamp(
                 Path(source["path"]).stat().st_mtime, tz=timezone.utc)
-        except OSError:
+        except FileNotFoundError:
+            # Deleted/rotated away since the last poll: disconnected
+            # now, not "ok" until the next poll notices.
             mtime = None
+            if status["state"] != "unavailable":
+                status["state"] = "unavailable"
+                status["detail"] = (
+                    f"log file not found: {source['path']} "
+                    "(disconnected; it was present at the last poll)"
+                )
+        except OSError as exc:
+            mtime = None
+            if status["state"] in ("ok", "stale", "degraded"):
+                status["state"] = "error"
+                status["detail"] = f"cannot check log file: {exc.strerror}"
         if mtime is not None and (heartbeat is None or mtime > heartbeat):
             heartbeat = mtime
         status["last_heartbeat"] = (
@@ -339,6 +354,15 @@ class IngestionService:
                 status["detail"] = (
                     status.get("detail", "")
                     + "; stale: " + "; ".join(stale_reasons)).strip("; ")
+        status["connected"] = status["state"] in ("ok", "stale", "degraded")
+        status["state_label"] = status_label(status["state"])
+        status["status"] = status["state"]
+        status["status_label"] = status["state_label"]
+        status["source"] = source["format"]
+        status["source_label"] = source_label(source["format"])
+        status["category"] = source["format"]
+        status["category_label"] = (
+            f"{source_label(source['format'])} log ingestion")
         return status
 
     def status(self) -> list[dict]:
@@ -356,12 +380,15 @@ class IngestionService:
                 "detail": "No ingestion sources are configured.",
                 "mock": False,
                 "connected": False,
+                "status_label": "Unavailable",
+                "source": "ingestion",
+                "source_label": "Log ingestion",
                 "sources": [],
             }
         states = {source["state"] for source in sources}
-        if states == {"ok"}:
+        if states == {"ok"} and not self._last_loop_error:
             status, connected = "healthy", True
-        elif states & {"ok", "stale"}:
+        elif states & {"ok", "stale", "degraded"}:
             # Readable but stale heartbeat is degraded, not healthy
             # and not fully down.
             status, connected = "degraded", True
@@ -370,9 +397,17 @@ class IngestionService:
         detail = "; ".join(
             f"{s['name']}: {s['state']} ({s['detail']})" for s in sources
         )
+        if self._last_loop_error:
+            detail += f"; ingestion loop error: {self._last_loop_error}"
+            if status == "healthy":
+                status = "degraded"
         return {
             "name": self.name,
             "status": status,
+            "status_label": status_label(status),
+            "source": "ingestion",
+            "source_label": "Log ingestion",
+            "last_loop_error": self._last_loop_error,
             "detail": detail,
             "mock": False,
             "connected": connected,
@@ -398,8 +433,18 @@ class IngestionService:
             except (TypeError, ValueError):
                 takes_arg = True
             result = provider(instance_id) if takes_arg else provider()
-            return dict(result or {})
-        return {}
+            if result is None:
+                return {}
+            if not isinstance(result, dict):
+                raise ValueError(
+                    "role_map_provider must return an object mapping "
+                    "addresses/hostnames to roles"
+                )
+            return dict(result)
+        raise ValueError(
+            "role_map_provider must be an object or a callable; "
+            f"got {type(provider).__name__}"
+        )
 
     def _run_correlation(self, instance_id: str, exercise_id: str) -> Any:
         correlation = self.correlation
@@ -471,6 +516,7 @@ class IngestionService:
             "duplicates": int(outcome.get("duplicates", 0)),
             "rejected": rejected,
             "rejected_reasons": reasons[:5],
+            "rejected_reasons_truncated": rejected > len(reasons[:5]),
         }
 
     def _poll_source(self, source: dict) -> dict:
@@ -575,6 +621,14 @@ class IngestionService:
             state=state, detail=detail, offset=new_offset, **counts
         )
 
+        if counts["rejected"] and status["state"] == "ok":
+            # Lines were dropped: readable is not the same as clean.
+            status["state"] = "degraded"
+            result["state"] = "degraded"
+            status["detail"] += (
+                "; degraded: rejected line(s) were not imported, "
+                "see rejected_reasons")
+            result["detail"] = status["detail"]
         if counts["imported"] and self.correlation:
             try:
                 correlation = self._run_correlation(
@@ -583,11 +637,33 @@ class IngestionService:
                 if isinstance(correlation, dict):
                     result["correlation"] = {
                         key: correlation.get(key)
-                        for key in ("alerts_created", "duplicates")
+                        for key in ("alerts_created", "duplicates",
+                                    "status", "detail", "rejected")
                         if key in correlation
                     }
+                    if correlation.get("rejected"):
+                        raise RuntimeError(
+                            "correlation alerts were rejected by the "
+                            "store; see correlation.rejected")
+                elif correlation is None:
+                    raise RuntimeError(
+                        "correlation is configured but produced no "
+                        "result")
             except Exception as exc:
+                # Imported but not correlated is degraded, not ok:
+                # alerts a person expects may simply not exist.
                 result["correlation_error"] = str(exc)
+                if status["state"] in ("ok", "degraded"):
+                    status["state"] = "degraded"
+                    result["state"] = "degraded"
+                status["detail"] += f"; correlation failed: {exc}"
+                result["detail"] = status["detail"]
+        result["connected"] = result["state"] in ("ok", "stale", "degraded")
+        result["state_label"] = status_label(result["state"])
+        result["status"] = result["state"]
+        result["status_label"] = result["state_label"]
+        result["source"] = source["format"]
+        result["source_label"] = source_label(source["format"])
         self._save(source, stat.st_ino)
         return result
 
@@ -695,6 +771,16 @@ class IngestionService:
         """Poll every source once; returns per-source and total counts."""
         with self._lock:
             results = [self._poll_source(source) for source in self.sources]
+        for result in results:
+            result.setdefault(
+                "connected",
+                result["state"] in ("ok", "stale", "degraded"))
+            result.setdefault("state_label", status_label(result["state"]))
+            result.setdefault("status", result["state"])
+            result.setdefault("status_label", result["state_label"])
+            result.setdefault("source", result["format"])
+            result.setdefault(
+                "source_label", source_label(result["format"]))
         return {
             "sources": results,
             "imported": sum(r["imported"] for r in results),
@@ -717,10 +803,12 @@ class IngestionService:
         while not stop.is_set():
             try:
                 self.poll_once()
-            except Exception:
+                self._last_loop_error = None
+            except Exception as exc:
                 # Per-source failures are recorded in status; the
-                # loop itself must survive one bad poll.
-                pass
+                # loop itself must survive one bad poll, but the
+                # failure is surfaced in health(), never swallowed.
+                self._last_loop_error = str(exc)
             stop.wait(poll_seconds)
 
     def start(self, poll_seconds: float = 5.0) -> threading.Thread:

@@ -963,7 +963,7 @@ class ProxmoxOperations:
         approver = str(approver or "").strip()
         if not approver:
             raise ProxmoxValidationError("approver must not be empty")
-        if approver == record["requester"]:
+        if approver.strip().casefold() == str(record["requester"]).strip().casefold():
             raise ValueError(
                 "the requester cannot approve or reject their own "
                 "Proxmox operation; a second person must decide"

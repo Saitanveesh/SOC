@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import math
 import hmac
 import os
 import re
@@ -98,12 +99,16 @@ def _epoch(at_time: Any) -> float:
         return at_time.timestamp()
     if isinstance(at_time, bool) or not isinstance(at_time, (int, float)):
         raise ValueError("at_time must be epoch seconds or a datetime")
+    if not math.isfinite(at_time):
+        raise ValueError("at_time must be a finite epoch time")
     return float(at_time)
 
 
 def _decode_secret(secret: str) -> bytes:
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("secret must not be empty")
+    if len(secret) > 256:
+        raise ValueError("secret is too long")
     cleaned = re.sub(r"[\s\-]", "", secret).upper()
     cleaned += "=" * (-len(cleaned) % 8)
     try:
@@ -134,7 +139,8 @@ def totp(
     period: int = DEFAULT_PERIOD,
 ) -> str:
     """The TOTP code for ``secret`` at ``at_time`` (RFC 6238, SHA1)."""
-    if digits not in (6, 7, 8):
+    if isinstance(digits, bool) or not isinstance(digits, int) \
+            or digits not in (6, 7, 8):
         raise ValueError("digits must be 6, 7 or 8")
     if (
         not isinstance(period, int)
@@ -219,6 +225,12 @@ def provisioning_uri(
     if not isinstance(issuer, str) or not issuer.strip():
         raise ValueError("issuer must not be empty")
     issuer = issuer.strip()
+    if isinstance(digits, bool) or not isinstance(digits, int) \
+            or digits not in (6, 7, 8):
+        raise ValueError("digits must be 6, 7 or 8")
+    if isinstance(period, bool) or not isinstance(period, int) \
+            or not 1 <= period <= 3600:
+        raise ValueError("period must be 1 to 3600 seconds")
     _decode_secret(secret)  # fail early on a bad secret
     label = quote(f"{issuer}:{username}", safe="")
     return (
@@ -233,7 +245,7 @@ def provisioning_uri(
 
 
 def _normalise_recovery(code: Any) -> str:
-    if not isinstance(code, str):
+    if not isinstance(code, str) or len(code) > 128:
         return ""
     return re.sub(r"[\s\-]", "", code).upper()
 

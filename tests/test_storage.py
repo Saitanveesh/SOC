@@ -239,7 +239,10 @@ class IncidentTests(StoreTestCase):
 
     def test_list_and_filter_and_persistence(self):
         self.create()
-        self.create(incident_id="INC-TEST-002", exercise_id="EX-TEST-002")
+        self.store.insert_many([alert(
+            "ALERT-TEST-002", exercise_id="EX-TEST-002")])
+        self.create(incident_id="INC-TEST-002", exercise_id="EX-TEST-002",
+                    alert_id="ALERT-TEST-002")
         self.assertEqual(len(self.store.list_incidents()), 2)
         self.assertEqual(
             len(self.store.list_incidents(exercise_id="EX-TEST-002")), 1

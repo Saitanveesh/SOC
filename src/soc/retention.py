@@ -45,6 +45,7 @@ or from ``sqlite_master`` with quoted identifiers.
 from __future__ import annotations
 
 import gzip
+import math
 import hashlib
 import json
 import os
@@ -213,6 +214,10 @@ def storage_stats(
                 raise ValueError(f"unknown storage threshold {key!r}")
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"threshold {key!r} must be a number")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"threshold {key!r} must be a finite number, 0 or more"
+                )
             limits[key] = float(value)
     try:
         db = _connect(path, read_only=True)
@@ -295,6 +300,18 @@ def storage_stats(
     }
 
 
+def _fsync(path: Path) -> None:
+    """Flush a file (or directory) so a power loss after the rows
+    are deleted cannot also lose the archive that replaced them."""
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -329,10 +346,12 @@ def verify_archive(
                 if not line.strip():
                     continue
                 entry = json.loads(line)
-                if entry.get("schema") != ARCHIVE_SCHEMA:
+                if not isinstance(entry, dict) or entry.get("schema") != ARCHIVE_SCHEMA:
                     errors.append("archive line has an unknown schema")
                     break
-                record = entry.get("record") or {}
+                record = entry.get("record")
+                if not isinstance(record, dict):
+                    record = {}
                 event_id = record.get("event_id") or record.get("alert_id")
                 if not event_id:
                     errors.append("archive line has no event/alert id")
@@ -350,6 +369,8 @@ def verify_archive(
             errors.append(f"archive manifest is unreadable: {exc}")
     else:
         errors.append(f"archive manifest not found: {sidecar}")
+    if manifest is not None and not isinstance(manifest, dict):
+        errors.append("archive manifest is not a JSON object")
     if isinstance(manifest, dict):
         if manifest.get("schema") != MANIFEST_SCHEMA:
             errors.append("archive manifest has an unknown schema")
@@ -432,13 +453,30 @@ def archive_old_events(
             }
         kinds = sorted(cutoffs)
         placeholders = ", ".join("?" for _ in kinds)
-        rows = db.execute(
-            "SELECT event_id, kind, timestamp, record_json FROM events "
-            f"WHERE kind IN ({placeholders}) ORDER BY timestamp, event_id",
-            kinds,
-        ).fetchall()
-        selected: list[dict] = []
-        for row in rows:
+        # Stream id/kind/timestamp only. Loading record_json for
+        # every event (the old fetchall) made a dry run over a large
+        # database hold the whole table in memory; record bodies are
+        # fetched below for old candidates only.
+        candidates: list[dict] = []
+        # Safe SQL pre-filter so the (kind, timestamp) index does a
+        # range scan instead of parsing every row in Python: a
+        # candidate's instant is before the latest cutoff, and its
+        # written date is at most a day ahead of that instant
+        # (UTC offset < 24h), so a bound two days past the latest
+        # cutoff cannot exclude a candidate. Exact cutoff/offset
+        # handling still happens per row below. Non-date text is
+        # included so unparseable rows are still counted.
+        latest_cutoff = moment - timedelta(
+            days=min(effective[kind] for kind in kinds))
+        bound = (latest_cutoff + timedelta(days=2)).date().isoformat()
+        cursor = db.execute(
+            "SELECT event_id, kind, timestamp FROM events "
+            f"WHERE kind IN ({placeholders}) "
+            "AND (timestamp < ? OR timestamp NOT GLOB '[0-9]*') "
+            "ORDER BY timestamp, event_id",
+            [*kinds, bound],
+        )
+        for row in cursor:
             stamp = _parse_timestamp(row["timestamp"])
             if stamp is None:
                 report["unparseable_timestamp"] += 1
@@ -449,19 +487,29 @@ def archive_old_events(
             if row["event_id"] in protected:
                 report["protected_by_incident"] += 1
                 continue
-            try:
-                record = json.loads(row["record_json"])
-            except ValueError:
-                report["unparseable_timestamp"] += 1
-                continue
-            selected.append(
-                {
-                    "event_id": row["event_id"],
-                    "kind": row["kind"],
-                    "timestamp": stamp,
-                    "record": record,
-                }
+            candidates.append(
+                {"event_id": row["event_id"], "kind": row["kind"],
+                 "timestamp": stamp}
             )
+        selected: list[dict] = []
+        for start in range(0, len(candidates), _DELETE_BATCH):
+            batch = candidates[start:start + _DELETE_BATCH]
+            marks = ", ".join("?" for _ in batch)
+            bodies = {
+                row["event_id"]: row["record_json"]
+                for row in db.execute(
+                    "SELECT event_id, record_json FROM events "
+                    f"WHERE event_id IN ({marks})",
+                    [item["event_id"] for item in batch],
+                )
+            }
+            for item in batch:
+                try:
+                    record = json.loads(bodies[item["event_id"]])
+                except (KeyError, ValueError):
+                    report["unparseable_timestamp"] += 1
+                    continue
+                selected.append({**item, "record": record})
         by_kind: dict[str, int] = {}
         for item in selected:
             by_kind[item["kind"]] = by_kind.get(item["kind"], 0) + 1
@@ -508,6 +556,9 @@ def archive_old_events(
                         )
                         + "\n"
                     )
+            if os.name == "posix":
+                os.chmod(tmp, 0o600)
+            _fsync(tmp)
             os.replace(tmp, archive)
             manifest = {
                 "schema": MANIFEST_SCHEMA,
@@ -527,7 +578,11 @@ def archive_old_events(
                 json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+            if os.name == "posix":
+                os.chmod(manifest_tmp, 0o600)
+            _fsync(manifest_tmp)
             os.replace(manifest_tmp, manifest_path)
+            _fsync(directory)
         except OSError as exc:
             tmp.unlink(missing_ok=True)
             manifest_tmp.unlink(missing_ok=True)

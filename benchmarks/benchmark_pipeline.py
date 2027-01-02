@@ -20,7 +20,10 @@ from __future__ import annotations
 import argparse
 import json
 import platform
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None  # type: ignore[assignment]
 import sys
 import tempfile
 import time
@@ -116,7 +119,9 @@ def main() -> int:
         help="total synthetic log lines across the three formats",
     )
     args = parser.parse_args()
-    per_format = max(1, args.events // 3)
+    if args.events < 3:
+        parser.error("--events must be at least 3")
+    per_format = args.events // 3
     ctx = IngestContext(
         instance_id="PTI-01",
         exercise_id="EX-BENCH-001",
@@ -158,7 +163,8 @@ def main() -> int:
 
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    peak_rss_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+                   if resource else 0.0)
 
     total_seconds = parse_seconds + store_seconds
     print(f"machine: {platform.machine()}  python: {platform.python_version()}")

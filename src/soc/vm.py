@@ -14,6 +14,8 @@ verify the media checksum before use.
 
 from __future__ import annotations
 
+import re
+from xml.sax.saxutils import escape as _xml_escape
 import sqlite3
 import threading
 import uuid
@@ -313,7 +315,15 @@ class VMManager:
         segment = str(
             spec.get("segment") or spec.get("network_segment")
             or f"{instance_id.lower()}-exercise"
-        ).strip()
+        ).strip().lower()
+        if not re.fullmatch(
+                r"[a-z0-9][a-z0-9-]*-(exercise|management|soc)|"
+                r"(exercise|management|soc)", segment) or any(
+                word in segment for word in
+                ("internet", "campus", "external", "public")):
+            raise ValueError(
+                "segment must be an approved exercise, management "
+                "or soc segment; external segments are refused")
         vm_id = str(spec.get("vm_id") or spec.get("id") or "").strip() or (
             f"VM-{uuid.uuid4().hex[:12].upper()}"
         )
@@ -342,7 +352,7 @@ class VMManager:
                         1 if self._flag(spec, "monitoring_agent", True) else 0,
                         1 if self._flag(spec, "host_sharing", False) else 0,
                         1 if self._flag(spec, "external_network", False) else 0,
-                        1 if self.mock else 0,
+                        1,  # local record only: always mock-labelled
                         1 if self._flag(spec, "synthetic", False) else 0,
                         actor or "system", now, now,
                     ),
@@ -396,6 +406,14 @@ class VMManager:
                 f"VM {vm['name']!r} is {vm['state']}; only a stopped VM "
                 "can be started"
             )
+        check = self.isolation_check(vm_id)
+        failed = [c["name"] for c in check.get("checks", [])
+                  if not c.get("passed")
+                  and c["name"] != "snapshot_exists"]
+        if failed:
+            raise ValueError(
+                "VM cannot start until isolation checks pass: "
+                + ", ".join(failed or ["isolation"]))
         self._set_state(vm_id, "running")
         self._audit(actor, "vm_start", vm_id, "mock state change only")
         return self.get_vm(vm_id)
@@ -474,7 +492,7 @@ class VMManager:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     snapshot_id, vm_id, name, vm["state"],
-                    1 if self.mock else 0, actor or "system", _now_text(),
+                    1, actor or "system", _now_text(),
                 ),
             )
         self._audit(actor, "vm_snapshot", vm_id,
@@ -554,7 +572,7 @@ class VMManager:
         checks = [
             {
                 "name": "segment_assigned",
-                "passed": bool(vm["segment"]),
+                "passed": bool(vm["segment"]) and not any(w in vm["segment"] for w in ("internet","campus","external","public")),
                 "detail": (
                     f"assigned to segment {vm['segment']!r}"
                     if vm["segment"]
@@ -633,7 +651,7 @@ class VMManager:
             "      <port>1514</port>",
             "      <protocol>tcp</protocol>",
             "    </server>",
-            f"    <agent_name>{vm['name']}</agent_name>",
+            f"    <agent_name>{_xml_escape(vm['name'])}</agent_name>",
             "    <!-- Enrolment key: ENROLMENT-KEY-PLACEHOLDER "
             "(set locally, never commit) -->",
             "  </client>",

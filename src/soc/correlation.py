@@ -224,8 +224,9 @@ def _make_alert(
         "severity": severity,
         "evidence_event_ids": evidence_ids,
         "status": "open",
-        "source": "synthetic" if synthetic else "manual",
+        "source": "correlation",
         "source_event_id": f"correlation-{rule}",
+        "category": rule,
         "fingerprint": fingerprint,
     }
     if synthetic:
@@ -458,6 +459,14 @@ def run_correlation(store: Any, instance_id: str, exercise_id: str) -> dict:
     alerts = correlate(records)
     outcome = store.insert_many(alerts)
     return {
+        "status": "rejected_alerts" if outcome["rejected"] else "ok",
+        "detail": (
+            f"{len(outcome['rejected'])} alert(s) were rejected by "
+            "the store; see rejected"
+            if outcome["rejected"] else
+            f"examined {len(records)} record(s), "
+            f"{outcome['imported']} new alert(s)"
+        ),
         "alerts_created": outcome["imported"],
         "duplicates": outcome["duplicates"],
         "alerts": alerts,
@@ -595,6 +604,8 @@ def run_correlation_incremental(
         "watermark_after": watermark_before,
         "pipeline": name,
         "incremental": True,
+        "status": "up_to_date",
+        "detail": "no records imported since the correlation watermark",
     }
     if snapshot <= watermark_before:
         return result
@@ -633,4 +644,16 @@ def run_correlation_incremental(
     if not outcome["rejected"]:
         store.set_watermark(name, snapshot)
         result["watermark_after"] = snapshot
+        result["status"] = "ok"
+        result["detail"] = (
+            f"examined {len(records)} record(s) "
+            f"({len(new_records)} new), "
+            f"{outcome['imported']} new alert(s)"
+        )
+    else:
+        result["status"] = "rejected_alerts"
+        result["detail"] = (
+            f"{len(outcome['rejected'])} alert(s) were rejected by "
+            "the store; watermark not advanced, next run retries"
+        )
     return result

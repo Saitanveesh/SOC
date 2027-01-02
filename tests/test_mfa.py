@@ -318,5 +318,21 @@ class SessionSecurityTests(unittest.TestCase):
         )
 
 
+
+class TotpInputValidationTests(unittest.TestCase):
+    def test_non_finite_time_and_bad_digits_are_value_errors(self):
+        for bad_time in (float("inf"), float("-inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                mfa.totp(RFC_SECRET, bad_time)
+            with self.assertRaises(ValueError):
+                mfa.verify_totp(RFC_SECRET, "123456", bad_time)
+        for bad_digits in (6.0, True, "6", 5):
+            with self.assertRaises(ValueError):
+                mfa.totp(RFC_SECRET, 59, digits=bad_digits)
+        with self.assertRaises(ValueError):
+            mfa.provisioning_uri(RFC_SECRET, "user", digits=6.0)
+        with self.assertRaises(ValueError):
+            mfa.provisioning_uri(RFC_SECRET, "user", period=0)
+
 if __name__ == "__main__":
     unittest.main()

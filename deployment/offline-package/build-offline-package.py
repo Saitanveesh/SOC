@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -39,7 +41,10 @@ INCLUDE_FILES = (
     "README.md", "AGENTS.md", "CONTRIBUTING.md", "pyproject.toml",
 )
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
-SKIP_SUFFIXES = {".pyc", ".pyo", ".iso", ".qcow2", ".vmdk", ".zip"}
+SKIP_SUFFIXES = {".pyc", ".pyo", ".iso", ".qcow2", ".vmdk", ".zip",
+                 # Never package secrets or live data that happen to
+                 # sit in an included folder.
+                 ".key", ".pem", ".db", ".sqlite", ".env"}
 
 
 def digest(path: Path) -> str:
@@ -49,6 +54,10 @@ def digest(path: Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+_SLOT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _is_configure(value: object) -> bool:
@@ -69,6 +78,8 @@ def iter_repo_files(repo: Path, exclude: set[Path] | None = None):
             candidates.extend(
                 path for path in folder.rglob("*") if path.is_file())
     for path in sorted(set(candidates)):
+        if path.is_symlink():
+            continue  # never package a link target outside the repo
         relative = path.relative_to(repo)
         if any(part in SKIP_DIRS for part in relative.parts):
             continue
@@ -116,8 +127,18 @@ def build_manifest(repo: str | Path,
 
     slot_records: list[dict] = []
     missing: list[str] = []
+    seen_slot_ids: set[str] = set()
     for slot in load_slots(slots_path):
+        if not isinstance(slot, dict):
+            raise ValueError("each package slot must be a JSON object")
         slot_id = str(slot.get("slot_id", "unnamed-slot"))
+        if slot_id in seen_slot_ids:
+            raise ValueError(f"duplicate slot_id {slot_id!r}")
+        seen_slot_ids.add(slot_id)
+        if not _SLOT_ID.match(slot_id) or ".." in slot_id:
+            # slot_id becomes a path inside the zip; anything else
+            # is a zip-slip waiting for the extraction tool.
+            raise ValueError(f"unsafe slot_id {slot_id!r}")
         record = {
             "slot_id": slot_id,
             "name": slot.get("name", slot_id),
@@ -136,17 +157,24 @@ def build_manifest(repo: str | Path,
             if candidate.is_file():
                 actual = digest(candidate)
                 expected = slot.get("sha256", "CONFIGURE")
-                if _is_configure(expected) or (
-                        isinstance(expected, str)
-                        and actual == expected.strip().lower()):
+                # Present means verified against the checksum from
+                # the official source. Hashing whatever file is
+                # there and recording that hash would attest to
+                # itself, so a CONFIGURE checksum/source is missing.
+                if not (isinstance(expected, str)
+                        and _SHA256.match(expected.strip())):
+                    record["status"] = "missing_checksum"
+                elif actual != expected.strip().lower():
+                    record["status"] = "checksum_mismatch"
+                elif _is_configure(slot.get("source", "CONFIGURE")):
+                    record["status"] = "missing_source"
+                else:
                     record["status"] = "present"
                     record["sha256"] = actual
                     record["filename"] = candidate.name
                     record["package_path"] = (
                         f"slots/{slot_id}/{candidate.name}")
                     record["local_path"] = str(candidate)
-                else:
-                    record["status"] = "checksum_mismatch"
             else:
                 record["status"] = "missing_file"
         if record["status"] != "present" and record["required"]:
@@ -180,18 +208,23 @@ def create_zip(repo: str | Path, manifest: dict,
     for slot in public["slots"]:
         slot.pop("local_path", None)
     fixed_time = (1980, 1, 1, 0, 0, 0)
+    def add_file(archive, arcname: str, source: Path) -> None:
+        # Stream: slot files are installers/media (gigabytes);
+        # read_bytes() would hold each whole file in memory.
+        info = zipfile.ZipInfo(arcname, date_time=fixed_time)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.file_size = source.stat().st_size
+        with source.open("rb") as handle, \
+                archive.open(info, "w", force_zip64=True) as dest:
+            shutil.copyfileobj(handle, dest, 1024 * 1024)
+
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as archive:
         for entry in manifest["repo_files"]:
-            info = zipfile.ZipInfo(entry["path"], date_time=fixed_time)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, (repo / entry["path"]).read_bytes())
+            add_file(archive, entry["path"], repo / entry["path"])
         for slot in manifest["slots"]:
             if slot["status"] == "present" and slot.get("local_path"):
-                info = zipfile.ZipInfo(slot["package_path"],
-                                       date_time=fixed_time)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                archive.writestr(
-                    info, Path(slot["local_path"]).read_bytes())
+                add_file(archive, slot["package_path"],
+                         Path(slot["local_path"]))
         info = zipfile.ZipInfo("manifest.json", date_time=fixed_time)
         info.compress_type = zipfile.ZIP_DEFLATED
         archive.writestr(
@@ -237,7 +270,13 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(manifest['repo_files'])} repository file(s), "
           f"{len(manifest['slots'])} slot(s).")
     if args.out:
-        create_zip(repo, manifest, args.out)
+        try:
+            create_zip(repo, manifest, args.out)
+        except OSError as exc:
+            Path(args.out).unlink(missing_ok=True)
+            print(f"ERROR: writing package zip failed: {exc}",
+                  file=sys.stderr)
+            return 2
         print(f"Wrote package zip: {args.out}")
     if manifest["missing_configure"]:
         print("Missing CONFIGURE slot(s), package NOT ready for the "

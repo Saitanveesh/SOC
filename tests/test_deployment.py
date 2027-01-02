@@ -135,5 +135,147 @@ class PlatformDocsTest(unittest.TestCase):
             self.assertIn(marker, decisions)
 
 
+
+class OfflinePackageHardeningTests(unittest.TestCase):
+    def _load(self, rel, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, DEPLOY / rel)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_verify_packages_extra_file_fails(self):
+        import tempfile
+        vp = self._load("verify-packages.py", "verify_packages_a7")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.txt").write_text("a")
+            manifest = root / "checksums.sha256"
+            self.assertEqual(vp.generate(root, manifest), 0)
+            self.assertEqual(vp.verify(root, manifest), 0)
+            (root / "evil.py").write_text("x")
+            self.assertEqual(vp.verify(root, manifest), 1)
+
+    def test_slot_id_traversal_and_self_attested_checksum_refused(self):
+        import hashlib
+        import json
+        import tempfile
+        build = self._load("offline-package/build-offline-package.py",
+                           "build_offline_a7")
+        verify = self._load("offline-package/verify-offline-package.py",
+                            "verify_offline_a7")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            repo = folder / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "a.txt").write_text("a")
+            installer = folder / "installer.bin"
+            installer.write_bytes(b"bytes")
+            digest = hashlib.sha256(b"bytes").hexdigest()
+
+            def slots_file(slot):
+                path = folder / "slots.json"
+                path.write_text(json.dumps({"slots": [slot]}))
+                return path
+
+            base = {"slot_id": "example", "name": "Example",
+                    "required": True, "source": "official example",
+                    "filename": "installer.bin", "sha256": digest,
+                    "local_path": str(installer)}
+            with self.assertRaises(ValueError):
+                build.build_manifest(
+                    repo, slots_file({**base, "slot_id": "../../evil"}))
+            # A CONFIGURE checksum must not become "present" by
+            # hashing whatever file happens to be there.
+            manifest = build.build_manifest(
+                repo, slots_file({**base, "sha256": "CONFIGURE"}))
+            self.assertFalse(manifest["complete"])
+            self.assertNotEqual(manifest["slots"][0]["status"], "present")
+            manifest = build.build_manifest(
+                repo, slots_file({**base, "source": "CONFIGURE"}))
+            self.assertFalse(manifest["complete"])
+            # Malformed manifests are failures, not crashes.
+            failures, _, _ = verify.verify_manifest([], repo)
+            self.assertTrue(failures)
+            failures, _, _ = verify.verify_manifest(
+                {"repo_files": ["x"], "slots": []}, repo)
+            self.assertTrue(failures)
+            failures, _, _ = verify.verify_manifest(
+                {"repo_files": [], "slots": [{
+                    "slot_id": "x", "required": True, "status": "present",
+                    "package_path": "../outside", "sha256": digest}]},
+                repo, package_root=True)
+            self.assertTrue(any("unsafe" in f for f in failures), failures)
+
+    def test_backup_restore_round_trip_includes_database(self):
+        import os
+        import sqlite3
+        import stat
+        import subprocess
+        import sys
+        import tarfile
+        import tempfile
+        if sys.platform.startswith("win"):
+            self.skipTest("POSIX scripts")
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            data.mkdir()
+            conn = sqlite3.connect(data / "soc.db")
+            conn.execute("CREATE TABLE t (v TEXT)")
+            conn.execute("INSERT INTO t VALUES ('kept')")
+            conn.commit(); conn.close()
+            (data / "soc.env").write_text("SOC_HOST=127.0.0.1\n")
+            env = dict(os.environ, SOC_DATA_DIR=str(data))
+            done = subprocess.run(
+                ["bash", str(DEPLOY / "backup.sh")],
+                capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            archives = list((data / "backups").glob("*.tar.gz"))
+            self.assertEqual(len(archives), 1)
+            self.assertEqual(
+                stat.S_IMODE(archives[0].stat().st_mode), 0o600)
+            with tarfile.open(archives[0]) as tf:
+                names = tf.getnames()
+            self.assertTrue(
+                any(n.startswith("soc-") and n.endswith(".db")
+                    for n in names), names)
+            # Destroy live state, then restore.
+            (data / "soc.db").unlink()
+            (data / "soc.env").write_text("SOC_HOST=changed\n")
+            done = subprocess.run(
+                ["bash", str(DEPLOY / "restore.sh"), str(archives[0]),
+                 "--apply"],
+                capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            conn = sqlite3.connect(data / "soc.db")
+            self.assertEqual(
+                conn.execute("SELECT v FROM t").fetchone()[0], "kept")
+            conn.close()
+            self.assertIn("127.0.0.1", (data / "soc.env").read_text())
+
+    def test_stop_does_not_kill_reused_pid(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        if sys.platform.startswith("win") or not Path("/proc").exists():
+            self.skipTest("needs /proc")
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            sleeper = subprocess.Popen(["sleep", "30"])
+            try:
+                (data / "soc.pid").write_text(str(sleeper.pid))
+                env = dict(os.environ, SOC_DATA_DIR=str(data))
+                done = subprocess.run(
+                    ["bash", str(DEPLOY / "stop.sh")],
+                    capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIsNone(sleeper.poll())  # left alone
+                self.assertFalse((data / "soc.pid").exists())
+            finally:
+                sleeper.terminate()
+                sleeper.wait(timeout=10)
+
 if __name__ == "__main__":
     unittest.main()

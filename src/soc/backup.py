@@ -162,6 +162,23 @@ def _fsync_file(path: Path) -> None:
         os.close(fd)
 
 
+def _restrict(path: Path) -> None:
+    """Owner-only: a backup holds password hashes and MFA secrets,
+    so it must not inherit a permissive umask (0644 by default)."""
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def create_backup(
     db_path: str | Path, dest: str | Path, *, overwrite: bool = False
 ) -> dict:
@@ -207,6 +224,7 @@ def create_backup(
                 target.close()
         finally:
             src_db.close()
+        _restrict(tmp)
         _fsync_file(tmp)
         facts = _inspect(tmp)
         if not facts["integrity_ok"]:
@@ -232,12 +250,14 @@ def create_backup(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        _restrict(manifest_tmp)
         _fsync_file(manifest_tmp)
         # Backup first, then its manifest: a crash between the two
         # leaves a backup without a manifest (verify still checks
         # integrity), never a manifest describing the wrong file.
         os.replace(tmp, destination)
         os.replace(manifest_tmp, manifest_path_for(destination))
+        _fsync_dir(destination.parent)
     except ValueError:
         tmp.unlink(missing_ok=True)
         manifest_tmp.unlink(missing_ok=True)
@@ -329,6 +349,8 @@ def verify_backup(
                 "backup file hash does not match the manifest "
                 "(file changed or corrupted since backup)"
             )
+        if manifest.get("size_bytes") not in (None, report["size_bytes"]):
+            errors.append("backup file size does not match the manifest")
         if manifest.get("tables") != facts["tables"]:
             errors.append("table row counts do not match the manifest")
         if manifest.get("user_version") != facts["user_version"]:
@@ -405,6 +427,7 @@ def restore_backup(
                 target.close()
         finally:
             src_db.close()
+        _restrict(tmp)
         _fsync_file(tmp)
         facts = _inspect(tmp)
         if not facts["integrity_ok"]:
@@ -417,11 +440,33 @@ def restore_backup(
                 "restored copy row counts do not match the backup; "
                 "destination left untouched"
             )
-        os.replace(tmp, destination)
-        # Sidecars of the replaced database must never be replayed
-        # over the restored file.
-        for suffix in ("-wal", "-shm", "-journal"):
-            Path(str(destination) + suffix).unlink(missing_ok=True)
+        # Move sidecars of the replaced database aside *before* the
+        # rename: removing them afterwards leaves a crash window in
+        # which a stale WAL could be replayed over the restored
+        # file. Renamed sidecars are inert; delete them once the
+        # restored file is in place, put them back if it fails.
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(destination) + suffix)
+                if sidecar.exists():
+                    aside = Path(
+                        str(sidecar) + f".restore-old-{uuid.uuid4().hex[:8]}"
+                    )
+                    os.replace(sidecar, aside)
+                    moved.append((sidecar, aside))
+            os.replace(tmp, destination)
+        except BaseException:
+            for sidecar, aside in moved:
+                if aside.exists() and not sidecar.exists():
+                    os.replace(aside, sidecar)
+            raise
+        for _sidecar, aside in moved:
+            try:
+                aside.unlink(missing_ok=True)
+            except OSError:
+                pass  # inert renamed sidecar; restore already done
+        _fsync_dir(destination.parent)
     except ValueError:
         tmp.unlink(missing_ok=True)
         raise

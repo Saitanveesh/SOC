@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import resource
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None  # type: ignore[assignment]
 import statistics
 import sys
 import tempfile
@@ -125,7 +128,8 @@ def bench_scale(assets: int) -> dict:
         "state_json_bytes": state_json_bytes,
         "db_bytes": db_bytes,
         "peak_rss_mb": round(
-            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1),
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+        if resource else 0.0,
     }
 
 
@@ -134,7 +138,12 @@ def main() -> int:
     parser.add_argument("--scales", default="50,100,500,1000")
     parser.add_argument("--json-only", action="store_true")
     args = parser.parse_args()
-    scales = [int(s) for s in args.scales.split(",") if s.strip()]
+    try:
+        scales = [int(s) for s in args.scales.split(",") if s.strip()]
+    except ValueError:
+        parser.error("--scales must be comma-separated whole numbers")
+    if not scales or any(s < 1 for s in scales):
+        parser.error("--scales must be positive whole numbers")
     rows = [bench_scale(scale) for scale in scales]
     by_assets = {row["assets"]: row for row in rows}
     criteria = {

@@ -100,7 +100,8 @@ class LabApiTests(unittest.TestCase):
         self.assertEqual(body["mode"], "laboratory")
         self.assertTrue(body["laboratory"])
         self.assertFalse(body["demo_data"])
-        self.assertEqual(body["mock_services"], [])
+        self.assertTrue(body["mock_services"])  # truthful, not masked
+        self.assertFalse(body["verified_laboratory"])
         status, body = client.call("GET", "/api/proxmox/health")
         self.assertEqual(status, 200)
         self.assertIn(body["status"], ("down", "unavailable"))

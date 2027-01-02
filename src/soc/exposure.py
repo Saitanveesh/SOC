@@ -123,6 +123,7 @@ def analyze_exposure(
     monitored: set[str] = set()
     controls_by_entity: dict[str, set[str]] = {}
     configured_pairs: set[tuple[str, str]] = set()
+    _allowed_rels: list[tuple[str, str]] = []
     for rel in rel_list:
         source_id = str(rel.get("source_id") or rel.get("source") or "")
         target_id = str(rel.get("target_id") or rel.get("target") or "")
@@ -145,11 +146,13 @@ def analyze_exposure(
             monitored.add(source_id)
         if rel_type == "allowed_path" \
                 and rel.get("provenance") == "configured":
-            a = _segment_of(by_id.get(source_id), member_of)
-            b = _segment_of(by_id.get(target_id), member_of)
-            if a and b:
-                configured_pairs.add((a, b))
+            _allowed_rels.append((source_id, target_id))
 
+    for _src, _dst in _allowed_rels:
+        a = _segment_of(by_id.get(_src), member_of)
+        b = _segment_of(by_id.get(_dst), member_of)
+        if a and b:
+            configured_pairs.add((a, b))
     baseline_entities, baseline_rels = _entities_of(baseline) \
         if baseline is not None else ([], [])
     baseline_by_id = {e["id"]: e for e in baseline_entities

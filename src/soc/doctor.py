@@ -255,8 +255,10 @@ def check_manifest_hashes(root: Path, manifest_path: Path | None) -> dict:
     )
 
 
-def _placeholder_slots(data: Any, prefix: str = "") -> list[str]:
+def _placeholder_slots(data: Any, prefix: str = "", depth: int = 0) -> list[str]:
     """Config paths whose value still looks like a CONFIGURE slot."""
+    if depth > 32:
+        return [prefix or "configuration"]
     found: list[str] = []
     if isinstance(data, dict):
         for key, value in data.items():
@@ -266,14 +268,16 @@ def _placeholder_slots(data: Any, prefix: str = "") -> list[str]:
                 # when they literally say CONFIGURE.
                 found.append(label)
             else:
-                found.extend(_placeholder_slots(value, label))
+                found.extend(_placeholder_slots(value, label, depth + 1))
     elif isinstance(data, list):
         for index, value in enumerate(data):
-            found.extend(_placeholder_slots(value, f"{prefix}[{index}]"))
+            found.extend(_placeholder_slots(value, f"{prefix}[{index}]", depth + 1))
     return found
 
 
-def _secret_value_keys(data: Any, prefix: str = "") -> list[str]:
+def _secret_value_keys(data: Any, prefix: str = "", depth: int = 0) -> list[str]:
+    if depth > 32:
+        return []
     found: list[str] = []
     if isinstance(data, dict):
         for key, value in data.items():
@@ -282,14 +286,16 @@ def _secret_value_keys(data: Any, prefix: str = "") -> list[str]:
             if _SECRET_KEY.search(lowered) and not lowered.endswith("_env"):
                 if isinstance(value, str) and value.strip():
                     found.append(label)
-            found.extend(_secret_value_keys(value, label))
+            found.extend(_secret_value_keys(value, label, depth + 1))
     elif isinstance(data, list):
         for index, value in enumerate(data):
-            found.extend(_secret_value_keys(value, f"{prefix}[{index}]"))
+            found.extend(_secret_value_keys(value, f"{prefix}[{index}]", depth + 1))
     return found
 
 
-def check_config_slots(config: dict | None, config_path: Path | None) -> dict:
+def check_config_slots(
+    config: dict | None, config_path: Path | None, laboratory: bool = False
+) -> dict:
     if config is None:
         return _check(
             "config-slots", WARN,
@@ -311,7 +317,7 @@ def check_config_slots(config: dict | None, config_path: Path | None) -> dict:
             + "; name an environment variable instead"
         )
     if problems:
-        status = FAIL if config.get("mode") == "laboratory" else WARN
+        status = FAIL if laboratory or config.get("mode") == "laboratory" else WARN
         return _check("config-slots", status, "; ".join(problems) + ".")
     where = f" in {config_path.name}" if config_path else ""
     return _check(
@@ -397,6 +403,10 @@ def check_tls(
     key = environ.get("SOC_TLS_KEY") or security.get("tls_key_path") \
         or security.get("key_path") or ""
     require = bool(security.get("require_tls"))
+    ca = environ.get("SOC_TLS_CA") or security.get("tls_ca_path") \
+        or security.get("ca_path") or ""
+    if ca and not Path(ca).is_file():
+        return _check("tls", FAIL, f"TLS CA file not found: {ca}")
     remote = not _is_loopback(host)
     if bool(cert) != bool(key):
         return _check(
@@ -438,6 +448,13 @@ def check_tls(
             f"TLS certificate/key could not be loaded (mismatched "
             f"pair or bad file?): {exc}",
         )
+    if ca:
+        try:
+            context.load_verify_locations(cafile=str(ca))
+        except (OSError, ssl.SSLError) as exc:
+            return _check(
+                "tls", FAIL, f"TLS CA file could not be loaded: {exc}"
+            )
     expiry = _cert_expiry(Path(cert))
     now = datetime.now(timezone.utc)
     if expiry is not None and expiry <= now:
@@ -469,8 +486,11 @@ def _db_rows(db_path: Path) -> dict[str, Any]:
     if not db_path.is_file():
         return {}
     facts: dict[str, Any] = {"exists": True}
-    uri = f"file:{db_path}?mode=ro"
+    # as_uri() percent-encodes '?'/'#' in the file name so they
+    # cannot smuggle URI parameters (backup.py does the same).
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
+    connection.execute("PRAGMA busy_timeout = 5000")
     connection.row_factory = sqlite3.Row
     try:
         rows = connection.execute("PRAGMA integrity_check").fetchall()
@@ -526,12 +546,20 @@ def _demo_password_users(users: list[dict]) -> list[str]:
         password = DEMO_CREDENTIALS.get(user.get("username", ""))
         if not password:
             continue
+        # A tampered iterations/salt value must not hang preflight:
+        # the platform writes 200,000 iterations and a 16-byte salt.
+        iterations = user.get("iterations")
+        if not isinstance(iterations, int) or isinstance(iterations, bool) \
+                or not 1 <= iterations <= 2_000_000:
+            continue
+        if not isinstance(user.get("salt"), str) or len(user["salt"]) > 128:
+            continue
         try:
             digest = hashlib.pbkdf2_hmac(
                 "sha256",
                 password.encode(),
                 bytes.fromhex(user["salt"]),
-                int(user["iterations"]),
+                iterations,
             ).hex()
         except (KeyError, TypeError, ValueError):
             continue
@@ -545,8 +573,10 @@ def _demo_password_users(users: list[dict]) -> list[str]:
 def check_database(db_path: Path | None, laboratory: bool) -> list[dict]:
     if db_path is None:
         return [_check(
-            "database", WARN,
-            "No database path given; user/demo checks were skipped.",
+            "database", FAIL if laboratory else WARN,
+            "No database path given; user/demo checks were skipped"
+            + ("; laboratory mode needs the real database checked."
+               if laboratory else "."),
         )]
     if not db_path.is_file():
         status = FAIL if laboratory else WARN
@@ -610,24 +640,46 @@ def check_database(db_path: Path | None, laboratory: bool) -> list[dict]:
 
 
 def check_lab_gates(
-    config: dict | None, db_path: Path | None, host: str
+    config: dict | None, db_path: Path | None, host: str,
+    laboratory: bool = False,
 ) -> list[dict]:
-    """Mode, isolation attestation, MFA roles, adapter TLS flags."""
+    """Mode, isolation attestation, MFA roles, adapter TLS flags.
+
+    ``laboratory`` is the resolved mode (config or SOC_MODE). When
+    the environment forces laboratory mode, every gate below runs
+    even if the config file still says development -- that mismatch
+    is itself a failure, never a reason to skip the gates.
+    """
     if not isinstance(config, dict):
+        if laboratory:
+            return [_check(
+                "mode", FAIL,
+                "Laboratory mode is set (SOC_MODE) but no lab config "
+                "file was given; isolation, MFA and adapter gates "
+                "cannot be confirmed.",
+            )]
         return [_check(
             "mode", WARN,
             "Mode not confirmed from a config file; development "
             "mode (demo data allowed) is the default.",
         )]
     mode = config.get("mode") or "development"
-    laboratory = mode == "laboratory"
-    checks = [_check(
-        "mode", PASS if laboratory else WARN,
-        "Laboratory mode: demo data and mocks are refused."
-        if laboratory else
-        "Development mode: demo/synthetic data is allowed and must "
-        "stay labelled; do not use this for a real exercise.",
-    )]
+    config_laboratory = mode == "laboratory"
+    laboratory = laboratory or config_laboratory
+    if laboratory and not config_laboratory:
+        checks = [_check(
+            "mode", FAIL,
+            f"Laboratory mode is set but the config file mode is "
+            f"{mode!r}; make them agree before laboratory use.",
+        )]
+    else:
+        checks = [_check(
+            "mode", PASS if laboratory else WARN,
+            "Laboratory mode: demo data and mocks are refused."
+            if laboratory else
+            "Development mode: demo/synthetic data is allowed and must "
+            "stay labelled; do not use this for a real exercise.",
+        )]
     if not laboratory:
         return checks
 
@@ -781,8 +833,8 @@ def run_doctor(
     ]
     if config_error:
         checks.append(_check("config", FAIL, config_error + "."))
-    checks.append(check_config_slots(config, config_file))
-    checks.extend(check_lab_gates(config, database, bind_host))
+    checks.append(check_config_slots(config, config_file, laboratory))
+    checks.extend(check_lab_gates(config, database, bind_host, laboratory))
     checks.extend(check_database(database, laboratory))
     checks.append(check_tls(
         config, env, host=bind_host, laboratory=laboratory
