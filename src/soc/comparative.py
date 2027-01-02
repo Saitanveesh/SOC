@@ -71,6 +71,16 @@ __all__ = [
     "controlled_variables_record",
     "flag_deviations",
     "repeated_trials_plan",
+    "COMPONENT_CONFIG_VERSION",
+    "MODULE_IDS",
+    "COMPONENT_CONFIGURATION_IDS",
+    "component_configurations",
+    "get_component_configuration",
+    "component_config_hash",
+    "validate_component_config",
+    "ablation_matrix",
+    "telemetry_ids_hash",
+    "check_component_config_comparison",
 ]
 
 # -- component catalogue -----------------------------------------------------
@@ -385,20 +395,26 @@ def ablation_configurations() -> dict:
 
 
 def get_configuration(configuration_id: str) -> dict:
-    """Definition for "A", "B", or an ablation variant id."""
+    """Definition for "A", "B", an ablation variant, or a
+    component-level configuration id (see
+    :func:`component_configurations`)."""
     configuration_id = _text(configuration_id, "configuration_id")
     if configuration_id in ("A", "B"):
         return configuration_definitions()["configurations"][
             configuration_id]
     if configuration_id in ABLATION_VARIANTS:
         return ablation_configuration(configuration_id)
+    if configuration_id in COMPONENT_CONFIGURATION_IDS:
+        return get_component_configuration(configuration_id)
     raise ValueError(
         f"unknown configuration {configuration_id!r}; expected 'A', "
-        f"'B', or one of {sorted(ABLATION_VARIANTS)}")
+        f"'B', one of {sorted(ABLATION_VARIANTS)}, or one of "
+        f"{list(COMPONENT_CONFIGURATION_IDS)}")
 
 
 def _known_configuration_ids() -> list[str]:
-    return ["A", "B", *ABLATION_VARIANTS]
+    return ["A", "B", *ABLATION_VARIANTS,
+            *COMPONENT_CONFIGURATION_IDS]
 
 
 # -- baseline weakening -------------------------------------------------------
@@ -414,10 +430,23 @@ def baseline_weakening_check(configuration: Any) -> dict:
     weakened and any A-vs-B difference would be meaningless.
     """
     if isinstance(configuration, dict):
-        component_ids = _component_ids(
-            configuration.get("components")
-            or configuration.get("component_ids"))
-        configuration_id = configuration.get("configuration_id")
+        modules = configuration.get("modules")
+        if isinstance(modules, dict):
+            component_ids = [module_id for module_id, enabled
+                             in modules.items() if enabled is True]
+        elif configuration and all(
+                isinstance(value, bool)
+                for value in configuration.values()):
+            # A plain module-toggles dict.
+            component_ids = [module_id for module_id, enabled
+                             in configuration.items()
+                             if enabled is True]
+        else:
+            component_ids = _component_ids(
+                configuration.get("components")
+                or configuration.get("component_ids"))
+        configuration_id = configuration.get("configuration_id") \
+            or configuration.get("config_id")
     elif isinstance(configuration, (list, tuple)):
         component_ids = _component_ids(configuration)
         configuration_id = None
@@ -435,10 +464,10 @@ def baseline_weakening_check(configuration: Any) -> dict:
             "flag": "baseline_weakening",
             "component_id": component_id,
             "reason": (
-                f"Configuration A is missing standard capability "
-                f"'{label}'. A conventional SIEM baseline must keep "
-                f"it; removing it weakens the baseline and makes "
-                f"the comparison unfair."),
+                f"The baseline configuration is missing standard "
+                f"capability '{label}'. A conventional SIEM baseline "
+                f"must keep it; removing it weakens the baseline and "
+                f"makes the comparison unfair."),
         })
     return {
         "configuration_id": configuration_id,
@@ -523,9 +552,10 @@ def _trials(value: Any) -> list[dict]:
 
 def _trial_configuration_id(trial: dict) -> str | None:
     configuration_id = trial.get("configuration_id") \
-        or trial.get("configuration")
+        or trial.get("config_id") or trial.get("configuration")
     if isinstance(configuration_id, dict):
-        configuration_id = configuration_id.get("configuration_id")
+        configuration_id = configuration_id.get("configuration_id") \
+            or configuration_id.get("config_id")
     if isinstance(configuration_id, str) and configuration_id.strip():
         return configuration_id.strip()
     return None
@@ -540,10 +570,18 @@ def _trial_component_ids(trial: dict) -> list[str] | None:
     """
     configuration = trial.get("configuration")
     if isinstance(configuration, dict):
+        modules = configuration.get("modules")
+        if isinstance(modules, dict) and modules:
+            return [module_id for module_id, enabled
+                    in modules.items() if enabled is True]
         ids = _component_ids(configuration.get("components")
                              or configuration.get("component_ids"))
         if ids:
             return ids
+    modules = trial.get("modules")
+    if isinstance(modules, dict) and modules:
+        return [module_id for module_id, enabled in modules.items()
+                if enabled is True]
     ids = _component_ids(trial.get("components")
                          or trial.get("component_ids"))
     if ids:
@@ -680,6 +718,7 @@ def check_fairness(trials: Any, *,
                    expected_rules_hash: str | None = None,
                    expected_infrastructure_id: str | None = None,
                    expected_telemetry_ids: Any = None,
+                   expected_telemetry_hash: str | None = None,
                    strict: bool = False) -> dict:
     """Check that compared trials were run fairly.
 
@@ -687,6 +726,21 @@ def check_fairness(trials: Any, *,
     ``strict=True`` any failed check raises ``ValueError`` instead
     (enforced); otherwise failures are flagged in the result.
     Expected identifiers, when supplied, must also match.
+
+    ``comparable`` is narrower than ``fair``: it is False (and
+    ``incomparable`` True, with ``incomparable_reasons``) when
+    either side has no trials, when lab and synthetic (or
+    unlabelled) trials are mixed, when the dataset, rules, or
+    telemetry hashes or the infrastructure differ or are
+    unrecorded, when trials are not paired by scenario and
+    repetition, when a supplied component configuration is
+    invalid or does not match its label, or when the baseline
+    was weakened -- such trials must not be compared as a module
+    effect at all.
+    A recorded ``telemetry_hash`` must match across trials; when
+    none is recorded the telemetry identifiers check governs
+    (use :func:`check_component_config_comparison` where a
+    telemetry hash is mandatory).
     """
     left = _text(left_configuration, "left_configuration")
     right = _text(right_configuration, "right_configuration")
@@ -816,6 +870,31 @@ def check_fairness(trials: Any, *,
         [_telemetry_ids(t) for t in rows], expected_telemetry,
         "telemetry identifiers")
 
+    # Telemetry pinned by hash, when recorded. All-absent passes
+    # here (identifiers above govern); partial, invalid, or
+    # differing hashes make the trials incomparable.
+    telemetry_hashes = hash_values("telemetry_hash")
+    expected_telemetry_hash_value = (
+        _check_hash(expected_telemetry_hash, "expected_telemetry_hash")
+        if expected_telemetry_hash is not None else None)
+    if all(value is None for value in telemetry_hashes) \
+            and expected_telemetry_hash_value is None:
+        record(
+            "same_telemetry_hash",
+            "Same telemetry hash in both configurations",
+            True,
+            "no telemetry_hash recorded; telemetry identifiers "
+            "were checked instead",
+            values=[], missing_count=len(telemetry_hashes),
+            recorded=False)
+    else:
+        same_value_check(
+            "same_telemetry_hash",
+            "Same telemetry hash in both configurations",
+            telemetry_hashes, expected_telemetry_hash_value,
+            "telemetry hash")
+        checks[-1]["recorded"] = True
+
     data_kinds = [t.get("data_kind") for t in rows
                   if t.get("data_kind") is not None]
     invalid_kinds = [kind for kind in data_kinds
@@ -874,11 +953,13 @@ def check_fairness(trials: Any, *,
         unknown=unknown_components,
     )
 
-    # Baseline weakening: only meaningful when A is one side.
+    # Baseline weakening: meaningful when a conventional baseline
+    # (A or conventional_siem) is one side.
+    baseline_ids = {"A", "conventional_siem"}
     weakening_flags: list[dict] = []
-    if left == "A" or right == "A":
+    if baseline_ids & {left, right}:
         for trial in rows:
-            if _trial_configuration_id(trial) != "A":
+            if _trial_configuration_id(trial) not in baseline_ids:
                 continue
             component_ids = _trial_component_ids(trial)
             if component_ids is None:
@@ -889,22 +970,22 @@ def check_fairness(trials: Any, *,
                     {"trial_id": trial.get("trial_id"), **flag})
     record(
         "baseline_not_weakened",
-        "Configuration A keeps standard SIEM capabilities",
+        "Baseline keeps standard SIEM capabilities",
         not weakening_flags,
-        ("Configuration A keeps standard monitoring, correlation, "
+        ("the baseline keeps standard monitoring, correlation, "
          "alerts, and manual response"
          if not weakening_flags else
-         "Configuration A is missing standard capability; beating "
+         "the baseline is missing standard capability; beating "
          "a weakened baseline would prove nothing"),
         flags=weakening_flags,
     )
 
-    # A must not quietly contain B-only components either.
+    # The baseline must not quietly contain added components either.
     contamination: list[dict] = []
-    if left == "A" or right == "A":
+    if baseline_ids & {left, right}:
         b_only_ids = {c["component_id"] for c in B_ONLY_COMPONENTS}
         for trial in rows:
-            if _trial_configuration_id(trial) != "A":
+            if _trial_configuration_id(trial) not in baseline_ids:
                 continue
             component_ids = _trial_component_ids(trial) or []
             extra = sorted(b_only_ids & set(component_ids))
@@ -912,18 +993,62 @@ def check_fairness(trials: Any, *,
                 contamination.append({
                     "trial_id": trial.get("trial_id"),
                     "component_ids": extra,
-                    "reason": "Configuration A contains B-only "
-                              "component(s); the baseline is then "
-                              "not a conventional SIEM",
+                    "reason": "the baseline contains added "
+                              "component(s); it is then not a "
+                              "conventional SIEM",
                 })
     record(
         "baseline_not_contaminated",
-        "Configuration A has no B-only components",
+        "Baseline has no added components",
         not contamination,
-        ("Configuration A contains no B-only components"
+        ("the baseline contains no added components"
          if not contamination else
-         "Configuration A contains B-only components; see details"),
+         "the baseline contains added components; see details"),
         flags=contamination,
+    )
+
+    # Supplied component configurations must be valid versioned
+    # data and must match the configuration they are labelled as;
+    # otherwise the module difference being claimed is not the
+    # module difference that ran.
+    config_problems: list[dict] = []
+    for trial in rows:
+        supplied = trial.get("configuration")
+        supplied = supplied if isinstance(supplied, dict) else trial
+        if not any(key in supplied for key in
+                   ("modules", "config_hash", "config_version")):
+            continue
+        validation = validate_component_config(supplied)
+        for error in validation["errors"]:
+            config_problems.append({
+                "trial_id": trial.get("trial_id"),
+                "configuration_id": _trial_configuration_id(trial),
+                "reason": error,
+            })
+        labelled = _trial_configuration_id(trial)
+        if labelled in COMPONENT_CONFIGURATION_IDS \
+                and isinstance(supplied.get("modules"), dict):
+            canonical = get_component_configuration(labelled)
+            if supplied["modules"] != canonical["modules"]:
+                config_problems.append({
+                    "trial_id": trial.get("trial_id"),
+                    "configuration_id": labelled,
+                    "reason": (
+                        f"module toggles do not match the "
+                        f"{labelled!r} definition at version "
+                        f"{COMPONENT_CONFIG_VERSION}; label the "
+                        "trial with the configuration that ran"),
+                })
+    record(
+        "component_config_valid",
+        "Component configurations are valid and as labelled",
+        not config_problems,
+        ("every supplied component configuration is valid "
+         "versioned data matching its label"
+         if not config_problems else
+         "some supplied component configurations are invalid or "
+         "do not match their label; see details"),
+        problems=config_problems,
     )
 
     pairing = pair_trials(rows, left_configuration=left,
@@ -946,8 +1071,23 @@ def check_fairness(trials: Any, *,
     flags = [{"check": check["check"], "label": check["label"],
               "reason": check["reason"]}
              for check in checks if not check["passed"]]
+    incomparable_checks = {
+        "both_configurations_present", "single_data_kind",
+        "same_dataset_hash", "same_rules_hash",
+        "same_infrastructure", "same_telemetry",
+        "same_telemetry_hash", "component_config_valid",
+        "baseline_not_weakened", "baseline_not_contaminated",
+        "shared_components_present", "trials_paired",
+    }
+    incomparable_reasons = [
+        flag["reason"] for flag in flags
+        if flag["check"] in incomparable_checks]
+    comparable = bool(rows) and not incomparable_reasons
     result = {
         "fair": fair,
+        "comparable": comparable,
+        "incomparable": not comparable,
+        "incomparable_reasons": incomparable_reasons,
         "label": ("Fair comparison" if fair
                   else "Comparison is not fair yet"),
         "left_configuration": left,
@@ -1323,4 +1463,574 @@ def repeated_trials_plan(scenarios: Any, *, repetitions: int,
             "results and predicts none. Run the trials, then use "
             "check_fairness and flag_deviations on the recorded "
             "trial records before comparing outcomes."),
+    }
+
+
+# -- component-level configurations (versioned data) ---------------------------
+#
+# Five cumulative configurations, each a superset of the previous,
+# so a study can attribute a difference to the group of modules
+# added at one step, and the ablation matrix below can then ask
+# about single modules. Every configuration carries the full
+# module-toggles dict (every module named, True or False), a
+# config version, and a hash over {config_id, version, modules}:
+# editing a toggle without changing the version is detectable,
+# and a changed definition needs a new version.
+#
+#   conventional_siem   shared baseline only (= Configuration A)
+#   unified_evidence    + integrated validation, evidence-linked
+#                         investigation, attack reconstruction
+#   digital_twin        + infrastructure-aware analysis, twin
+#   adaptive_defense    + adaptive recommendations
+#   complete_framework  + authorized response and retest (= B)
+#
+# The shared modules are on in all five and must stay on:
+# switching one off is baseline weakening, not an ablation.
+
+COMPONENT_CONFIG_VERSION = "1.0.0"
+
+MODULE_IDS = tuple(
+    component["component_id"]
+    for component in (*SHARED_COMPONENTS, *B_ONLY_COMPONENTS))
+
+# config_id -> (label, description, based_on, modules added here)
+_COMPONENT_CONFIGURATION_SPECS = {
+    "conventional_siem": (
+        "Conventional SIEM",
+        "Standard monitoring, detection rules, correlation, "
+        "alerts, and manual analyst response. A complete "
+        "conventional baseline, not a weakened one.",
+        None,
+        (),
+    ),
+    "unified_evidence": (
+        "Unified evidence",
+        "Conventional SIEM plus integrated validation, "
+        "evidence-linked investigation, and attack "
+        "reconstruction over one shared evidence record.",
+        "conventional_siem",
+        ("integrated_validation", "evidence_linked_investigation",
+         "attack_reconstruction"),
+    ),
+    "digital_twin": (
+        "Digital twin",
+        "Unified evidence plus infrastructure-aware analysis "
+        "and the digital twin of asset roles, state, and "
+        "connections.",
+        "unified_evidence",
+        ("infrastructure_aware_analysis", "digital_twin"),
+    ),
+    "adaptive_defense": (
+        "Adaptive defense",
+        "Digital twin configuration plus adaptive defensive "
+        "recommendations driven by coverage gaps and open "
+        "incidents. Recommendations only; response stays manual.",
+        "digital_twin",
+        ("adaptive_recommendations",),
+    ),
+    "complete_framework": (
+        "Complete framework",
+        "Adaptive defense plus authorized defensive response "
+        "with retest. Equivalent to Configuration B.",
+        "adaptive_defense",
+        ("authorized_response_retest",),
+    ),
+}
+
+COMPONENT_CONFIGURATION_IDS = tuple(_COMPONENT_CONFIGURATION_SPECS)
+
+
+def component_config_hash(config_id: str, modules: Any, *,
+                          version: str = COMPONENT_CONFIG_VERSION
+                          ) -> str:
+    """SHA-256 pinning one component configuration definition.
+
+    Hashes the canonical JSON of ``{config_id, version, modules}``
+    so any toggle, version, or identity change changes the hash.
+    ``modules`` must name every module with a boolean toggle.
+    """
+    config_id = _text(config_id, "config_id")
+    version = _text(version, "version")
+    toggles = _module_toggles(modules)
+    canonical = json.dumps(
+        {"config_id": config_id, "version": version,
+         "modules": toggles},
+        sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _module_toggles(modules: Any) -> dict:
+    """Validated toggles dict in catalogue order, or ValueError."""
+    if not isinstance(modules, dict):
+        raise ValueError("modules must be an object of module toggles")
+    unknown = sorted(set(modules) - set(MODULE_IDS))
+    if unknown:
+        raise ValueError(f"unknown module(s): {', '.join(unknown)}")
+    missing = [module_id for module_id in MODULE_IDS
+               if module_id not in modules]
+    if missing:
+        raise ValueError(
+            "modules must name every module; missing: "
+            + ", ".join(missing))
+    for module_id in MODULE_IDS:
+        if not isinstance(modules[module_id], bool):
+            raise ValueError(
+                f"modules[{module_id!r}] must be true or false")
+    return {module_id: modules[module_id] for module_id in MODULE_IDS}
+
+
+def _component_configuration(config_id: str, modules: dict, *,
+                             label: str, description: str,
+                             based_on: str | None,
+                             added: list[str]) -> dict:
+    enabled = [m for m in MODULE_IDS if modules[m]]
+    disabled = [m for m in MODULE_IDS if not modules[m]]
+    return {
+        "config_id": config_id,
+        "configuration_id": config_id,
+        "label": label,
+        "description": description,
+        "based_on": based_on,
+        "config_version": COMPONENT_CONFIG_VERSION,
+        "version": COMPONENT_CONFIG_VERSION,
+        "modules": dict(modules),
+        "enabled_module_ids": enabled,
+        "disabled_module_ids": disabled,
+        "added_module_ids": list(added),
+        "config_hash": component_config_hash(config_id, modules),
+        # Compatibility with the A/B configuration shape.
+        "components": _components(enabled),
+        "component_ids": enabled,
+        "shared_component_ids": [
+            m for m in enabled
+            if m in STANDARD_BASELINE_COMPONENTS],
+        "added_component_ids": [
+            m for m in enabled
+            if m not in STANDARD_BASELINE_COMPONENTS],
+        "disabled_component_ids": disabled,
+        "disabled_components": _components(disabled),
+    }
+
+
+def get_component_configuration(config_id: str, *,
+                                version: str | None = None) -> dict:
+    """One component-level configuration as versioned data.
+
+    ``version``, when supplied, must equal
+    ``COMPONENT_CONFIG_VERSION``; a definition from another
+    version is refused rather than silently reinterpreted.
+    """
+    config_id = _text(config_id, "config_id")
+    if config_id not in _COMPONENT_CONFIGURATION_SPECS:
+        raise ValueError(
+            f"unknown component configuration {config_id!r}; "
+            f"expected one of {list(COMPONENT_CONFIGURATION_IDS)}")
+    if version is not None and version != COMPONENT_CONFIG_VERSION:
+        raise ValueError(
+            f"component configuration version {version!r} is not "
+            f"the current version {COMPONENT_CONFIG_VERSION!r}")
+    enabled = set(STANDARD_BASELINE_COMPONENTS)
+    result = None
+    for current_id in COMPONENT_CONFIGURATION_IDS:
+        label, description, based_on, added = \
+            _COMPONENT_CONFIGURATION_SPECS[current_id]
+        enabled.update(added)
+        if current_id == config_id:
+            modules = {m: m in enabled for m in MODULE_IDS}
+            result = _component_configuration(
+                config_id, modules, label=label,
+                description=description, based_on=based_on,
+                added=list(added))
+            break
+    return result
+
+
+def component_configurations() -> dict:
+    """All five component-level configurations as versioned data."""
+    return {
+        "config_version": COMPONENT_CONFIG_VERSION,
+        "module_ids": list(MODULE_IDS),
+        "shared_module_ids": list(STANDARD_BASELINE_COMPONENTS),
+        "added_module_ids": [c["component_id"]
+                             for c in B_ONLY_COMPONENTS],
+        "modules": copy.deepcopy(
+            list(SHARED_COMPONENTS) + list(B_ONLY_COMPONENTS)),
+        "configuration_ids": list(COMPONENT_CONFIGURATION_IDS),
+        "configurations": {
+            config_id: get_component_configuration(config_id)
+            for config_id in COMPONENT_CONFIGURATION_IDS
+        },
+        "note": (
+            "Cumulative configurations: each adds the listed "
+            "modules to the previous one, with the shared "
+            "monitoring, telemetry, rules, correlation, alerts, "
+            "and manual response on in all five. Compare adjacent "
+            "configurations for a module group's contribution and "
+            "use the ablation matrix for single modules. Every "
+            "comparison needs the same telemetry, rules, and "
+            "dataset hashes or it is incomparable."),
+    }
+
+
+def validate_component_config(configuration: Any) -> dict:
+    """Check a supplied component configuration as versioned data.
+
+    Reports errors (unknown/missing/non-boolean toggles, wrong
+    version, hash mismatch) and baseline weakening (a shared
+    module switched off) instead of raising, so a fairness check
+    can flag the trial that carried it. A canonical
+    ``config_id`` must also carry that configuration's canonical
+    toggles: recomputing the hash over edited toggles does not
+    make the result the labelled configuration. Non-canonical
+    ids (ablation variants) are checked against their own
+    recorded toggles and hash only.
+    """
+    errors: list[str] = []
+    if not isinstance(configuration, dict):
+        return {"valid": False, "weakened": False,
+                "errors": ["configuration must be an object"],
+                "config_id": None}
+    config_id = configuration.get("config_id") \
+        or configuration.get("configuration_id")
+    named_ids = {
+        value.strip()
+        for value in (configuration.get("config_id"),
+                      configuration.get("configuration_id"))
+        if isinstance(value, str) and value.strip()}
+    if len(named_ids) > 1:
+        errors.append(
+            "config_id and configuration_id disagree ("
+            + ", ".join(sorted(named_ids))
+            + "); a configuration must carry one identity")
+    modules = configuration.get("modules")
+    toggles = None
+    if modules is None:
+        errors.append("configuration does not record module toggles")
+    else:
+        try:
+            toggles = _module_toggles(modules)
+        except ValueError as exc:
+            errors.append(str(exc))
+    version = configuration.get("config_version") \
+        or configuration.get("version")
+    if version is None:
+        errors.append("configuration does not record a config version")
+    elif version != COMPONENT_CONFIG_VERSION:
+        errors.append(
+            f"config version {version!r} is not the current "
+            f"version {COMPONENT_CONFIG_VERSION!r}")
+    supplied_hash = configuration.get("config_hash")
+    if toggles is not None and isinstance(config_id, str) \
+            and config_id.strip():
+        expected_hash = component_config_hash(
+            config_id.strip(), toggles,
+            version=version if isinstance(version, str)
+            and version.strip() else COMPONENT_CONFIG_VERSION)
+        if supplied_hash is None:
+            errors.append("configuration does not record a config hash")
+        elif supplied_hash != expected_hash:
+            errors.append(
+                "config hash does not match the recorded toggles "
+                "and version; the definition was edited or the "
+                "hash belongs to another configuration")
+    elif supplied_hash is not None:
+        try:
+            _check_hash(supplied_hash, "config_hash")
+        except ValueError as exc:
+            errors.append(str(exc))
+    if toggles is not None:
+        for named_id in sorted(named_ids):
+            if named_id not in COMPONENT_CONFIGURATION_IDS:
+                continue
+            canonical = get_component_configuration(named_id)
+            differing = [
+                module_id for module_id in MODULE_IDS
+                if toggles[module_id]
+                != canonical["modules"][module_id]]
+            if differing:
+                errors.append(
+                    f"module toggles do not match the canonical "
+                    f"{named_id!r} definition at version "
+                    f"{COMPONENT_CONFIG_VERSION} (differing: "
+                    + ", ".join(differing)
+                    + "); label the configuration that actually "
+                    "ran, using a non-canonical id for a variant")
+    weakened = bool(toggles) and any(
+        not toggles[module_id]
+        for module_id in STANDARD_BASELINE_COMPONENTS)
+    if weakened:
+        missing = [m for m in STANDARD_BASELINE_COMPONENTS
+                   if not toggles[m]]
+        errors.append(
+            "shared module(s) switched off ("
+            + ", ".join(missing)
+            + "): that is baseline weakening, not an ablation")
+    return {
+        "valid": not errors,
+        "weakened": weakened,
+        "errors": errors,
+        "config_id": config_id,
+        "config_version": version,
+        "config_hash": supplied_hash,
+    }
+
+
+def ablation_matrix(*, base_config_id: str = "complete_framework",
+                    mode: str = "leave_one_out") -> dict:
+    """Generate an ablation matrix as versioned configuration data.
+
+    ``leave_one_out``: the base configuration with exactly one
+    enabled added module switched off per row (shared modules are
+    never ablated). ``add_one_in``: the conventional baseline with
+    exactly one added module switched on per row. ``both``: both
+    sets. Each row is a full configuration (toggles, version,
+    hash) plus the comparison it supports. Rows are definitions
+    only; running them fairly still needs identical telemetry,
+    rules, and dataset hashes on both sides.
+    """
+    if mode not in ("leave_one_out", "add_one_in", "both"):
+        raise ValueError(
+            "mode must be 'leave_one_out', 'add_one_in', or 'both'")
+    base = get_component_configuration(base_config_id)
+    added_ids = [c["component_id"] for c in B_ONLY_COMPONENTS]
+    rows: list[dict] = []
+
+    def row(variant_id: str, modules: dict, changed: str,
+            change: str, comparison_base: str, purpose: str) -> dict:
+        variant = _component_configuration(
+            variant_id, modules,
+            label=f"{variant_id.replace('_', ' ')} (ablation)",
+            description=purpose, based_on=comparison_base, added=[])
+        return {
+            "row_id": variant_id,
+            "mode": change,
+            "base_config_id": comparison_base,
+            "changed_module_id": changed,
+            "changed_module_label":
+                _COMPONENT_BY_ID[changed]["label"],
+            "change": ("switched off" if change == "leave_one_out"
+                       else "switched on"),
+            "purpose": purpose,
+            "comparison": {"left": comparison_base,
+                           "right": variant_id},
+            "configuration": variant,
+            "config_hash": variant["config_hash"],
+            "fairness_requirement": (
+                "same telemetry hash, rules hash, and dataset "
+                "hash on both sides, or the comparison is "
+                "incomparable"),
+        }
+
+    if mode in ("leave_one_out", "both"):
+        for module_id in added_ids:
+            if not base["modules"][module_id]:
+                continue
+            modules = dict(base["modules"], **{module_id: False})
+            rows.append(row(
+                f"{base_config_id}_without_{module_id}", modules,
+                module_id, "leave_one_out", base_config_id,
+                f"{base['label']} with "
+                f"{_COMPONENT_BY_ID[module_id]['label'].lower()} "
+                "switched off, to measure what that module itself "
+                "contributes."))
+    if mode in ("add_one_in", "both"):
+        baseline = get_component_configuration("conventional_siem")
+        for module_id in added_ids:
+            modules = dict(baseline["modules"], **{module_id: True})
+            rows.append(row(
+                f"conventional_siem_with_{module_id}", modules,
+                module_id, "add_one_in", "conventional_siem",
+                "Conventional SIEM with only "
+                f"{_COMPONENT_BY_ID[module_id]['label'].lower()} "
+                "switched on, to measure that module on its own."))
+    return {
+        "config_version": COMPONENT_CONFIG_VERSION,
+        "base_config_id": base_config_id,
+        "mode": mode,
+        "rows": rows,
+        "row_count": len(rows),
+        "changed_module_ids": [r["changed_module_id"] for r in rows],
+        "note": (
+            "Shared modules are never ablated: switching off "
+            "standard monitoring, rules, correlation, alerts, or "
+            "manual response would weaken the baseline. "
+            "Leave-one-out rows measure a module inside the full "
+            "configuration; add-one-in rows measure it alone; "
+            "the two need not agree when modules interact."),
+    }
+
+
+def telemetry_ids_hash(telemetry_ids: Any) -> str:
+    """SHA-256 pinning a set of telemetry source identifiers."""
+    ids = _telemetry_ids({"telemetry_ids": telemetry_ids})
+    if ids is None:
+        raise ValueError(
+            "telemetry_ids must name at least one telemetry source")
+    canonical = json.dumps(ids, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _comparison_context(context: Any, side: str) -> dict:
+    """Normalised {dataset,rules,telemetry} hashes for one side."""
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        raise ValueError(f"{side}_context must be an object")
+    result: dict[str, str | None] = {}
+    for field in ("dataset_hash", "rules_hash", "telemetry_hash"):
+        value = context.get(field)
+        if isinstance(value, str) and value.strip():
+            try:
+                result[field] = _check_hash(value, field)
+            except ValueError:
+                result[field] = f"invalid:{value.strip()}"
+        else:
+            result[field] = None
+    if result["telemetry_hash"] is None \
+            and context.get("telemetry_ids") is not None:
+        try:
+            result["telemetry_hash"] = telemetry_ids_hash(
+                context["telemetry_ids"])
+        except ValueError:
+            result["telemetry_hash"] = "invalid:telemetry_ids"
+    return result
+
+
+def check_component_config_comparison(left_configuration: Any,
+                                      right_configuration: Any, *,
+                                      left_context: Any = None,
+                                      right_context: Any = None
+                                      ) -> dict:
+    """Decide whether two module configurations may be compared.
+
+    Each side is a component configuration id or a supplied
+    configuration dict; each context records the ``dataset_hash``,
+    ``rules_hash``, and ``telemetry_hash`` (or ``telemetry_ids``,
+    hashed here) that side ran with. All three hashes are
+    mandatory and must match: a missing, invalid, or differing
+    hash flags the comparison **incomparable**, because a module
+    effect cannot be separated from a data, rules, or telemetry
+    effect. Baseline weakening (shared module off), invalid
+    configuration data, and a canonical config id carrying
+    non-canonical toggles are likewise incomparable. The differing
+    modules are listed so the claimed effect is explicit.
+    """
+    sides = []
+    for configuration in (left_configuration, right_configuration):
+        if isinstance(configuration, str):
+            sides.append(get_component_configuration(configuration))
+        elif isinstance(configuration, dict):
+            sides.append(configuration)
+        else:
+            raise ValueError(
+                "configurations must be component configuration "
+                "ids or configuration objects")
+    left, right = sides
+    contexts = {
+        "left": _comparison_context(left_context, "left"),
+        "right": _comparison_context(right_context, "right"),
+    }
+    checks: list[dict] = []
+
+    def record(check: str, label: str, passed: bool,
+               reason: str) -> None:
+        checks.append({"check": check, "label": label,
+                       "passed": bool(passed), "reason": reason})
+
+    for field, label in (("dataset_hash", "Same dataset hash"),
+                         ("rules_hash", "Same rules hash"),
+                         ("telemetry_hash", "Same telemetry hash")):
+        left_value = contexts["left"][field]
+        right_value = contexts["right"][field]
+        if left_value is None or right_value is None:
+            missing = [side for side, value in
+                       (("left", left_value), ("right", right_value))
+                       if value is None]
+            record(f"same_{field}", label, False,
+                   f"{field} not recorded for the "
+                   f"{' and '.join(missing)} side; sameness cannot "
+                   "be shown, so the comparison is incomparable")
+        elif left_value.startswith("invalid:") \
+                or right_value.startswith("invalid:"):
+            record(f"same_{field}", label, False,
+                   f"{field} is not a SHA-256 hash on at least one "
+                   "side; the comparison is incomparable")
+        elif left_value != right_value:
+            record(f"same_{field}", label, False,
+                   f"the two sides ran with different {field} "
+                   "values; any difference could come from that, "
+                   "not from the modules, so the comparison is "
+                   "incomparable")
+        else:
+            record(f"same_{field}", label, True,
+                   f"both sides share the same {field}")
+
+    validations = [validate_component_config(side) for side in sides]
+    for side_name, validation in zip(("left", "right"), validations):
+        record(
+            f"{side_name}_config_valid",
+            f"{side_name.capitalize()} configuration is valid "
+            "versioned data",
+            validation["valid"],
+            ("valid toggles, version, and hash; shared modules on"
+             if validation["valid"] else
+             "; ".join(validation["errors"])))
+    versions = {side.get("config_version") or side.get("version")
+                for side in sides}
+    record(
+        "same_config_version", "Same config version",
+        len(versions) == 1 and None not in versions,
+        ("both configurations are version "
+         f"{next(iter(versions))}"
+         if len(versions) == 1 and None not in versions else
+         f"config versions differ or are unrecorded: "
+         f"{sorted(str(v) for v in versions)}"))
+
+    def toggles(side: dict) -> dict:
+        modules = side.get("modules")
+        return modules if isinstance(modules, dict) else {}
+
+    differing = [module_id for module_id in MODULE_IDS
+                 if toggles(left).get(module_id)
+                 != toggles(right).get(module_id)]
+    record(
+        "modules_differ", "Configurations differ in modules",
+        bool(differing),
+        (f"differing module(s): {', '.join(differing)}"
+         if differing else
+         "the two configurations enable exactly the same modules; "
+         "there is no module difference to measure"))
+
+    comparable = all(check["passed"] for check in checks)
+    flags = [{"check": check["check"], "label": check["label"],
+              "reason": check["reason"]}
+             for check in checks if not check["passed"]]
+    return {
+        "comparable": comparable,
+        "incomparable": not comparable,
+        "label": ("Comparable module configuration comparison"
+                  if comparable else
+                  "Incomparable: do not compare as a module effect"),
+        "left_config_id": left.get("config_id")
+        or left.get("configuration_id"),
+        "right_config_id": right.get("config_id")
+        or right.get("configuration_id"),
+        "left_config_hash": left.get("config_hash"),
+        "right_config_hash": right.get("config_hash"),
+        "config_version": COMPONENT_CONFIG_VERSION,
+        "differing_module_ids": differing,
+        "contexts": contexts,
+        "checks": checks,
+        "flags": flags,
+        "incomparable_reasons": [flag["reason"] for flag in flags],
+        "baseline_weakening": [
+            {"side": side_name,
+             **baseline_weakening_check(side)}
+            for side_name, side in zip(("left", "right"), sides)
+            if baseline_weakening_check(side)["weakened"]],
+        "note": (
+            "Comparable means the only recorded difference is the "
+            "module toggles: same telemetry, rules, and dataset "
+            "hashes, valid versioned configurations, and no "
+            "baseline weakening. It records no results."),
     }

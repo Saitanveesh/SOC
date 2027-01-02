@@ -3570,12 +3570,12 @@ async function pageResearch() {
     '<label>Hypothesis <input name="hypothesis" required size="34" ' +
     'placeholder="Expected result, stated before measuring"></label>' +
     '<label>Configuration <input name="configuration" required ' +
-    'placeholder="Configuration under test"></label>' +
+    'placeholder="complete_framework, unified_evidence, or B"></label>' +
     '<label>Scenario <input name="scenario" required ' +
     'placeholder="Scenario name or reference"></label>' +
     '<label>Baseline configuration ' +
     '<input name="baseline_configuration" ' +
-    'placeholder="Optional, for A/B comparison"></label>' +
+    'placeholder="conventional_siem, or A (optional)"></label>' +
     '<label>Repetitions <input name="repetitions" type="number" ' +
     'min="1" step="1" placeholder="Optional"></label>' +
     '<label>Notes <input name="notes" size="28" ' +
@@ -3813,6 +3813,45 @@ async function pageResearch() {
               "from recorded measurements and appear here once " +
               "there is data to plot."));
 
+  const methodology = isObj(data.methodology) ? data.methodology : null;
+  const methRows = methodology ? [
+    { item: "Objective", detail: methodology.objective || "Unavailable" },
+    { item: "Independent evidence collector",
+      detail: researchVal(methodology.evidence_collector) },
+    { item: "Component configurations",
+      detail: methodology.component_configurations
+        ? (methodology.component_configurations.configuration_ids || [])
+            .join(", ") + " (ablation rows: " +
+            researchVal(methodology.ablation_rows) + ")"
+        : "Unavailable" },
+    { item: "Protocol freeze",
+      detail: researchVal(methodology.protocol) },
+    { item: "Blinded evaluation",
+      detail: researchVal(methodology.blinded_evaluation) },
+    { item: "Approval, consent, analyst experience",
+      detail: researchVal(methodology.human_subjects) },
+    { item: "Negative and failed results",
+      detail: researchVal(methodology.negative_results) },
+    { item: "Legitimate activity and false alerts",
+      detail: researchVal(methodology.legitimate_activity) },
+    { item: "Service availability impact",
+      detail: researchVal(methodology.availability_impact) },
+    { item: "Sample size from pilot",
+      detail: researchVal(methodology.sample_size) },
+    { item: "Reproducible export",
+      detail: methodology.reproducible_export || "Unavailable" },
+  ] : [];
+  const methodologyHtml = section("Research methodology",
+    note("The objective is to determine where the framework " +
+      "performs better, where it does not, and why — not to " +
+      "prove superiority. Development, pilot and final data " +
+      "stay separate; missing values are Unavailable.") +
+    table(methRows, ["item", "detail"], null,
+      methodology === null ? unavailable("Research methodology")
+        : "No methodology records yet.",
+      { id: "research-methodology", title: "Methodology item",
+        source: "Research methodology" }));
+
   const exportHtml = section("Dataset export",
     '<div class="panel"><div class="research-export-links">' +
     (loaded.error
@@ -3844,7 +3883,7 @@ async function pageResearch() {
       "origin; anything not measured yet is Unavailable.") +
     experimentsHtml + comparisonsHtml + measurementsHtml +
     baselineHtml + historicalHtml + statisticsHtml + evidenceHtml +
-    plotsHtml + exportHtml);
+    methodologyHtml + plotsHtml + exportHtml);
   wireForm("research-experiment-form", "research",
     "Experiment created.", (body) => {
       if (body.repetitions !== undefined) {

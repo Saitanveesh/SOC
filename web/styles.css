@@ -239,6 +239,13 @@ td.id, td.ts, .mono-cell { font-family: var(--mono); font-size: 12px; }
 }
 .kv td { overflow-wrap: anywhere; }
 .dense-table { margin-bottom: 4px; }
+/* Methodology prose lives in the detail column and must wrap
+   inside the table, never run off the right edge as a
+   single-line status chip did (QA defect D10). */
+#research-methodology td {
+  white-space: normal; overflow-wrap: anywhere;
+}
+#research-methodology td:nth-child(2) { width: 230px; }
 .dense-toolbar {
   display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: end;
   background: var(--wash); border: 1px solid var(--border);
