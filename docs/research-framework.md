@@ -174,3 +174,63 @@ physical deployment; until then there are no laboratory results.
 - Statistical power depends on the number of repeated trials and
   analysts the faculty can schedule.
 - Clock uncertainty limits the precision of time-based metrics.
+
+## Methodology strengthening (2027-01-02)
+
+The objective is not to prove that the framework is superior at
+any cost. The objective is to determine scientifically where it
+performs better, where it does not, and why.
+
+- An independent evidence collector preserves original laboratory
+  telemetry in a separate write-once, hash-chained store.
+  Analytical results never overwrite originals, and the
+  collector's own CPU, memory, throughput and append latency are
+  measured so its overhead is reported, not assumed away.
+- Reference observations and ground truth live in an
+  evaluation-only store. Detection, incident analysis and
+  defensive recommendations cannot read them; access requires
+  the evaluation purpose and is logged.
+- Component-level evaluation compares five versioned
+  configurations: conventional SIEM, unified evidence
+  management, Digital Twin, adaptive defense and the complete
+  framework, plus leave-one-out and add-one-in ablation rows.
+  Comparisons require identical telemetry, rules and dataset
+  hashes or they are flagged incomparable. The baseline is never
+  artificially weakened.
+- Legitimate network activity is recorded alongside authorized
+  experiments so false alerts are measured, not only detections.
+- Investigation correctness, evidence completeness, analyst
+  decision consistency, response effectiveness, resource
+  overhead and defensive-response impact on legitimate service
+  availability are measured with documented definitions;
+  missing values are unavailable, never zero.
+- Resilience experiments use controlled copies of captured
+  telemetry with missing, delayed or contradictory records.
+  Originals are preserved and hash-verified.
+- Experiments repeat with randomized or counterbalanced task
+  order. Confidence intervals and effect sizes are reported.
+  The final sample size is estimated from pilot variance after
+  pilot measurements, and labelled an estimate.
+- Investigation results are scored blind where feasible:
+  configuration identity stays sealed until scores lock.
+  Analyst experience is recorded. Institutional approval and
+  participant consent must be recorded before analyst tasks can
+  be marked final.
+- Failed experiments, incorrect conclusions, missing
+  measurements and negative results are recorded and retained.
+  Exclusion requires a reason and a sensitivity note; nothing
+  is selectively discarded.
+- Experimental configurations, software releases, measurement
+  definitions and evidence manifests are versioned and hashed.
+- The evaluation protocol is frozen and approved before final
+  results are collected. A post-freeze change creates a new
+  protocol version and blocks final marking until re-approved.
+  Development and pilot measurements stay separate from final
+  results and are never pooled silently.
+- Exports are reproducible bundles: dataset, definitions,
+  versions, evidence manifest, limitations and a standalone
+  analysis script that recomputes headline statistics from the
+  exported data alone, for independent verification.
+
+Real laboratory observations are used for the paper. Development
+fixtures verify software only.

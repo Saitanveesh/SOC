@@ -36,6 +36,7 @@ from xml.sax.saxutils import escape as _xml_escape
 from . import __version__ as _soc_version
 from .measurement_engine import METRIC_DEFINITIONS
 from .research_metrics import require_data_kind
+from .statistics_engine import cohen_dz, describe
 
 DEFAULT_LIMITATIONS = [
     "Values are computed only from the supplied records; absent "
@@ -62,14 +63,38 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
     ("credential", re.compile(
         r"(?i)\b(authorization\s*:\s*(?:bearer|basic))\s+\S+"),
      r"\1 [REDACTED:credential]"),
+    # Bare Bearer token without the Authorization header name.
+    # Six-plus token characters, so the innocent phrase
+    # "bearer token" survives.
+    ("credential", re.compile(
+        r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}"),
+     r"\1 [REDACTED:credential]"),
+    # JWT (base64url header starts "eyJ" for a JSON object).
+    ("credential", re.compile(
+        r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}"
+        r"\.[A-Za-z0-9_-]{6,}\b"),
+     "[REDACTED:credential]"),
     ("credential", re.compile(
         r"(?i)\b(password|passwd|pwd|api[_-]?key|access[_-]?token|"
         r"auth[_-]?token|secret|client[_-]?secret|credential)s?"
         r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"),
      r"\1\2[REDACTED:credential]"),
+    # "the secret is <value>" prose form.
+    ("credential", re.compile(
+        r"(?i)\b(password|passwd|secret|token|api[_-]?key|"
+        r"access[_-]?token)(\s+is\s+)(\"[^\"]*\"|'[^']*'|\S+)"),
+     r"\1\2[REDACTED:credential]"),
+    # Credentials embedded in a URL: scheme://user:password@host
+    ("credential", re.compile(
+        r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)"),
+     r"\1[REDACTED:credential]\3"),
     ("credential", re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
      "[REDACTED:credential]"),
     ("credential", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+     "[REDACTED:credential]"),
+    ("credential", re.compile(
+        r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|"
+        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})\b"),
      "[REDACTED:credential]"),
     ("email", re.compile(
         r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
@@ -142,13 +167,20 @@ def redact_text(text: Any) -> tuple[str, dict[str, int]]:
 
 
 def redact_obj(value: Any, *, _key: str = "",
-               _exempt: bool = False) -> tuple[Any, dict[str, int]]:
+               _exempt: bool = False,
+               _versions: bool = False) -> tuple[Any, dict[str, int]]:
     """Deep-redact a JSON-like structure.
 
     Values under sensitive keys (password, student_id, hostname, ...)
     are replaced wholesale; other strings go through pattern
-    redaction. Version-like keys are exempt from pattern redaction so
-    ``"1.2.3.4"`` as a framework version is not eaten as an IP.
+    redaction, and so do object keys (an IP or secret used as a key
+    must not survive either). The version exemption is scalar-only:
+    a direct string value under an exact exempt key, or directly
+    inside a ``*_versions`` mapping, survives only when it is
+    purely version-shaped (``"1.2.3.4"``), so a framework version
+    is not eaten as an IP. The exemption never propagates into a
+    nested object or list (QA defect D7: an IP nested under
+    ``status``/``version`` previously survived).
     """
     counts: dict[str, int] = {}
 
@@ -160,6 +192,17 @@ def redact_obj(value: Any, *, _key: str = "",
         out = {}
         for key, item in value.items():
             key_text = str(key)
+            # Keys are exported text too: redact secret/IP-shaped
+            # keys, keeping the original key object when unchanged.
+            redacted_key, sub = redact_text(key_text)
+            merge(sub)
+            out_key: Any = key if redacted_key == key_text \
+                else redacted_key
+            if out_key in out:
+                suffix = 2
+                while f"{out_key} ({suffix})" in out:
+                    suffix += 1
+                out_key = f"{out_key} ({suffix})"
             if _SENSITIVE_KEY.search(key_text) and \
                     item not in (None, "", [], {}):
                 category = ("student_id" if re.search(
@@ -167,21 +210,26 @@ def redact_obj(value: Any, *, _key: str = "",
                     "email" if "email" in key_text.lower() else
                     "hostname" if "host" in key_text.lower() else
                     "ip" if "ip" in key_text.lower() else "credential")
-                out[key] = f"[REDACTED:{category}]"
+                out[out_key] = f"[REDACTED:{category}]"
                 counts[category] = counts.get(category, 0) + 1
             else:
+                lowered = key_text.lower()
                 redacted, sub = redact_obj(
                     item, _key=key_text,
-                    _exempt=_exempt
-                    or key_text.lower() in _EXEMPT_KEYS
-                    or key_text.lower().endswith("_versions"))
-                out[key] = redacted
+                    # Exempt only this direct scalar, never a
+                    # subtree: containers reset the flag.
+                    _exempt=isinstance(item, str) and (
+                        lowered in _EXEMPT_KEYS or _versions),
+                    _versions=isinstance(item, dict) and (
+                        lowered == "versions"
+                        or lowered.endswith("_versions")))
+                out[out_key] = redacted
                 merge(sub)
         return out, counts
     if isinstance(value, (list, tuple)):
         out_list = []
         for item in value:
-            redacted, sub = redact_obj(item, _key=_key, _exempt=_exempt)
+            redacted, sub = redact_obj(item, _key=_key)
             out_list.append(redacted)
             merge(sub)
         return out_list, counts
@@ -270,10 +318,15 @@ _PALETTE = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed",
 
 
 def _svg_open(width: int, height: int, title: str) -> list[str]:
+    # Attribute context: quotes must be escaped too, or a
+    # title/metric name containing '"' breaks out of aria-label
+    # (QA defect D11).
+    aria_label = _xml_escape(
+        title, {'"': "&quot;", "'": "&apos;"})
     return [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" '
         f'height="{height}" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="{_xml_escape(title)}">',
+        f'role="img" aria-label="{aria_label}">',
         "<style>text{font-family:sans-serif;font-size:12px;fill:#111}"
         ".title{font-size:15px;font-weight:bold}"
         ".axis{stroke:#666;stroke-width:1}"
@@ -556,6 +609,36 @@ def _json_text(payload: Any) -> str:
                       default=str) + "\n"
 
 
+def _manifest_digest(manifest: dict) -> str:
+    """SHA-256 over the manifest metadata and file table.
+
+    The digest field itself is excluded, so the manifest can carry
+    a self-hash: editing any metadata field (record_count,
+    data_kind, a file entry) after export breaks it. This is an
+    integrity check, not a signature -- anyone can reseal a forged
+    manifest, which is why verify_bundle also recomputes the
+    metadata from the bundle contents.
+    """
+    payload = {key: value for key, value in manifest.items()
+               if key != "manifest_sha256"}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"),
+        default=str).encode("utf-8")).hexdigest()
+
+
+def _seal_manifest(manifest: dict, files: dict[str, str]) -> None:
+    """Fill the file hash table, self-hash, and manifest.json."""
+    manifest["files"] = {
+        name: {"sha256": hashlib.sha256(
+            content.encode("utf-8")).hexdigest(),
+               "bytes": len(content.encode("utf-8"))}
+        for name, content in sorted(files.items())
+        if name != "manifest.json"
+    }
+    manifest["manifest_sha256"] = _manifest_digest(manifest)
+    files["manifest.json"] = _json_text(manifest)
+
+
 def export_bundle(*, data_kind: str,
                   raw_measurements: list[dict] | None = None,
                   metrics: dict[str, dict] | None = None,
@@ -590,7 +673,6 @@ def export_bundle(*, data_kind: str,
         raise ValueError("metadata must be an object")
     limitations = list(limitations) if limitations is not None \
         else list(DEFAULT_LIMITATIONS)
-    versions_payload = framework_versions(versions)
 
     redaction_counts: dict[str, int] = {}
 
@@ -603,6 +685,13 @@ def export_bundle(*, data_kind: str,
                 redaction_counts.get(category, 0) + made
         return redacted
 
+    # Versions are caller-supplied text and are redacted like
+    # everything else (QA defect D7); wrapping them under the
+    # framework_versions key keeps purely version-shaped values
+    # ("4.9.0.1") from being eaten as IP addresses.
+    versions_payload = clean(
+        {"framework_versions": framework_versions(versions)}
+    )["framework_versions"]
     raw_clean = clean(list(raw))
     metrics_clean = clean(metrics)
     metadata_clean = clean(metadata)
@@ -673,14 +762,10 @@ def export_bundle(*, data_kind: str,
                     redaction_counts.get(category, 0) + made
 
     manifest = {
+        "bundle_type": "research_export",
         "data_kind": kind,
+        "record_count": len(raw_clean),
         "framework_versions": versions_payload,
-        "files": {
-            name: {"sha256": hashlib.sha256(
-                content.encode("utf-8")).hexdigest(),
-                   "bytes": len(content.encode("utf-8"))}
-            for name, content in sorted(files.items())
-        },
         "redaction": {
             "applied": redact,
             "counts_by_category": redaction_counts,
@@ -691,8 +776,11 @@ def export_bundle(*, data_kind: str,
                         "identifiers before sharing"),
         },
         "limitations_file": "limitations.txt",
+        "manifest_note": "manifest_sha256 is a self-hash over this "
+                         "manifest's metadata and file table; it is "
+                         "an integrity check, not a signature",
     }
-    files["manifest.json"] = _json_text(manifest)
+    _seal_manifest(manifest, files)
     return {"data_kind": kind, "files": files, "manifest": manifest}
 
 
@@ -719,11 +807,1129 @@ def write_bundle(bundle: dict, directory: Any) -> list[str]:
     return written
 
 
+# -- reproducible export bundle ---------------------------------------------------
+#
+# A stricter bundle for results that someone else must be able to
+# recompute without this framework: the dataset (JSON + CSV, split by
+# data_origin), metric definitions, experiment / protocol / config /
+# software versions, an evidence manifest with hashes, limitations,
+# headline statistics, and a standalone standard-library analysis
+# script that recomputes those headline statistics from the exported
+# dataset alone. The script contains no record data; it reads the
+# dataset file beside it (or one named on the command line).
+#
+# ``data_origin`` here is the study phase -- "development", "pilot"
+# or "final" -- and is mandatory on every record. Origins are never
+# pooled: every statistic is grouped by origin, and per-origin
+# dataset files are written alongside the combined labelled dataset.
+# This is separate from ``data_kind`` ("lab" / "synthetic"), which
+# also travels in every file.
+#
+# Negative and failed records are retained in the dataset and counted
+# in the manifest. A record whose status marks a failed run (see
+# FAILED_STATUSES) or whose value is missing is excluded from the
+# numeric statistics and counted as excluded; a valid negative
+# outcome (status "negative" with a numeric value) is included like
+# any other measurement. Nothing is dropped silently.
+
+DATA_ORIGINS = ("development", "pilot", "final")
+FAILED_STATUSES = frozenset({
+    "failed", "failure", "error", "invalid", "aborted",
+    "cancelled", "canceled",
+})
+
+_REPRODUCIBLE_LIMITATIONS = [
+    "Development, pilot and final records are labelled and reported "
+    "separately; they are never pooled into one statistic.",
+    "Failed records and records with missing values are retained in "
+    "the dataset, excluded from numeric statistics, and counted as "
+    "excluded; valid negative outcomes are included.",
+    "The bundled analysis script recomputes headline statistics "
+    "from the exported dataset alone; it cannot recover records or "
+    "fields removed by redaction.",
+    "manifest.json hashes every other file and carries a "
+    "self-hash (manifest_sha256) over its own metadata; "
+    "verify_bundle recomputes both plus the record counts and "
+    "data_kind from the dataset. A self-hash is not a signature: "
+    "keep a separate copy or sign the manifest if an adversary "
+    "could rewrite the whole bundle.",
+]
+
+
+def require_data_origin(value: Any) -> str:
+    """Validate a study-phase label; unlabelled records are refused
+    rather than merged into another phase."""
+    if not isinstance(value, str) or \
+            value.strip().lower() not in DATA_ORIGINS:
+        raise ValueError(
+            "data_origin is mandatory on every record and must be "
+            f"one of {DATA_ORIGINS}, got {value!r}")
+    return value.strip().lower()
+
+
+def _normalise_dataset(dataset: Any) -> list[dict]:
+    if not isinstance(dataset, (list, tuple)):
+        raise ValueError("dataset must be a list of record objects")
+    records = []
+    for index, record in enumerate(dataset):
+        if not isinstance(record, dict):
+            raise ValueError(f"dataset[{index}] must be an object")
+        row = dict(record)
+        row["data_origin"] = require_data_origin(row.get("data_origin"))
+        metric = row.get("metric")
+        if not isinstance(metric, str) or not metric.strip():
+            raise ValueError(
+                f"dataset[{index}] needs a non-empty 'metric'")
+        row["metric"] = metric.strip()
+        value = row.get("value")
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, (int, float))
+                                  or not math.isfinite(value)):
+            raise ValueError(
+                f"dataset[{index}] 'value' must be a finite number "
+                "or None (missing is exported as missing, not zero)")
+        condition = row.get("condition", row.get("group", "all"))
+        row["condition"] = str(condition).strip() or "all"
+        status = row.get("status", row.get("outcome", "unspecified"))
+        row["status"] = str(status).strip().lower() or "unspecified"
+        pair_id = row.get("pair_id")
+        row["pair_id"] = None if pair_id in (None, "") else str(pair_id)
+        if not row.get("record_id"):
+            row["record_id"] = f"record-{index + 1}"
+        records.append(row)
+    return records
+
+
+def _usable_value(record: dict) -> float | None:
+    if record.get("status") in FAILED_STATUSES:
+        return None
+    value = record.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def headline_statistics(records: list[dict], *,
+                        baseline_condition: str = "baseline",
+                        treatment_condition: str = "treatment",
+                        confidence: float = 0.95) -> dict:
+    """Headline statistics grouped by data_origin, never pooled.
+
+    Per (data_origin, metric, condition): n, excluded and failed
+    counts, mean, median, sample SD and a t-based mean CI. Per
+    (data_origin, metric) with baseline/treatment records: paired
+    differences matched on pair_id within the same origin and
+    metric, their mean/median/SD/CI and Cohen dz. This is exactly
+    what the bundled analysis script recomputes from the dataset.
+    """
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    groups: dict[tuple, list[dict]] = {}
+    for record in records:
+        key = (record["data_origin"], record["metric"],
+               record["condition"])
+        groups.setdefault(key, []).append(record)
+    group_rows = []
+    for (origin, metric, condition), rows in sorted(groups.items()):
+        values = [v for v in (_usable_value(r) for r in rows)
+                  if v is not None]
+        summary = describe(values, confidence=confidence)
+        group_rows.append({
+            "data_origin": origin, "metric": metric,
+            "condition": condition,
+            "n": len(values),
+            "excluded_count": len(rows) - len(values),
+            "failed_count": sum(1 for r in rows
+                                if r["status"] in FAILED_STATUSES),
+            "mean": summary["mean"], "median": summary["median"],
+            "sample_sd": summary["sample_sd"],
+            "mean_ci": {"low": summary["mean_ci"]["low"],
+                        "high": summary["mean_ci"]["high"],
+                        "confidence": confidence},
+        })
+    paired_rows = []
+    pair_keys = sorted({(r["data_origin"], r["metric"]) for r in records
+                        if r["condition"] in (baseline_condition,
+                                              treatment_condition)})
+    for origin, metric in pair_keys:
+        rows = [r for r in records
+                if r["data_origin"] == origin and r["metric"] == metric
+                and r["condition"] in (baseline_condition,
+                                       treatment_condition)]
+        by_pair: dict[tuple, float] = {}
+        seen_pairs: set[str] = set()
+        missing_pair_id = 0
+        for record in rows:
+            if record["pair_id"] is None:
+                missing_pair_id += 1
+                continue
+            seen_pairs.add(record["pair_id"])
+            value = _usable_value(record)
+            if value is None:
+                continue
+            slot = (record["pair_id"], record["condition"])
+            if slot in by_pair:
+                raise ValueError(
+                    f"duplicate paired record for pair_id "
+                    f"{record['pair_id']!r}, metric {metric!r}, "
+                    f"condition {record['condition']!r}, "
+                    f"data_origin {origin!r}")
+            by_pair[slot] = value
+        differences = [
+            by_pair[(pair, treatment_condition)]
+            - by_pair[(pair, baseline_condition)]
+            for pair in sorted(seen_pairs)
+            if (pair, baseline_condition) in by_pair
+            and (pair, treatment_condition) in by_pair
+        ]
+        summary = describe(differences, confidence=confidence)
+        paired_rows.append({
+            "data_origin": origin, "metric": metric,
+            "baseline_condition": baseline_condition,
+            "treatment_condition": treatment_condition,
+            "n_pairs": len(differences),
+            "unpaired_count": (len(seen_pairs) - len(differences)
+                               + missing_pair_id),
+            "mean_difference": summary["mean"],
+            "median_difference": summary["median"],
+            "sd_difference": summary["sample_sd"],
+            "mean_difference_ci": {
+                "low": summary["mean_ci"]["low"],
+                "high": summary["mean_ci"]["high"],
+                "confidence": confidence},
+            "cohen_dz": cohen_dz(differences)["value"],
+        })
+    return {"confidence": confidence, "groups": group_rows,
+            "paired": paired_rows}
+
+
+def _dataset_csv(records: list[dict], *, data_kind: str) -> str:
+    core = ["data_origin", "record_id", "pair_id", "metric",
+            "condition", "status", "value", "evidence_refs"]
+    extras: list[str] = []
+    for row in records:
+        for key in row:
+            if key not in core and key not in extras \
+                    and key != "data_kind":
+                extras.append(str(key))
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(["data_kind"] + core + extras)
+    for row in records:
+        cells = [data_kind]
+        for key in core + extras:
+            value = row.get(key)
+            if key == "value" and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
+                # Plain number, so a negative value is not mangled
+                # by the spreadsheet formula guard.
+                cells.append(repr(float(value)))
+            else:
+                cells.append(_csv_safe(value))
+        writer.writerow(cells)
+    return output.getvalue()
+
+
+def _evidence_manifest(evidence: Any, clean) -> tuple[list[dict], dict]:
+    """Evidence entries with hashes; raw content is never exported,
+    only its SHA-256 and byte count."""
+    entries: list[dict] = []
+    counts: dict[str, int] = {}
+    for index, item in enumerate(evidence or []):
+        if isinstance(item, str):
+            entry: dict[str, Any] = {"ref": item}
+        elif isinstance(item, dict):
+            entry = dict(item)
+        else:
+            raise ValueError(
+                f"evidence[{index}] must be a reference string or "
+                "an object")
+        content = entry.pop("content", None)
+        if content is not None:
+            raw = content if isinstance(content, bytes) \
+                else str(content).encode("utf-8")
+            digest = hashlib.sha256(raw).hexdigest()
+            if entry.get("sha256") and entry["sha256"] != digest:
+                raise ValueError(
+                    f"evidence[{index}] sha256 does not match its "
+                    "content")
+            entry["sha256"] = digest
+            entry["bytes"] = len(raw)
+            entry["content_exported"] = False
+        digest = entry.get("sha256")
+        if digest is not None and not re.fullmatch(
+                r"[0-9a-f]{64}", str(digest)):
+            raise ValueError(
+                f"evidence[{index}] sha256 must be 64 lowercase "
+                "hex characters")
+        if not entry.get("ref") and not entry.get("id"):
+            entry["ref"] = f"evidence-{index + 1}"
+        cleaned, sub = clean(entry)
+        for category, made in sub.items():
+            counts[category] = counts.get(category, 0) + made
+        entries.append(cleaned)
+    return entries, counts
+
+
+_ANALYSIS_SCRIPT = '''#!/usr/bin/env python3
+"""Recompute headline statistics from an exported dataset.
+
+Standard library only; no framework import. Reads dataset.csv
+(beside this script by default) or dataset.json and prints the
+headline statistics as JSON: per data_origin / metric / condition
+mean, median, sample SD and t-based mean CI, plus paired
+treatment-minus-baseline differences and Cohen dz matched on
+pair_id within the same data_origin and metric. Development,
+pilot and final records are never pooled. Failed records and
+missing values are excluded from the numbers and counted.
+
+Usage: python3 analysis.py [dataset.csv|dataset.json]
+       [--confidence 0.95] [--baseline NAME] [--treatment NAME]
+"""
+
+import argparse
+import csv
+import json
+import math
+import sys
+from pathlib import Path
+
+DATA_ORIGINS = ("development", "pilot", "final")
+FAILED_STATUSES = frozenset({
+    "failed", "failure", "error", "invalid", "aborted",
+    "cancelled", "canceled",
+})
+DEFAULT_BASELINE = __BASELINE__
+DEFAULT_TREATMENT = __TREATMENT__
+DEFAULT_CONFIDENCE = __CONFIDENCE__
+
+
+def _betacf(a, b, x):
+    max_iter, eps, tiny = 200, 3e-14, 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        for aa in (m * (b - m) * x / ((qam + m2) * (a + m2)),
+                   -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))):
+            d = 1.0 + aa * d
+            if abs(d) < tiny:
+                d = tiny
+            c = 1.0 + aa / c
+            if abs(c) < tiny:
+                c = tiny
+            d = 1.0 / d
+            h *= d * c
+        if abs(d * c - 1.0) < eps:
+            break
+    return h
+
+
+def _regularised_beta(x, a, b):
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+              + a * math.log(x) + b * math.log1p(-x))
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_cdf(t, df):
+    x = df / (df + t * t)
+    ib = _regularised_beta(x, df / 2.0, 0.5)
+    return 1.0 - 0.5 * ib if t >= 0 else 0.5 * ib
+
+
+def t_ppf(p, df):
+    if p == 0.5:
+        return 0.0
+    lo, hi = (-1000.0, 0.0) if p < 0.5 else (0.0, 1000.0)
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-12:
+            break
+    return 0.5 * (lo + hi)
+
+
+def percentile(values, p):
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (p / 100.0) * (len(ordered) - 1)
+    low = math.floor(rank)
+    high = math.ceil(rank)
+    if low == high:
+        return ordered[int(rank)]
+    frac = rank - low
+    return ordered[low] * (1.0 - frac) + ordered[high] * frac
+
+
+def summarise(values, confidence):
+    n = len(values)
+    if n == 0:
+        return {"mean": None, "median": None, "sample_sd": None,
+                "ci_low": None, "ci_high": None}
+    mean = math.fsum(values) / n
+    median = percentile(values, 50)
+    if n < 2:
+        return {"mean": mean, "median": median, "sample_sd": None,
+                "ci_low": None, "ci_high": None}
+    sd = math.sqrt(math.fsum((v - mean) ** 2 for v in values) / (n - 1))
+    margin = t_ppf(0.5 + confidence / 2.0, n - 1) * (sd / math.sqrt(n))
+    return {"mean": mean, "median": median, "sample_sd": sd,
+            "ci_low": mean - margin, "ci_high": mean + margin}
+
+
+def parse_value(raw):
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if math.isfinite(raw) else None
+    text = str(raw).strip()
+    if text.startswith("'") and len(text) > 1:
+        text = text[1:]
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def load_records(path):
+    if path.suffix.lower() == ".json":
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        rows = payload["records"] if isinstance(payload, dict) else payload
+    else:
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    records = []
+    for index, row in enumerate(rows):
+        origin = str(row.get("data_origin") or "").strip().lower()
+        if origin not in DATA_ORIGINS:
+            raise SystemExit(
+                "record %d has no valid data_origin (%r); records "
+                "are never pooled across development/pilot/final"
+                % (index + 1, row.get("data_origin")))
+        status = str(row.get("status") or "unspecified").strip().lower()
+        pair_id = row.get("pair_id")
+        records.append({
+            "data_origin": origin,
+            "metric": str(row.get("metric") or "").strip(),
+            "condition": str(row.get("condition") or "all").strip()
+                         or "all",
+            "status": status or "unspecified",
+            "pair_id": None if pair_id in (None, "") else str(pair_id),
+            "value": parse_value(row.get("value")),
+        })
+    return records
+
+
+def usable(record):
+    if record["status"] in FAILED_STATUSES:
+        return None
+    return record["value"]
+
+
+def headline(records, baseline, treatment, confidence):
+    groups = {}
+    for record in records:
+        key = (record["data_origin"], record["metric"],
+               record["condition"])
+        groups.setdefault(key, []).append(record)
+    group_rows = []
+    for (origin, metric, condition), rows in sorted(groups.items()):
+        values = [v for v in (usable(r) for r in rows) if v is not None]
+        summary = summarise(values, confidence)
+        group_rows.append({
+            "data_origin": origin, "metric": metric,
+            "condition": condition, "n": len(values),
+            "excluded_count": len(rows) - len(values),
+            "failed_count": sum(1 for r in rows
+                                if r["status"] in FAILED_STATUSES),
+            "mean": summary["mean"], "median": summary["median"],
+            "sample_sd": summary["sample_sd"],
+            "mean_ci": {"low": summary["ci_low"],
+                        "high": summary["ci_high"],
+                        "confidence": confidence},
+        })
+    paired_rows = []
+    pair_keys = sorted({(r["data_origin"], r["metric"]) for r in records
+                        if r["condition"] in (baseline, treatment)})
+    for origin, metric in pair_keys:
+        rows = [r for r in records
+                if r["data_origin"] == origin and r["metric"] == metric
+                and r["condition"] in (baseline, treatment)]
+        by_pair = {}
+        seen_pairs = set()
+        missing_pair_id = 0
+        for record in rows:
+            if record["pair_id"] is None:
+                missing_pair_id += 1
+                continue
+            seen_pairs.add(record["pair_id"])
+            value = usable(record)
+            if value is None:
+                continue
+            slot = (record["pair_id"], record["condition"])
+            if slot in by_pair:
+                raise SystemExit(
+                    "duplicate paired record for pair_id %r, metric "
+                    "%r, condition %r, data_origin %r"
+                    % (record["pair_id"], metric,
+                       record["condition"], origin))
+            by_pair[slot] = value
+        differences = [
+            by_pair[(pair, treatment)] - by_pair[(pair, baseline)]
+            for pair in sorted(seen_pairs)
+            if (pair, baseline) in by_pair
+            and (pair, treatment) in by_pair
+        ]
+        summary = summarise(differences, confidence)
+        dz = None
+        if len(differences) >= 2 and summary["sample_sd"]:
+            dz = summary["mean"] / summary["sample_sd"]
+        paired_rows.append({
+            "data_origin": origin, "metric": metric,
+            "baseline_condition": baseline,
+            "treatment_condition": treatment,
+            "n_pairs": len(differences),
+            "unpaired_count": (len(seen_pairs) - len(differences)
+                               + missing_pair_id),
+            "mean_difference": summary["mean"],
+            "median_difference": summary["median"],
+            "sd_difference": summary["sample_sd"],
+            "mean_difference_ci": {"low": summary["ci_low"],
+                                   "high": summary["ci_high"],
+                                   "confidence": confidence},
+            "cohen_dz": dz,
+        })
+    return {"confidence": confidence, "groups": group_rows,
+            "paired": paired_rows}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Recompute headline statistics from the "
+                    "exported dataset alone.")
+    parser.add_argument(
+        "dataset", nargs="?",
+        default=str(Path(__file__).resolve().with_name("dataset.csv")),
+        help="dataset.csv or dataset.json (default: dataset.csv "
+             "beside this script)")
+    parser.add_argument("--confidence", type=float,
+                        default=DEFAULT_CONFIDENCE)
+    parser.add_argument("--baseline", default=DEFAULT_BASELINE)
+    parser.add_argument("--treatment", default=DEFAULT_TREATMENT)
+    args = parser.parse_args(argv)
+    if not 0.0 < args.confidence < 1.0:
+        parser.error("--confidence must be in (0, 1)")
+    records = load_records(Path(args.dataset))
+    result = headline(records, args.baseline, args.treatment,
+                      args.confidence)
+    json.dump(result, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def analysis_script_text(*, baseline_condition: str = "baseline",
+                         treatment_condition: str = "treatment",
+                         confidence: float = 0.95) -> str:
+    """The standalone analysis script as text. It embeds only the
+    pairing condition names and confidence level, never record
+    data, so it cannot leak what redaction removed."""
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    return (_ANALYSIS_SCRIPT
+            .replace("__BASELINE__", repr(str(baseline_condition)))
+            .replace("__TREATMENT__", repr(str(treatment_condition)))
+            .replace("__CONFIDENCE__", repr(float(confidence))))
+
+
+def reproducible_export_bundle(
+        *, data_kind: str, dataset: list[dict],
+        definitions: dict[str, dict] | None = None,
+        experiment: dict | None = None,
+        protocol: dict | str | None = None,
+        config: dict | None = None,
+        software_versions: dict | None = None,
+        evidence: list | None = None,
+        limitations: list[str] | None = None,
+        baseline_condition: str = "baseline",
+        treatment_condition: str = "treatment",
+        confidence: float = 0.95,
+        redact: bool = True) -> dict:
+    """Build a reproducible export bundle: {filename: text} + manifest.
+
+    Every dataset record needs ``data_origin`` (development / pilot
+    / final), ``metric`` and ``value`` (finite number, or None for
+    missing); ``condition``, ``status``, ``pair_id``, ``record_id``
+    and ``evidence_refs`` are recognised, and any other fields are
+    carried through. Failed and negative records are retained.
+    Headline statistics are computed from the redacted records, so
+    the bundled ``analysis.py`` recomputing from the exported
+    dataset reproduces them exactly. Redaction is on unless
+    ``redact=False``, which the manifest flags as a warning.
+    """
+    kind = require_data_kind(data_kind)
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1)")
+    for name, value in (("experiment", experiment),
+                        ("config", config),
+                        ("software_versions", software_versions),
+                        ("definitions", definitions)):
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f"{name} must be an object")
+    records = _normalise_dataset(dataset)
+
+    redaction_counts: dict[str, int] = {}
+
+    def clean(value: Any) -> tuple[Any, dict[str, int]]:
+        if not redact:
+            return value, {}
+        return redact_obj(value)
+
+    def clean_counted(value: Any) -> Any:
+        cleaned, counts = clean(value)
+        for category, made in counts.items():
+            redaction_counts[category] = \
+                redaction_counts.get(category, 0) + made
+        return cleaned
+
+    # Statistics are computed after redaction, from exactly the
+    # records that are exported, so the standalone script matches.
+    records_clean = clean_counted(records)
+    for row in records_clean:
+        row["data_origin"] = require_data_origin(row["data_origin"])
+        row["condition"] = str(row["condition"]).strip() or "all"
+        row["status"] = str(row["status"]).strip().lower() \
+            or "unspecified"
+        row["pair_id"] = None if row.get("pair_id") in (None, "") \
+            else str(row["pair_id"])
+    baseline_clean = clean_counted(str(baseline_condition))
+    treatment_clean = clean_counted(str(treatment_condition))
+    headline = headline_statistics(
+        records_clean, baseline_condition=baseline_clean,
+        treatment_condition=treatment_clean, confidence=confidence)
+
+    definitions_clean = clean_counted(definitions or METRIC_DEFINITIONS)
+    undefined_metrics = sorted(
+        {r["metric"] for r in records_clean}
+        - set(definitions_clean))
+    provenance = clean_counted({
+        "experiment": experiment or {},
+        "protocol": protocol if protocol is not None else {},
+        "config": config or {},
+        "software_versions": software_versions or {},
+    })
+    versions_payload = clean_counted(
+        {"framework_versions": framework_versions(
+            provenance["software_versions"] or None)}
+    )["framework_versions"]
+    config_sha256 = hashlib.sha256(json.dumps(
+        provenance["config"], sort_keys=True,
+        default=str).encode("utf-8")).hexdigest()
+    evidence_entries, evidence_counts = _evidence_manifest(evidence, clean)
+    for category, made in evidence_counts.items():
+        redaction_counts[category] = \
+            redaction_counts.get(category, 0) + made
+    limitation_rows = clean_counted(
+        list(limitations) if limitations is not None
+        else list(DEFAULT_LIMITATIONS))
+    limitation_rows = limitation_rows + _REPRODUCIBLE_LIMITATIONS
+
+    origin_counts = {origin: sum(
+        1 for r in records_clean if r["data_origin"] == origin)
+        for origin in DATA_ORIGINS}
+    status_counts: dict[str, int] = {}
+    for row in records_clean:
+        status_counts[row["status"]] = \
+            status_counts.get(row["status"], 0) + 1
+
+    files: dict[str, str] = {}
+    files["dataset.json"] = _json_text({
+        "data_kind": kind, "record_count": len(records_clean),
+        "records_by_data_origin": origin_counts,
+        "records": records_clean})
+    files["dataset.csv"] = _dataset_csv(records_clean, data_kind=kind)
+    for origin in DATA_ORIGINS:
+        subset = [r for r in records_clean
+                  if r["data_origin"] == origin]
+        if not subset:
+            continue
+        files[f"dataset_by_origin/{origin}.json"] = _json_text({
+            "data_kind": kind, "data_origin": origin,
+            "record_count": len(subset), "records": subset})
+        files[f"dataset_by_origin/{origin}.csv"] = _dataset_csv(
+            subset, data_kind=kind)
+    files["metric_definitions.json"] = _json_text({
+        "data_kind": kind, "definitions": definitions_clean,
+        "undefined_metrics": undefined_metrics})
+    files["metric_definitions.csv"] = definitions_to_csv(
+        definitions_clean)
+    files["experiment.json"] = _json_text({
+        "data_kind": kind,
+        "experiment": provenance["experiment"],
+        "protocol": provenance["protocol"],
+        "config": provenance["config"],
+        "config_sha256": config_sha256,
+        "software_versions": provenance["software_versions"],
+        "framework_versions": versions_payload})
+    files["evidence_manifest.json"] = _json_text({
+        "data_kind": kind, "evidence_count": len(evidence_entries),
+        "evidence": evidence_entries,
+        "note": "entries carry references and SHA-256 hashes; raw "
+                "evidence content is not exported"})
+    files["headline_statistics.json"] = _json_text({
+        "data_kind": kind,
+        "method": "grouped by data_origin (never pooled); failed "
+                  "and missing-value records excluded and counted; "
+                  "paired differences are treatment - baseline "
+                  "matched on pair_id within data_origin and metric",
+        "headline_statistics": headline})
+    files["limitations.txt"] = (
+        f"Limitations ({kind} data)\n"
+        + "\n".join(f"- {item}" for item in limitation_rows) + "\n")
+    files["analysis.py"] = analysis_script_text(
+        baseline_condition=baseline_clean,
+        treatment_condition=treatment_clean, confidence=confidence)
+    files["reproduce.txt"] = (
+        f"Reproducing the headline statistics ({kind} data)\n"
+        "\n"
+        "1. Verify the bundle: every file except manifest.json is "
+        "listed in manifest.json with its SHA-256 and byte count, "
+        "and manifest_sha256 self-hashes the manifest metadata; "
+        "a mismatch, a missing required file, or an unlisted "
+        "extra file means the bundle changed after export.\n"
+        "2. Recompute from the dataset alone (standard library "
+        "only):\n"
+        "     python3 analysis.py dataset.csv\n"
+        "   or: python3 analysis.py dataset.json\n"
+        "   The output must match headline_statistics.json.\n"
+        f"3. Records by data_origin (never pooled): "
+        + ", ".join(f"{origin}={origin_counts[origin]}"
+                    for origin in DATA_ORIGINS) + ".\n"
+        f"4. Records by status (failed and negative records are "
+        f"retained): "
+        + (", ".join(f"{status}={status_counts[status]}"
+                     for status in sorted(status_counts))
+           or "none") + ".\n"
+        "5. Metric definitions are in metric_definitions.json; "
+        "experiment, protocol, config and software versions are "
+        "in experiment.json; evidence references and hashes are "
+        "in evidence_manifest.json; limitations are in "
+        "limitations.txt.\n")
+
+    if redact:
+        # Final sweep over generated text, as in export_bundle.
+        # JSON was redacted as objects; analysis.py is generated
+        # from condition names and the confidence level only and
+        # must stay byte-identical runnable code.
+        for name in list(files):
+            if name.endswith(".json") or name == "analysis.py":
+                continue
+            files[name], counts = redact_text(files[name])
+            for category, made in counts.items():
+                redaction_counts[category] = \
+                    redaction_counts.get(category, 0) + made
+
+    manifest = {
+        "bundle_type": "reproducible_research_export",
+        "data_kind": kind,
+        "record_count": len(records_clean),
+        "records_by_data_origin": origin_counts,
+        "records_by_status": status_counts,
+        "failed_record_count": sum(
+            count for status, count in status_counts.items()
+            if status in FAILED_STATUSES),
+        "negative_record_count": status_counts.get("negative", 0),
+        "data_origins_never_pooled": True,
+        "framework_versions": versions_payload,
+        "software_versions": provenance["software_versions"],
+        "config_sha256": config_sha256,
+        "evidence_count": len(evidence_entries),
+        "undefined_metrics": undefined_metrics,
+        "analysis_script": "analysis.py",
+        "headline_statistics_file": "headline_statistics.json",
+        "limitations_file": "limitations.txt",
+        "manifest_note": "manifest.json is not listed in its own "
+                         "file hashes; manifest_sha256 is a "
+                         "self-hash over this manifest's metadata "
+                         "and file table (integrity check, not a "
+                         "signature)",
+        "redaction": {
+            "applied": redact,
+            "counts_by_category": redaction_counts,
+            "total": sum(redaction_counts.values()),
+            "warning": (None if redact else
+                        "redaction was disabled by the caller; review "
+                        "for credentials/IPs/hostnames/student "
+                        "identifiers before sharing"),
+        },
+    }
+    _seal_manifest(manifest, files)
+    return {"data_kind": kind, "files": files, "manifest": manifest,
+            "headline_statistics": headline}
+
+
+def verify_bundle(bundle_or_directory: Any) -> dict:
+    """Check a bundle against its manifest and its own contents.
+
+    Accepts an export result dict or a directory written by
+    :func:`write_bundle`. Verification fails (``ok`` False) when a
+    listed file is missing or altered, when a file required for
+    the bundle type is absent or unlisted (deleting a file
+    together with its manifest entry does not pass, QA defect
+    D8), when an unlisted extra file is present, when the
+    manifest self-hash (``manifest_sha256``) is missing or does
+    not match the manifest metadata, or when manifest metadata
+    (record counts, records by origin/status, ``data_kind``,
+    evidence count, config hash, headline statistics) does not
+    match values recomputed from the bundle contents.
+    """
+    if isinstance(bundle_or_directory, dict):
+        files = bundle_or_directory.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("bundle must come from an export function")
+        contents = {str(name): (content if isinstance(content, bytes)
+                                else str(content).encode("utf-8"))
+                    for name, content in files.items()}
+    else:
+        root = Path(bundle_or_directory)
+        if not root.is_dir():
+            raise ValueError(f"not a bundle directory: {root}")
+        contents = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                contents[path.relative_to(root).as_posix()] = \
+                    path.read_bytes()
+    if "manifest.json" not in contents:
+        raise ValueError("bundle has no manifest.json")
+    try:
+        manifest = json.loads(contents["manifest.json"].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"manifest.json is not valid JSON: {exc}") \
+            from None
+    listed = manifest.get("files")
+    if not isinstance(listed, dict):
+        raise ValueError("manifest.json has no file hash table")
+    missing, mismatches, checked = [], [], []
+    for name, info in sorted(listed.items()):
+        if name not in contents:
+            missing.append(name)
+            continue
+        checked.append(name)
+        if not isinstance(info, dict):
+            info = {}
+        actual_sha = hashlib.sha256(contents[name]).hexdigest()
+        actual_bytes = len(contents[name])
+        if actual_sha != info.get("sha256") \
+                or actual_bytes != info.get("bytes"):
+            mismatches.append({
+                "file": name,
+                "expected_sha256": info.get("sha256"),
+                "actual_sha256": actual_sha,
+                "expected_bytes": info.get("bytes"),
+                "actual_bytes": actual_bytes,
+            })
+    manifest_errors: list[str] = []
+    claimed_digest = manifest.get("manifest_sha256")
+    if not claimed_digest:
+        manifest_errors.append(
+            "manifest.json has no manifest_sha256 self-hash; its "
+            "metadata cannot be verified")
+    elif claimed_digest != _manifest_digest(manifest):
+        manifest_errors.append(
+            "manifest.json metadata does not match its "
+            "manifest_sha256 self-hash (manifest edited after "
+            "export)")
+    bundle_type = manifest.get("bundle_type")
+    if bundle_type == "reproducible_research_export":
+        required = {
+            "manifest.json", "dataset.json", "dataset.csv",
+            "metric_definitions.json", "metric_definitions.csv",
+            "experiment.json", "evidence_manifest.json",
+            "headline_statistics.json", "limitations.txt",
+            "analysis.py", "reproduce.txt",
+        }
+    elif bundle_type in (None, "research_export"):
+        required = {
+            "manifest.json", "raw_measurements.json",
+            "raw_measurements.csv", "measurements.json",
+            "measurements.csv", "metric_definitions.json",
+            "metric_definitions.csv", "metadata.json",
+            "limitations.txt", "plots/latency.svg",
+            "plots/accuracy.svg", "plots/resources.svg",
+        }
+    else:
+        manifest_errors.append(
+            f"unknown bundle_type {bundle_type!r}")
+        required = {"manifest.json"}
+    data_kind = manifest.get("data_kind")
+    if data_kind not in ("lab", "synthetic"):
+        manifest_errors.append(
+            f"manifest data_kind {data_kind!r} is not 'lab' or "
+            "'synthetic'")
+
+    def load_json(name: str) -> dict | None:
+        if name not in contents:
+            return None
+        try:
+            payload = json.loads(contents[name].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            manifest_errors.append(f"{name} is not valid JSON")
+            return None
+        if not isinstance(payload, dict):
+            manifest_errors.append(f"{name} is not a JSON object")
+            return None
+        return payload
+
+    def check_data_kind(name: str, payload: dict | None) -> None:
+        if payload is not None and \
+                payload.get("data_kind") != data_kind:
+            manifest_errors.append(
+                f"{name} data_kind {payload.get('data_kind')!r} "
+                f"does not match manifest data_kind {data_kind!r}")
+
+    def check_manifest_field(label: str, actual: Any) -> None:
+        if manifest.get(label) != actual:
+            manifest_errors.append(
+                f"manifest {label} {manifest.get(label)!r} does "
+                f"not match recomputed {actual!r}")
+
+    if bundle_type == "reproducible_research_export":
+        dataset = load_json("dataset.json")
+        check_data_kind("dataset.json", dataset)
+        records = dataset.get("records") if dataset else None
+        if dataset is not None and not isinstance(records, list):
+            manifest_errors.append(
+                "dataset.json records is not a list")
+            records = None
+        if isinstance(records, list):
+            check_manifest_field("record_count", len(records))
+            if dataset.get("record_count") != len(records):
+                manifest_errors.append(
+                    "dataset.json record_count "
+                    f"{dataset.get('record_count')!r} does not "
+                    f"match its {len(records)} records")
+            origin_counts = {origin: 0 for origin in DATA_ORIGINS}
+            status_counts: dict[str, int] = {}
+            for record in records:
+                if not isinstance(record, dict):
+                    manifest_errors.append(
+                        "dataset.json contains a non-object record")
+                    continue
+                origin = record.get("data_origin")
+                if origin in origin_counts:
+                    origin_counts[origin] += 1
+                else:
+                    manifest_errors.append(
+                        f"record data_origin {origin!r} is not "
+                        f"one of {DATA_ORIGINS}")
+                status = str(record.get("status")
+                             or "unspecified")
+                status_counts[status] = \
+                    status_counts.get(status, 0) + 1
+                if record.get("data_kind") not in (None, data_kind):
+                    manifest_errors.append(
+                        "record data_kind "
+                        f"{record.get('data_kind')!r} does not "
+                        f"match bundle data_kind {data_kind!r}")
+            check_manifest_field("records_by_data_origin",
+                                 origin_counts)
+            check_manifest_field("records_by_status", status_counts)
+            check_manifest_field(
+                "failed_record_count",
+                sum(count for status, count in status_counts.items()
+                    if status in FAILED_STATUSES))
+            check_manifest_field(
+                "negative_record_count",
+                status_counts.get("negative", 0))
+            if dataset.get("records_by_data_origin") != origin_counts:
+                manifest_errors.append(
+                    "dataset.json records_by_data_origin does not "
+                    "match its records")
+            for origin, count in origin_counts.items():
+                if not count:
+                    continue
+                for suffix in ("json", "csv"):
+                    required.add(
+                        f"dataset_by_origin/{origin}.{suffix}")
+                origin_payload = load_json(
+                    f"dataset_by_origin/{origin}.json")
+                check_data_kind(
+                    f"dataset_by_origin/{origin}.json",
+                    origin_payload)
+                if origin_payload is not None and (
+                        origin_payload.get("data_origin") != origin
+                        or origin_payload.get("record_count")
+                        != count
+                        or len(origin_payload.get("records") or [])
+                        != count):
+                    manifest_errors.append(
+                        f"dataset_by_origin/{origin}.json does "
+                        f"not hold the {count} {origin} records")
+            if "dataset.csv" in contents:
+                try:
+                    rows = list(csv.DictReader(io.StringIO(
+                        contents["dataset.csv"].decode("utf-8"))))
+                except UnicodeDecodeError:
+                    manifest_errors.append(
+                        "dataset.csv is not valid UTF-8")
+                    rows = []
+                if len(rows) != len(records):
+                    manifest_errors.append(
+                        f"dataset.csv has {len(rows)} rows, "
+                        f"dataset.json has {len(records)} records")
+                csv_kinds = {row.get("data_kind") for row in rows}
+                if csv_kinds - {data_kind}:
+                    manifest_errors.append(
+                        "dataset.csv data_kind values "
+                        f"{sorted(k for k in csv_kinds if k)} do "
+                        f"not match bundle data_kind {data_kind!r}")
+            headline_payload = load_json("headline_statistics.json")
+            check_data_kind("headline_statistics.json",
+                            headline_payload)
+            if headline_payload is not None:
+                claimed = headline_payload.get(
+                    "headline_statistics")
+                try:
+                    paired = (claimed or {}).get("paired") or []
+                    normalised = [{
+                        **record,
+                        "condition": str(
+                            record.get("condition") or "all"),
+                        "status": str(record.get("status")
+                                      or "unspecified"),
+                        "pair_id": record.get("pair_id"),
+                    } for record in records
+                        if isinstance(record, dict)]
+                    recomputed = headline_statistics(
+                        normalised,
+                        baseline_condition=(
+                            paired[0]["baseline_condition"]
+                            if paired else "baseline"),
+                        treatment_condition=(
+                            paired[0]["treatment_condition"]
+                            if paired else "treatment"),
+                        confidence=(claimed or {}).get(
+                            "confidence", 0.95))
+                    if recomputed != claimed:
+                        manifest_errors.append(
+                            "headline_statistics.json does not "
+                            "match recomputation from dataset.json")
+                except Exception as exc:  # tampered records
+                    manifest_errors.append(
+                        "headline statistics cannot be recomputed "
+                        f"from dataset.json: {exc}")
+        experiment = load_json("experiment.json")
+        check_data_kind("experiment.json", experiment)
+        if experiment is not None:
+            config_digest = hashlib.sha256(json.dumps(
+                experiment.get("config") or {}, sort_keys=True,
+                default=str).encode("utf-8")).hexdigest()
+            check_manifest_field("config_sha256", config_digest)
+            if experiment.get("config_sha256") != config_digest:
+                manifest_errors.append(
+                    "experiment.json config_sha256 does not match "
+                    "its config")
+            check_manifest_field(
+                "framework_versions",
+                experiment.get("framework_versions"))
+            check_manifest_field(
+                "software_versions",
+                experiment.get("software_versions"))
+        evidence_payload = load_json("evidence_manifest.json")
+        check_data_kind("evidence_manifest.json", evidence_payload)
+        if evidence_payload is not None:
+            evidence = evidence_payload.get("evidence")
+            evidence_count = len(evidence) \
+                if isinstance(evidence, list) else None
+            check_manifest_field("evidence_count", evidence_count)
+            if evidence_payload.get("evidence_count") \
+                    != evidence_count:
+                manifest_errors.append(
+                    "evidence_manifest.json evidence_count does "
+                    "not match its evidence list")
+        definitions_payload = load_json("metric_definitions.json")
+        check_data_kind("metric_definitions.json",
+                        definitions_payload)
+        if definitions_payload is not None:
+            check_manifest_field(
+                "undefined_metrics",
+                definitions_payload.get("undefined_metrics"))
+    elif bundle_type in (None, "research_export"):
+        raw_payload = load_json("raw_measurements.json")
+        check_data_kind("raw_measurements.json", raw_payload)
+        if raw_payload is not None:
+            raw_records = raw_payload.get("records")
+            if isinstance(raw_records, list):
+                if raw_payload.get("record_count") \
+                        != len(raw_records):
+                    manifest_errors.append(
+                        "raw_measurements.json record_count does "
+                        "not match its records")
+                if "record_count" in manifest:
+                    check_manifest_field("record_count",
+                                         len(raw_records))
+        for name in ("measurements.json",
+                     "metric_definitions.json", "metadata.json"):
+            check_data_kind(name, load_json(name))
+        metadata_payload = load_json("metadata.json")
+        if metadata_payload is not None:
+            check_manifest_field(
+                "framework_versions",
+                metadata_payload.get("framework_versions"))
+
+    missing_required = sorted(required - set(contents))
+    unlisted_required = sorted(
+        (required - {"manifest.json"}) - set(listed))
+    if unlisted_required:
+        manifest_errors.append(
+            "required files missing from the manifest file "
+            f"table: {', '.join(unlisted_required)}")
+    missing = sorted(set(missing) | set(missing_required))
+    extra = sorted(name for name in contents
+                   if name != "manifest.json" and name not in listed)
+    return {"ok": not missing and not mismatches and not extra
+            and not manifest_errors,
+            "checked": checked, "missing": missing,
+            "missing_required": missing_required,
+            "unlisted_required": unlisted_required,
+            "required_files": sorted(required),
+            "mismatches": mismatches, "extra_files": extra,
+            "manifest_errors": manifest_errors}
+
+
+
 __all__ = [
     "DEFAULT_LIMITATIONS", "redact_text", "redact_obj",
     "records_to_csv", "metrics_to_csv", "definitions_to_csv",
     "bar_chart_svg", "line_chart_svg", "latency_plot_svg",
     "accuracy_plot_svg", "resource_plot_svg", "comparative_bar_svg",
     "comparative_line_svg", "framework_versions", "export_bundle",
-    "write_bundle",
+    "write_bundle", "DATA_ORIGINS", "FAILED_STATUSES",
+    "require_data_origin", "headline_statistics",
+    "analysis_script_text", "reproducible_export_bundle",
+    "verify_bundle",
 ]

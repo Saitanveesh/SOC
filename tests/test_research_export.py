@@ -8,6 +8,8 @@ import csv
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,9 +25,15 @@ from soc.research_export import (
     line_chart_svg,
     redact_obj,
     redact_text,
+    reproducible_export_bundle,
+    verify_bundle,
     write_bundle,
 )
-from soc.statistics_engine import ablation_comparison
+from soc.statistics_engine import (
+    ablation_comparison,
+    cohen_dz,
+    describe,
+)
 
 SECRETS = [
     "hunter2-fixture",
@@ -237,6 +245,305 @@ class BundleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_bundle(evil, tmp)
 
+
+def reproducible_fixture():
+    records = []
+    final_base = [0.80, 0.82, 0.79, 0.81, 0.80]
+    final_treat = [0.90, 0.91, 0.89, 0.92, 0.90]
+    for i, (base, treat) in enumerate(zip(final_base, final_treat), 1):
+        records.append({
+            "data_origin": "final", "metric": "recall",
+            "condition": "baseline", "pair_id": f"r{i}",
+            "status": "completed", "value": base,
+            "evidence_refs": ["ev-1"]})
+        records.append({
+            "data_origin": "final", "metric": "recall",
+            "condition": "treatment", "pair_id": f"r{i}",
+            "status": "completed", "value": treat,
+            "evidence_refs": ["ev-1"]})
+    for i, (base, treat) in enumerate(
+            zip([0.60, 0.62, 0.61], [0.70, 0.71, 0.69]), 1):
+        records.append({
+            "data_origin": "pilot", "metric": "recall",
+            "condition": "baseline", "pair_id": f"p{i}",
+            "status": "completed", "value": base})
+        records.append({
+            "data_origin": "pilot", "metric": "recall",
+            "condition": "treatment", "pair_id": f"p{i}",
+            "status": "completed", "value": treat})
+    records += [
+        {"data_origin": "development", "metric": "recall",
+         "condition": "baseline", "pair_id": "d1",
+         "status": "completed", "value": 0.50},
+        {"data_origin": "development", "metric": "recall",
+         "condition": "treatment", "pair_id": "d1",
+         "status": "completed", "value": 0.55},
+        # Missing value: retained, excluded from statistics.
+        {"data_origin": "development", "metric": "recall",
+         "condition": "baseline", "pair_id": "d2",
+         "status": "completed", "value": None},
+        # Failed run: retained and counted, never a zero.
+        {"data_origin": "final", "metric": "recall",
+         "condition": "treatment", "pair_id": "r6",
+         "status": "failed", "value": None,
+         "note": "password=hunter2-fixture on "
+                 "victim-pc-07.lab.local (10.24.8.15) reported by "
+                 "student.fixture@example.edu STU-2027-0042, "
+                 "host: DESKTOP-FIXTURE1, key "
+                 "AKIAIOSFODNN7EXAMPLE, peer fe80::1ff:fe23:4567"},
+        # Valid negative outcome: retained and included.
+        {"data_origin": "final", "metric": "recall",
+         "condition": "treatment", "pair_id": "r7",
+         "status": "negative", "value": 0.10},
+    ]
+    return records
+
+
+def make_reproducible_bundle():
+    return reproducible_export_bundle(
+        data_kind="synthetic",
+        dataset=reproducible_fixture(),
+        definitions={"recall": {
+            "formula": "TP / (TP + FN)", "boundary": "per run",
+            "unit": "ratio", "direction": "higher is better",
+            "required_records": "detection records",
+            "missing_policy": "unavailable, never zero"}},
+        experiment={"title": "fictional comparison",
+                    "operator_email": "student.fixture@example.edu",
+                    "hostname": "victim-pc-07.lab.local"},
+        protocol={"steps": ["run baseline", "run treatment",
+                            "collect from 10.24.8.15"],
+                  "version": "1.2.0"},
+        config={"threshold": 0.5, "password": "hunter2-fixture"},
+        software_versions={"wazuh": "4.9.0.1", "suricata": "7.0.0"},
+        evidence=[
+            {"ref": "ev-1", "description": "capture from 10.24.8.15",
+             "content": "raw evidence hunter2-fixture"},
+            {"ref": "ev-2", "sha256": "a" * 64}],
+        limitations=["Fictional fixture; no lab claim."])
+
+
+class ReproducibleExportTests(unittest.TestCase):
+    def assert_deep_almost(self, actual, expected, path="root"):
+        if isinstance(expected, dict):
+            self.assertEqual(sorted(actual), sorted(expected), path)
+            for key in expected:
+                self.assert_deep_almost(actual[key], expected[key],
+                                        f"{path}.{key}")
+        elif isinstance(expected, list):
+            self.assertEqual(len(actual), len(expected), path)
+            for i, (a, e) in enumerate(zip(actual, expected)):
+                self.assert_deep_almost(a, e, f"{path}[{i}]")
+        elif isinstance(expected, float):
+            self.assertAlmostEqual(actual, expected, places=12,
+                                   msg=path)
+        else:
+            self.assertEqual(actual, expected, path)
+
+    def test_bundle_contents_provenance_and_separation(self):
+        bundle = make_reproducible_bundle()
+        files = bundle["files"]
+        for name in ("dataset.json", "dataset.csv",
+                     "dataset_by_origin/development.json",
+                     "dataset_by_origin/development.csv",
+                     "dataset_by_origin/pilot.json",
+                     "dataset_by_origin/pilot.csv",
+                     "dataset_by_origin/final.json",
+                     "dataset_by_origin/final.csv",
+                     "metric_definitions.json",
+                     "metric_definitions.csv", "experiment.json",
+                     "evidence_manifest.json",
+                     "headline_statistics.json", "limitations.txt",
+                     "analysis.py", "reproduce.txt", "manifest.json"):
+            self.assertIn(name, files)
+        manifest = bundle["manifest"]
+        self.assertEqual(manifest["records_by_data_origin"],
+                         {"development": 3, "pilot": 6, "final": 12})
+        self.assertTrue(manifest["data_origins_never_pooled"])
+        self.assertEqual(manifest["failed_record_count"], 1)
+        self.assertEqual(manifest["negative_record_count"], 1)
+        self.assertEqual(manifest["undefined_metrics"], [])
+        experiment = json.loads(files["experiment.json"])
+        self.assertEqual(experiment["experiment"]["title"],
+                         "fictional comparison")
+        self.assertEqual(experiment["protocol"]["version"], "1.2.0")
+        self.assertEqual(experiment["config"]["threshold"], 0.5)
+        self.assertEqual(len(experiment["config_sha256"]), 64)
+        self.assertEqual(experiment["software_versions"]["wazuh"],
+                         "4.9.0.1")
+        self.assertIn("soc", experiment["framework_versions"])
+        definitions = json.loads(files["metric_definitions.json"])
+        self.assertEqual(
+            definitions["definitions"]["recall"]["formula"],
+            "TP / (TP + FN)")
+        evidence = json.loads(files["evidence_manifest.json"])
+        self.assertEqual(evidence["evidence_count"], 2)
+        first = evidence["evidence"][0]
+        self.assertEqual(first["sha256"], hashlib.sha256(
+            b"raw evidence hunter2-fixture").hexdigest())
+        self.assertFalse(first["content_exported"])
+        self.assertNotIn("content", first)
+        # Per-origin files contain only their own phase.
+        pilot = json.loads(files["dataset_by_origin/pilot.json"])
+        self.assertEqual(pilot["record_count"], 6)
+        self.assertTrue(all(r["data_origin"] == "pilot"
+                            for r in pilot["records"]))
+        # Headline groups are per origin; nothing is pooled.
+        headline = bundle["headline_statistics"]
+        origins = {g["data_origin"] for g in headline["groups"]}
+        self.assertEqual(origins,
+                         {"development", "pilot", "final"})
+        by_key = {(g["data_origin"], g["condition"]): g
+                  for g in headline["groups"]}
+        self.assertAlmostEqual(
+            by_key[("final", "baseline")]["mean"], 0.804)
+        self.assertAlmostEqual(
+            by_key[("pilot", "baseline")]["mean"], 0.61)
+        # Failed excluded + counted; negative included.
+        final_treat = by_key[("final", "treatment")]
+        self.assertEqual(final_treat["n"], 6)
+        self.assertEqual(final_treat["excluded_count"], 1)
+        self.assertEqual(final_treat["failed_count"], 1)
+        dev_base = by_key[("development", "baseline")]
+        self.assertEqual((dev_base["n"], dev_base["excluded_count"]),
+                         (1, 1))
+        # Failed and negative records survive in JSON and CSV.
+        dataset = json.loads(files["dataset.json"])
+        statuses = [r["status"] for r in dataset["records"]]
+        self.assertIn("failed", statuses)
+        self.assertIn("negative", statuses)
+        rows = list(csv.DictReader(io.StringIO(files["dataset.csv"])))
+        self.assertEqual(len(rows), 21)
+        self.assertEqual({r["data_kind"] for r in rows}, {"synthetic"})
+        self.assertEqual({r["data_origin"] for r in rows},
+                         {"development", "pilot", "final"})
+
+    def test_headline_matches_framework_statistics(self):
+        headline = make_reproducible_bundle()["headline_statistics"]
+        group = next(g for g in headline["groups"]
+                     if g["data_origin"] == "final"
+                     and g["condition"] == "treatment")
+        expected = describe([0.90, 0.91, 0.89, 0.92, 0.90, 0.10])
+        self.assertAlmostEqual(group["mean"], expected["mean"])
+        self.assertAlmostEqual(group["median"], expected["median"])
+        self.assertAlmostEqual(group["sample_sd"],
+                               expected["sample_sd"])
+        self.assertAlmostEqual(group["mean_ci"]["low"],
+                               expected["mean_ci"]["low"])
+        self.assertAlmostEqual(group["mean_ci"]["high"],
+                               expected["mean_ci"]["high"])
+        paired = next(p for p in headline["paired"]
+                      if p["data_origin"] == "final")
+        diffs = [0.10, 0.09, 0.10, 0.11, 0.10]
+        self.assertEqual(paired["n_pairs"], 5)
+        self.assertEqual(paired["unpaired_count"], 2)
+        self.assertAlmostEqual(paired["mean_difference"],
+                               describe(diffs)["mean"])
+        self.assertAlmostEqual(paired["median_difference"],
+                               describe(diffs)["median"])
+        self.assertAlmostEqual(paired["sd_difference"],
+                               describe(diffs)["sample_sd"])
+        self.assertAlmostEqual(paired["cohen_dz"],
+                               cohen_dz(diffs)["value"])
+
+    def test_generated_script_recomputes_from_exported_data(self):
+        bundle = make_reproducible_bundle()
+        script = bundle["files"]["analysis.py"]
+        self.assertNotIn("import soc", script)
+        self.assertNotIn("from soc", script)
+        imported = {line.split()[1].split(".")[0]
+                    for line in script.splitlines()
+                    if line.startswith(("import ", "from "))}
+        self.assertLessEqual(
+            imported,
+            {"argparse", "csv", "json", "math", "sys", "pathlib"})
+        with tempfile.TemporaryDirectory() as tmp:
+            write_bundle(bundle, tmp)
+            for args in ([], ["dataset.json"], ["dataset.csv"]):
+                proc = subprocess.run(
+                    [sys.executable, "analysis.py", *args],
+                    cwd=tmp, capture_output=True, text=True,
+                    timeout=60)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assert_deep_almost(
+                    json.loads(proc.stdout),
+                    bundle["headline_statistics"])
+
+    def test_no_secret_anywhere_and_hashes_verify(self):
+        bundle = make_reproducible_bundle()
+        for name, content in bundle["files"].items():
+            for secret in SECRETS:
+                self.assertNotIn(secret, content, f"{secret} in {name}")
+        self.assertGreater(bundle["manifest"]["redaction"]["total"], 0)
+        result = verify_bundle(bundle)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["missing"], [])
+        self.assertEqual(result["mismatches"], [])
+        manifest = json.loads(bundle["files"]["manifest.json"])
+        for name, info in manifest["files"].items():
+            self.assertEqual(
+                info["sha256"],
+                hashlib.sha256(
+                    bundle["files"][name].encode()).hexdigest(), name)
+
+    def test_tampered_file_is_detected(self):
+        bundle = make_reproducible_bundle()
+        with tempfile.TemporaryDirectory() as tmp:
+            write_bundle(bundle, tmp)
+            self.assertTrue(verify_bundle(tmp)["ok"])
+            target = Path(tmp) / "dataset.csv"
+            target.write_text(
+                target.read_text(encoding="utf-8") + "tampered\n",
+                encoding="utf-8")
+            result = verify_bundle(tmp)
+            self.assertFalse(result["ok"])
+            self.assertEqual([m["file"] for m in result["mismatches"]],
+                             ["dataset.csv"])
+            mismatch = result["mismatches"][0]
+            self.assertNotEqual(mismatch["expected_sha256"],
+                                mismatch["actual_sha256"])
+            (Path(tmp) / "limitations.txt").unlink()
+            result = verify_bundle(tmp)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["missing"], ["limitations.txt"])
+        # In-memory tampering is caught the same way.
+        forged = {"files": dict(bundle["files"])}
+        forged["files"]["headline_statistics.json"] = "{}"
+        self.assertFalse(verify_bundle(forged)["ok"])
+
+    def test_unlabelled_or_invalid_records_refused(self):
+        base = {"metric": "recall", "value": 0.5}
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(data_kind="synthetic",
+                                       dataset=[base])
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(
+                data_kind="synthetic",
+                dataset=[{**base, "data_origin": "production"}])
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(
+                data_kind="synthetic",
+                dataset=[{**base, "data_origin": "final",
+                          "value": float("nan")}])
+        duplicate = [
+            {"data_origin": "final", "metric": "recall",
+             "condition": "baseline", "pair_id": "r1", "value": 0.8},
+            {"data_origin": "final", "metric": "recall",
+             "condition": "baseline", "pair_id": "r1", "value": 0.9}]
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(data_kind="synthetic",
+                                       dataset=duplicate)
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(
+                data_kind="synthetic",
+                dataset=[{**base, "data_origin": "final"}],
+                evidence=[{"ref": "ev", "sha256": "not-a-hash"}])
+        with self.assertRaises(ValueError):
+            reproducible_export_bundle(
+                data_kind="synthetic",
+                dataset=[{**base, "data_origin": "final"}],
+                evidence=[{"ref": "ev", "content": "x",
+                           "sha256": "b" * 64}])
 
 if __name__ == "__main__":
     unittest.main()

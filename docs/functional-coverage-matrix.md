@@ -123,3 +123,24 @@ State: Implemented (software); development fixtures labelled and
 never presented as laboratory results. Pending physical: paired
 A/B trials on real infrastructure, genuine telemetry, instructor
 ground truth, analyst counterbalancing with real analysts.
+
+## Research methodology strengthening (2027-01-02)
+
+Independent write-once hash-chained evidence collector with
+evaluation-only reference store and measured collector overhead;
+five versioned component configurations with ablation matrix and
+mandatory-hash fairness; legitimate-activity false-alert
+measurement; investigation correctness, evidence completeness,
+analyst consistency, response effectiveness, resource overhead
+and availability-impact metrics; protocol freeze with
+development/pilot/final separation; blinded scoring with sealed
+mapping; institutional approval, participant consent and analyst
+experience gates; failed/negative result retention; versioned
+configs/releases/definitions/manifests; reproducible export
+bundle with standalone analysis script; pilot-based sample-size
+estimate. Detail: `docs/research-framework.md`.
+
+State: Implemented (software), fixtures labelled development.
+Pending physical: laboratory collector records and overhead,
+frozen protocol approval, institutional approval and consent,
+pilot measurements, blinded analyst evaluation, final results.

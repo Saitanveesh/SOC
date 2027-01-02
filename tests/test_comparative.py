@@ -5,18 +5,27 @@ import json
 import unittest
 
 from soc.comparative import (
+    COMPONENT_CONFIG_VERSION,
+    MODULE_IDS,
     ablation_configuration,
     ablation_configurations,
+    ablation_matrix,
     baseline_weakening_check,
+    check_component_config_comparison,
     check_fairness,
+    component_config_hash,
+    component_configurations,
     configuration_definitions,
     controlled_variables_record,
     counterbalanced_analyst_order,
     flag_deviations,
+    get_component_configuration,
     get_configuration,
     pair_trials,
     repeated_trials_plan,
     rules_hash,
+    telemetry_ids_hash,
+    validate_component_config,
 )
 
 DATASET_HASH = "a" * 64
@@ -243,6 +252,30 @@ class FairnessTests(unittest.TestCase):
         self.assertIn("single_data_kind",
                       failed_checks(check_fairness(trials)))
 
+    def test_not_comparable_without_both_sides_or_one_kind(self):
+        # QA D4: comparable must be False, not just fair False,
+        # when there is nothing to compare or kinds are mixed.
+        single = check_fairness([trial("A")])
+        self.assertFalse(single["comparable"], single["flags"])
+        self.assertTrue(single["incomparable"])
+        self.assertTrue(single["incomparable_reasons"])
+        mixed = check_fairness(
+            [trial("A"), trial("B", data_kind="lab")])
+        self.assertFalse(mixed["comparable"], mixed["flags"])
+        self.assertTrue(mixed["incomparable"])
+        unlabelled = check_fairness(
+            [trial("A", data_kind=None), trial("B")])
+        self.assertFalse(unlabelled["comparable"])
+        different_infra = check_fairness(
+            [trial("A"), trial("B", infrastructure_id="PTI-02")])
+        self.assertFalse(different_infra["comparable"],
+                         different_infra["flags"])
+        unpaired = check_fairness(
+            [trial("A"), trial("B", repetition=2)])
+        self.assertFalse(unpaired["comparable"],
+                         unpaired["flags"])
+        self.assertTrue(check_fairness(fair_pair())["comparable"])
+
     def test_missing_side_and_strict_mode(self):
         result = check_fairness([trial("A")])
         self.assertFalse(result["fair"])
@@ -449,6 +482,260 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             repeated_trials_plan(["SC-1", "SC-1"], repetitions=2,
                                  analysts=["AN-1", "AN-2"])
+
+
+class ComponentConfigurationTests(unittest.TestCase):
+    def test_five_cumulative_configs_as_versioned_data(self):
+        result = component_configurations()
+        self.assertEqual(
+            result["configuration_ids"],
+            ["conventional_siem", "unified_evidence",
+             "digital_twin", "adaptive_defense",
+             "complete_framework"])
+        self.assertEqual(result["config_version"],
+                         COMPONENT_CONFIG_VERSION)
+        # Enabled counts grow 5 -> 8 -> 10 -> 11 -> 12 and each
+        # configuration is a superset of the previous one.
+        counts = []
+        previous = set()
+        for config_id in result["configuration_ids"]:
+            config = result["configurations"][config_id]
+            self.assertEqual(set(config["modules"]), set(MODULE_IDS))
+            self.assertTrue(all(
+                isinstance(toggle, bool)
+                for toggle in config["modules"].values()))
+            self.assertEqual(config["config_version"],
+                             COMPONENT_CONFIG_VERSION)
+            self.assertEqual(
+                config["config_hash"],
+                component_config_hash(config_id, config["modules"]))
+            enabled = set(config["enabled_module_ids"])
+            self.assertTrue(previous < enabled or not previous)
+            previous = enabled
+            counts.append(len(enabled))
+        self.assertEqual(counts, [5, 8, 10, 11, 12])
+        json.dumps(result)
+
+    def test_endpoints_match_a_and_b(self):
+        self.assertEqual(
+            get_component_configuration("conventional_siem")[
+                "component_ids"],
+            get_configuration("A")["component_ids"])
+        self.assertEqual(
+            get_component_configuration("complete_framework")[
+                "component_ids"],
+            get_configuration("B")["component_ids"])
+        # get_configuration resolves the new ids too.
+        self.assertEqual(
+            get_configuration("unified_evidence")["config_id"],
+            "unified_evidence")
+
+    def test_hash_detects_toggle_edit_and_version_refused(self):
+        config = get_component_configuration("digital_twin")
+        edited = copy.deepcopy(config)
+        edited["modules"]["digital_twin"] = False
+        validation = validate_component_config(edited)
+        self.assertFalse(validation["valid"])
+        self.assertTrue(any("hash" in error
+                            for error in validation["errors"]))
+        self.assertTrue(validate_component_config(config)["valid"])
+        with self.assertRaises(ValueError):
+            get_component_configuration("digital_twin",
+                                        version="0.0.1")
+        with self.assertRaises(ValueError):
+            get_component_configuration("everything")
+
+    def test_mislabelled_canonical_config_invalid(self):
+        # QA D3: editing toggles and recomputing the hash does
+        # not make a config the canonical one it is labelled as.
+        fake = get_component_configuration("conventional_siem")
+        fake["modules"]["digital_twin"] = True
+        fake["config_hash"] = component_config_hash(
+            "conventional_siem", fake["modules"])
+        validation = validate_component_config(fake)
+        self.assertFalse(validation["valid"])
+        self.assertTrue(any("canonical" in error
+                            and "digital_twin" in error
+                            for error in validation["errors"]),
+                        validation["errors"])
+        result = check_component_config_comparison(
+            fake, "complete_framework",
+            left_context={"dataset_hash": DATASET_HASH,
+                          "rules_hash": RULES_HASH,
+                          "telemetry_ids": ["wazuh", "suricata"]},
+            right_context={"dataset_hash": DATASET_HASH,
+                           "rules_hash": RULES_HASH,
+                           "telemetry_ids": ["wazuh", "suricata"]})
+        self.assertTrue(result["incomparable"], result["flags"])
+        # Conflicting identities are invalid even when one side
+        # names a non-canonical variant.
+        conflicted = get_component_configuration(
+            "conventional_siem")
+        conflicted["config_id"] = "conventional_siem_with_twin"
+        conflicted["modules"]["digital_twin"] = True
+        conflicted["config_hash"] = component_config_hash(
+            "conventional_siem_with_twin", conflicted["modules"])
+        self.assertFalse(
+            validate_component_config(conflicted)["valid"])
+        # The same toggles under a non-canonical id alone are a
+        # legitimate variant and still validate.
+        variant = dict(conflicted)
+        variant["configuration_id"] = "conventional_siem_with_twin"
+        self.assertTrue(validate_component_config(variant)["valid"])
+
+    def test_shared_module_off_is_weakening_not_ablation(self):
+        config = get_component_configuration("complete_framework")
+        weakened = copy.deepcopy(config)
+        weakened["modules"]["correlation"] = False
+        weakened["config_hash"] = component_config_hash(
+            "complete_framework", weakened["modules"])
+        validation = validate_component_config(weakened)
+        self.assertFalse(validation["valid"])
+        self.assertTrue(validation["weakened"])
+        check = baseline_weakening_check(weakened)
+        self.assertTrue(check["weakened"])
+        self.assertEqual(check["missing_standard_components"],
+                         ["correlation"])
+
+    def test_ablation_matrix_leave_one_out_and_add_one_in(self):
+        matrix = ablation_matrix(mode="both")
+        # 7 added modules, each way: 14 rows.
+        self.assertEqual(matrix["row_count"], 14)
+        leave = [row for row in matrix["rows"]
+                 if row["mode"] == "leave_one_out"]
+        add = [row for row in matrix["rows"]
+               if row["mode"] == "add_one_in"]
+        self.assertEqual(len(leave), 7)
+        self.assertEqual(len(add), 7)
+        for row in leave:
+            modules = row["configuration"]["modules"]
+            self.assertFalse(modules[row["changed_module_id"]])
+            # Exactly one module off vs the complete framework,
+            # and every shared module still on.
+            self.assertEqual(
+                sum(modules.values()), 11)
+            self.assertTrue(validate_component_config(
+                row["configuration"])["valid"])
+        for row in add:
+            modules = row["configuration"]["modules"]
+            self.assertTrue(modules[row["changed_module_id"]])
+            self.assertEqual(sum(modules.values()), 6)
+        json.dumps(matrix)
+        with self.assertRaises(ValueError):
+            ablation_matrix(mode="everything_off")
+
+
+class ComponentComparisonFairnessTests(unittest.TestCase):
+    def context(self, **overrides):
+        context = {
+            "dataset_hash": DATASET_HASH,
+            "rules_hash": RULES_HASH,
+            "telemetry_ids": ["wazuh", "suricata"],
+        }
+        context.update(overrides)
+        return context
+
+    def test_same_hashes_comparable(self):
+        result = check_component_config_comparison(
+            "conventional_siem", "complete_framework",
+            left_context=self.context(),
+            right_context=self.context())
+        self.assertTrue(result["comparable"], result["flags"])
+        self.assertFalse(result["incomparable"])
+        self.assertEqual(len(result["differing_module_ids"]), 7)
+        # Telemetry ids were hashed for the comparison.
+        self.assertEqual(
+            result["contexts"]["left"]["telemetry_hash"],
+            telemetry_ids_hash(["suricata", "wazuh"]))
+        json.dumps(result)
+
+    def test_differing_or_missing_hashes_incomparable(self):
+        for overrides in (
+                {"dataset_hash": "c" * 64},
+                {"rules_hash": "d" * 64},
+                {"telemetry_hash": "e" * 64},
+                {"telemetry_ids": ["wazuh"]},
+                {"dataset_hash": None},
+                {"rules_hash": "not-a-hash"}):
+            right = self.context(**overrides)
+            if "telemetry_hash" in overrides:
+                right.pop("telemetry_ids")
+            result = check_component_config_comparison(
+                "unified_evidence", "digital_twin",
+                left_context=self.context(), right_context=right)
+            self.assertFalse(result["comparable"], overrides)
+            self.assertTrue(result["incomparable"])
+            self.assertTrue(result["incomparable_reasons"])
+
+    def test_weakened_baseline_incomparable(self):
+        weakened = get_component_configuration("conventional_siem")
+        weakened["modules"]["alerts"] = False
+        weakened["config_hash"] = component_config_hash(
+            "conventional_siem", weakened["modules"])
+        result = check_component_config_comparison(
+            weakened, "unified_evidence",
+            left_context=self.context(),
+            right_context=self.context())
+        self.assertTrue(result["incomparable"])
+        self.assertEqual(len(result["baseline_weakening"]), 1)
+        self.assertEqual(
+            result["baseline_weakening"][0]["side"], "left")
+
+    def test_fairness_flags_telemetry_hash_mismatch(self):
+        telemetry_hash = telemetry_ids_hash(["wazuh", "suricata"])
+        trials = [
+            trial("conventional_siem",
+                  telemetry_hash=telemetry_hash),
+            trial("complete_framework",
+                  telemetry_hash=telemetry_hash),
+        ]
+        result = check_fairness(
+            trials, left_configuration="conventional_siem",
+            right_configuration="complete_framework")
+        self.assertTrue(result["fair"], result["flags"])
+        self.assertTrue(result["comparable"])
+        trials[1]["telemetry_hash"] = "f" * 64
+        result = check_fairness(
+            trials, left_configuration="conventional_siem",
+            right_configuration="complete_framework")
+        self.assertFalse(result["fair"])
+        self.assertIn("same_telemetry_hash", failed_checks(result))
+        self.assertTrue(result["incomparable"])
+        self.assertTrue(result["incomparable_reasons"])
+
+    def test_fairness_flags_mislabelled_component_config(self):
+        # Labelled unified_evidence but the twin module also ran.
+        config = get_component_configuration("unified_evidence")
+        config["modules"]["digital_twin"] = True
+        config["config_hash"] = component_config_hash(
+            "unified_evidence", config["modules"])
+        trials = [
+            trial("conventional_siem"),
+            trial("unified_evidence", configuration=config),
+        ]
+        result = check_fairness(
+            trials, left_configuration="conventional_siem",
+            right_configuration="unified_evidence")
+        self.assertFalse(result["fair"])
+        self.assertIn("component_config_valid",
+                      failed_checks(result))
+        self.assertTrue(result["incomparable"])
+
+    def test_fairness_retains_baseline_weakening_detection(self):
+        weakened = get_component_configuration("conventional_siem")
+        weakened["modules"]["manual_response"] = False
+        weakened["config_hash"] = component_config_hash(
+            "conventional_siem", weakened["modules"])
+        trials = [
+            trial("conventional_siem", configuration=weakened),
+            trial("adaptive_defense"),
+        ]
+        result = check_fairness(
+            trials, left_configuration="conventional_siem",
+            right_configuration="adaptive_defense")
+        self.assertIn("baseline_not_weakened",
+                      failed_checks(result))
+        self.assertTrue(result["incomparable"])
 
 
 if __name__ == "__main__":

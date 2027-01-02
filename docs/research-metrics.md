@@ -166,3 +166,20 @@ uncertainty; the uncertainty is propagated into the result.
 - Direction: lower_is_better
 - Required records: twin_records with source_changed_at + twin_updated_at, or sync_latency_seconds
 - Missing policy: unavailable (value None + reason), never zero
+
+## Methodology metrics (2027-01-02)
+
+Defined in `src/soc/methodology_metrics.py` with formula,
+boundary, unit, direction and unavailable-when for each:
+false alerts per legitimate-activity window and per benign hour,
+investigation correctness, evidence completeness, analyst
+decision consistency (agreement rate and Cohen's kappa),
+response effectiveness, resource overhead, and defensive
+response impact on legitimate service availability
+(before/during/after probes, degradation, observed downtime).
+Missing input is unavailable with a reason, never zero; a
+measured zero stays available. Sample size from pilot variance
+is a labelled estimate with stated assumptions. Collector
+overhead (append latency, throughput, process CPU and memory)
+is reported by the evidence collector and labelled synthetic
+until measured in the laboratory.

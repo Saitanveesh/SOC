@@ -2849,6 +2849,91 @@ class SOCApplication:
     def _research_data_kind(self) -> str:
         return "lab" if self.laboratory else "synthetic"
 
+    def _research_methodology(self):
+        """Methodology strengthening state, honest when unrecorded.
+
+        The independent evidence collector, protocol freeze, blinded
+        evaluation and negative-result records exist as enforced
+        software; until laboratory records are created their state
+        is unavailable, never invented.
+        """
+        from .comparative import ablation_matrix, component_configurations
+        from .methodology_metrics import metric_definitions
+
+        unavailable = lambda reason: {  # noqa: E731
+            "value": None, "status": "unavailable",
+            "undefined_reason": reason}
+        return {
+            "objective": (
+                "Determine scientifically where the framework "
+                "performs better, where it does not, and why. "
+                "The objective is not to prove superiority."),
+            "evidence_collector": {
+                "status": "not_connected",
+                "note": "Independent write-once collector with "
+                        "hash-chained original telemetry is "
+                        "implemented; no laboratory collector "
+                        "records exist yet.",
+                "records": unavailable(
+                    "no laboratory collector records yet"),
+                "overhead": unavailable(
+                    "collector overhead is measured when the "
+                    "collector runs in the laboratory"),
+                "reference_store": (
+                    "evaluation-only; cannot influence "
+                    "detection, analysis or recommendations"),
+            },
+            "component_configurations": component_configurations(),
+            "ablation_rows": len(
+                ablation_matrix(mode="both").get("rows", [])),
+            "protocol": {
+                "freeze_status": "not_frozen",
+                "note": "The evaluation protocol must be frozen "
+                        "and approved before final results are "
+                        "collected. Development and pilot data "
+                        "stay separate from final data.",
+                "data_origins": ["development", "pilot", "final"],
+            },
+            "blinded_evaluation": unavailable(
+                "no blinded evaluation recorded yet; scoring "
+                "hides configuration identity until scores lock"),
+            "human_subjects": {
+                "institutional_approval": unavailable(
+                    "approval record required before analyst "
+                    "tasks can be marked final"),
+                "participant_consent": unavailable(
+                    "consent record required per participant"),
+                "analyst_experience": unavailable(
+                    "recorded per analyst before final tasks"),
+            },
+            "negative_results": {
+                "records": [],
+                "note": "Failed experiments, incorrect "
+                        "conclusions, missing measurements and "
+                        "negative results are recorded and "
+                        "retained; exclusion needs a reason and "
+                        "a sensitivity note.",
+            },
+            "legitimate_activity": unavailable(
+                "no legitimate-activity windows recorded yet; "
+                "false alerts are measured against them"),
+            "availability_impact": unavailable(
+                "no defensive-response availability probes "
+                "recorded yet"),
+            "sample_size": unavailable(
+                "final sample size is estimated from pilot "
+                "variance after pilot measurements"),
+            "methodology_metrics": [
+                {"metric": name, **definition}
+                for name, definition in sorted(
+                    metric_definitions().items())],
+            "reproducible_export": (
+                "Export bundle carries dataset, definitions, "
+                "versions, evidence manifest, limitations and "
+                "a standalone analysis script; development, "
+                "pilot and final data are never pooled."),
+        }
+
     def _research_workspace(self, ctx: _Context):
         from .comparative import configuration_definitions
         from .measurement_engine import METRIC_DEFINITIONS
@@ -2909,6 +2994,7 @@ class SOCApplication:
                         "are linked.",
             },
             "readiness_workflows": list_workflows(),
+            "methodology": self._research_methodology(),
             "plots": [
                 {"name": name,
                  "url": f"/api/research/plots/{name}.svg"}
@@ -2927,20 +3013,68 @@ class SOCApplication:
         }, None
 
     def _research_create_experiment(self, ctx: _Context):
+        from .comparative import (COMPONENT_CONFIGURATION_IDS,
+                                  get_component_configuration)
+
         body = ctx.body
-        configuration = str(body.get("configuration") or "B")
-        baseline = str(body.get("baseline_configuration") or "A")
+        component_ids = list(COMPONENT_CONFIGURATION_IDS)
+        configuration = str(body.get("configuration") or "").strip()
+        baseline = str(
+            body.get("baseline_configuration") or "").strip()
+        # Defaults follow the family the caller picked: a
+        # component configuration defaults to the conventional
+        # SIEM baseline, a component baseline to the complete
+        # framework, and the legacy A/B pair otherwise.
+        if not configuration:
+            configuration = ("complete_framework"
+                             if baseline in component_ids else "B")
+        if not baseline:
+            baseline = ("conventional_siem"
+                        if configuration in component_ids else "A")
         allowed = {"A", "B", "B_no_twin", "B_no_evidence_analysis",
                    "B_no_adaptive"}
-        if configuration not in allowed or baseline not in allowed:
-            raise ApiError(
-                400, "configuration must be A, B or a B ablation "
-                     "variant (B_no_twin, B_no_evidence_analysis, "
-                     "B_no_adaptive)")
         if configuration == baseline:
             raise ApiError(
                 400, "configuration and baseline must differ")
-        if baseline != "A" and not (
+        framework_config = {
+            "design": "a_b",
+            "variants": [baseline, configuration],
+            "baseline_variant": baseline,
+        }
+        if configuration in component_ids \
+                or baseline in component_ids:
+            # The five cumulative component configurations shown
+            # in the workspace are usable experiment variants
+            # (QA defect D9); the baseline must be an earlier
+            # (smaller) cumulative configuration.
+            if configuration not in component_ids \
+                    or baseline not in component_ids:
+                raise ApiError(
+                    400, "configuration and baseline must both be "
+                         "component configurations ("
+                         + ", ".join(component_ids)
+                         + ") or both be legacy A/B variants")
+            if component_ids.index(baseline) \
+                    >= component_ids.index(configuration):
+                raise ApiError(
+                    400, "baseline must be an earlier cumulative "
+                         "component configuration than the "
+                         "configuration under test")
+            framework_config.update({
+                "configuration_ids": [baseline, configuration],
+                "baseline_configuration": baseline,
+                "configuration": configuration,
+                "component_configurations": {
+                    config_id: get_component_configuration(config_id)
+                    for config_id in (baseline, configuration)},
+            })
+        elif configuration not in allowed or baseline not in allowed:
+            raise ApiError(
+                400, "configuration must be A, B, a B ablation "
+                     "variant (B_no_twin, B_no_evidence_analysis, "
+                     "B_no_adaptive), or a component configuration ("
+                     + ", ".join(component_ids) + ")")
+        elif baseline != "A" and not (
                 baseline == "B" and configuration.startswith("B_no_")):
             raise ApiError(
                 400, "baseline must be A (conventional), or B when "
@@ -2950,11 +3084,7 @@ class SOCApplication:
                          or "Research experiment"),
             "objective": str(body.get("objective") or ""),
             "hypothesis": str(body.get("hypothesis") or ""),
-            "framework_config": {
-                "design": "a_b",
-                "variants": [baseline, configuration],
-                "baseline_variant": baseline,
-            },
+            "framework_config": framework_config,
             "hardware_config": body.get("hardware_config") or {},
             "os_version": str(body.get("os_version")
                               or "not recorded yet"),
@@ -2988,7 +3118,21 @@ class SOCApplication:
         return 201, result, None
 
     def _research_export(self, ctx: _Context):
-        from .research_export import export_bundle
+        """Reproducible dataset bundle (QA defect D9).
+
+        Serves the reproducible export -- dataset.csv/json,
+        definitions, experiment provenance, evidence manifest,
+        limitations, headline statistics and the standalone
+        analysis.py -- instead of only the older measurements
+        bundle. The dataset is the current workspace overview
+        metrics as development-phase snapshot records (unavailable
+        metrics keep a missing value, never zero); it is not
+        pilot or final trial data, and the bundle says so.
+        """
+        import math
+
+        from .comparative import COMPONENT_CONFIGURATION_IDS
+        from .research_export import reproducible_export_bundle
 
         fmt = ctx.query.get("format", "json").lower()
         if fmt not in ("json", "csv"):
@@ -3003,39 +3147,65 @@ class SOCApplication:
                 if self.domain.experiments.verify(
                     record["id"]).get("valid")
             ]
-        bundle = export_bundle(
+        dataset = []
+        for name, metric in sorted(overview["metrics"].items()):
+            value = metric.get("value")
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                value = None
+            dataset.append({
+                "record_id": f"overview-{name}",
+                "data_origin": "development",
+                "metric": name,
+                "condition": "all",
+                "status": metric.get("status") or (
+                    "measured" if value is not None
+                    else "unavailable"),
+                "value": value,
+                "unit": metric.get("unit", ""),
+                "undefined_reason": metric.get("undefined_reason"),
+                "source": metric.get("source"),
+                "sample_size": metric.get("sample_size"),
+            })
+        bundle = reproducible_export_bundle(
             data_kind=self._research_data_kind(),
-            raw_measurements=[],
-            metrics={
-                name: {"value": metric.get("value"),
-                       "unit": metric.get("unit", ""),
-                       "status": ("available"
-                                  if metric.get("value") is not None
-                                  else "unavailable"),
-                       "undefined_reason":
-                           metric.get("undefined_reason")}
-                for name, metric in overview["metrics"].items()
+            dataset=dataset,
+            experiment={
+                "experiments": experiments,
+                "mode": self.mode,
+                "source": "research workspace overview snapshot",
+                "data_origin_note": (
+                    "overview metrics are development-phase "
+                    "snapshot records, not pilot or final trial "
+                    "data"),
             },
-            metadata={"experiments": experiments,
-                      "mode": self.mode},
+            config={
+                "component_configuration_ids": list(
+                    COMPONENT_CONFIGURATION_IDS),
+            },
             limitations=[
                 "No laboratory result is included unless the "
                 "record is labelled lab.",
                 "Missing measurements are unavailable, not zero.",
+                "The dataset is a development-phase overview "
+                "snapshot, not pilot or final trial data; "
+                "headline statistics describe the snapshot only.",
             ],
         )
         files = bundle["files"]
         if fmt == "csv":
-            text = files.get("measurements.csv", "")
+            text = files.get("dataset.csv", "")
             return 200, text.encode(), {
                 "Content-Type": "text/csv",
                 "Content-Disposition":
-                    "attachment; filename=research-measurements.csv",
+                    "attachment; filename=research-dataset.csv",
                 "X-Content-Type-Options": "nosniff",
             }
         return 200, {
             "files": files,
             "manifest": bundle["manifest"],
+            "headline_statistics": bundle["headline_statistics"],
             "data_kind": self._research_data_kind(),
         }, None
 

@@ -57,6 +57,32 @@ class ResearchApiTests(unittest.TestCase):
         self.assertEqual(len(body["definitions"]), 18)
         self.assertEqual(len(body["readiness_workflows"]), 10)
         self.assertIsNone(body["measurements"]["precision"]["value"])
+        methodology = body["methodology"]
+        self.assertIn("not to prove superiority",
+                      methodology["objective"])
+        self.assertEqual(
+            methodology["evidence_collector"]["status"],
+            "not_connected")
+        self.assertIsNone(
+            methodology["evidence_collector"]["records"]["value"])
+        self.assertEqual(
+            methodology["component_configurations"]
+            ["configuration_ids"],
+            ["conventional_siem", "unified_evidence",
+             "digital_twin", "adaptive_defense",
+             "complete_framework"])
+        self.assertEqual(methodology["ablation_rows"], 14)
+        self.assertEqual(
+            methodology["protocol"]["freeze_status"], "not_frozen")
+        self.assertEqual(
+            methodology["protocol"]["data_origins"],
+            ["development", "pilot", "final"])
+        self.assertIsNone(
+            methodology["blinded_evaluation"]["value"])
+        self.assertEqual(methodology["negative_results"]["records"],
+                         [])
+        self.assertEqual(
+            len(methodology["methodology_metrics"]), 8)
 
     def test_create_experiment_draft_fixture_labelled(self):
         status, _, body = self.call(
