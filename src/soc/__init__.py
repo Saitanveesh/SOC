@@ -6,4 +6,4 @@ optional, synthetic-only AI foundation. Nothing in this package talks
 to a network, runs shell commands or controls lab equipment.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

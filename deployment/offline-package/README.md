@@ -32,7 +32,18 @@ or media file that must come from an official source.
    Repository software files are listed with checksums. A slot is
    `present` only when its file exists and its checksum matches.
    Slots still marked `CONFIGURE` are listed under
-   `missing_configure` and the package is **not** ready.
+   `missing_configure` and the package is **not** ready: the build
+   exits non-zero while any required slot is missing. `--dev` is
+   the explicit developer opt-out (exit 0, still not lab-ready).
+
+   Filled/private files are never packaged, even inside an included
+   folder: filled lab configs (`config/*.json` other than the
+   examples), `*.local.*`, token/secret/credential/password files,
+   key material, databases, captures and the filled slots copy are
+   excluded. `deployment/checksums.sha256` is also excluded: it is
+   generated over the whole source checkout and names files the
+   package does not carry, so `manifest.json` is the authoritative
+   checksum list in the extracted tree.
 4. Verify before transfer, and again after unpacking in the
    laboratory:
 
@@ -54,7 +65,14 @@ or media file that must come from an official source.
    can verify the repository part early. Repository checksum
    mismatches always fail. Without `--dev`, a missing or
    unconfigured required slot fails: do not use that package in
-   the laboratory.
+   the laboratory. In an unpacked package folder (recognised by
+   `--package`, or by `manifest.json`/`slots/` in the root -- not
+   by where the manifest copy is stored), present slots must exist
+   under the root and any unlisted extra file fails. Structural
+   manifest problems (unknown `format_version`, duplicate slot
+   ids, `complete`/`missing_configure` disagreeing with the slots,
+   wrong `size_bytes`, a present slot with no `package_path`)
+   always fail, including with `--dev`.
 5. Transfer through the approved process into private laboratory
    storage. Test installation with external connectivity
    disconnected before any exercise.

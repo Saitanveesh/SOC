@@ -394,10 +394,67 @@ def ablation_configurations() -> dict:
     }
 
 
+def _ablation_row_configuration(configuration_id: str) -> dict | None:
+    """Resolve an ablation-matrix row id to its configuration.
+
+    Row ids are deterministic -- ``<base>_without_<module>``
+    (leave-one-out) and ``conventional_siem_with_<module>``
+    (add-one-in) -- so they can be resolved without a registry.
+    Without this, a trial labelled with a row id alone could not
+    be paired or fairness-checked end to end: its components were
+    unknowable and every such comparison read as incomparable.
+    Returns ``None`` when the id is not a valid row id (unknown
+    base/module, a shared module, or a module the base does not
+    enable).
+    """
+    added_ids = [c["component_id"] for c in B_ONLY_COMPONENTS]
+    for module_id in added_ids:
+        suffix = f"_without_{module_id}"
+        if configuration_id.endswith(suffix):
+            base_id = configuration_id[:-len(suffix)]
+            if base_id not in COMPONENT_CONFIGURATION_IDS:
+                return None
+            base = get_component_configuration(base_id)
+            if not base["modules"][module_id]:
+                return None
+            modules = dict(base["modules"], **{module_id: False})
+            purpose = (
+                f"{base['label']} with "
+                f"{_COMPONENT_BY_ID[module_id]['label'].lower()} "
+                "switched off, to measure what that module itself "
+                "contributes.")
+            config = _component_configuration(
+                configuration_id, modules,
+                label=f"{configuration_id.replace('_', ' ')} "
+                      "(ablation)",
+                description=purpose, based_on=base_id, added=[])
+            config["purpose"] = purpose
+            return config
+        if configuration_id == f"conventional_siem_with_{module_id}":
+            baseline = get_component_configuration(
+                "conventional_siem")
+            modules = dict(baseline["modules"],
+                           **{module_id: True})
+            purpose = (
+                "Conventional SIEM with only "
+                f"{_COMPONENT_BY_ID[module_id]['label'].lower()} "
+                "switched on, to measure that module on its own.")
+            config = _component_configuration(
+                configuration_id, modules,
+                label=f"{configuration_id.replace('_', ' ')} "
+                      "(ablation)",
+                description=purpose,
+                based_on="conventional_siem", added=[])
+            config["purpose"] = purpose
+            return config
+    return None
+
+
 def get_configuration(configuration_id: str) -> dict:
-    """Definition for "A", "B", an ablation variant, or a
+    """Definition for "A", "B", an ablation variant, a
     component-level configuration id (see
-    :func:`component_configurations`)."""
+    :func:`component_configurations`), or an ablation-matrix row
+    id (see :func:`ablation_matrix`)."""
     configuration_id = _text(configuration_id, "configuration_id")
     if configuration_id in ("A", "B"):
         return configuration_definitions()["configurations"][
@@ -406,10 +463,15 @@ def get_configuration(configuration_id: str) -> dict:
         return ablation_configuration(configuration_id)
     if configuration_id in COMPONENT_CONFIGURATION_IDS:
         return get_component_configuration(configuration_id)
+    row = _ablation_row_configuration(configuration_id)
+    if row is not None:
+        return row
     raise ValueError(
         f"unknown configuration {configuration_id!r}; expected 'A', "
-        f"'B', one of {sorted(ABLATION_VARIANTS)}, or one of "
-        f"{list(COMPONENT_CONFIGURATION_IDS)}")
+        f"'B', one of {sorted(ABLATION_VARIANTS)}, one of "
+        f"{list(COMPONENT_CONFIGURATION_IDS)}, or an ablation "
+        "matrix row id ('<base>_without_<module>' / "
+        "'conventional_siem_with_<module>')")
 
 
 def _known_configuration_ids() -> list[str]:
@@ -587,8 +649,12 @@ def _trial_component_ids(trial: dict) -> list[str] | None:
     if ids:
         return ids
     configuration_id = _trial_configuration_id(trial)
-    if configuration_id in _known_configuration_ids():
-        return get_configuration(configuration_id)["component_ids"]
+    if configuration_id is not None:
+        try:
+            return get_configuration(
+                configuration_id)["component_ids"]
+        except ValueError:
+            return None
     return None
 
 
@@ -1013,8 +1079,69 @@ def check_fairness(trials: Any, *,
     # module difference that ran.
     config_problems: list[dict] = []
     for trial in rows:
+        labelled = _trial_configuration_id(trial)
         supplied = trial.get("configuration")
         supplied = supplied if isinstance(supplied, dict) else trial
+        # A supplied configuration object must be the configuration
+        # the trial is labelled as. Previously a trial labelled
+        # as an ablation variant could carry the complete
+        # framework's configuration and still read as comparable:
+        # the module difference claimed was not the one that ran.
+        supplied_id = supplied.get("config_id") \
+            or supplied.get("configuration_id")
+        if isinstance(supplied_id, str) and supplied_id.strip() \
+                and labelled is not None \
+                and supplied_id.strip() != labelled:
+            config_problems.append({
+                "trial_id": trial.get("trial_id"),
+                "configuration_id": labelled,
+                "reason": (
+                    f"supplied configuration is "
+                    f"{supplied_id.strip()!r} but the trial is "
+                    f"labelled {labelled!r}; label the trial with "
+                    "the configuration that ran"),
+            })
+        # Explicitly supplied components/modules must match the
+        # labelled definition exactly. Previously a trial labelled
+        # "B" (or complete_framework) carrying only the shared
+        # baseline components passed every check, so an A-vs-A run
+        # could be reported as an A-vs-B comparison.
+        explicit_ids = None
+        modules = supplied.get("modules")
+        if isinstance(modules, dict) and modules:
+            explicit_ids = [module_id for module_id, enabled
+                            in modules.items() if enabled is True]
+        else:
+            ids = _component_ids(supplied.get("components")
+                                 or supplied.get("component_ids"))
+            explicit_ids = ids or None
+        if explicit_ids is not None and labelled is not None:
+            try:
+                canonical_ids = get_configuration(
+                    labelled)["component_ids"]
+            except ValueError:
+                canonical_ids = None
+            if canonical_ids is not None \
+                    and set(explicit_ids) != set(canonical_ids):
+                missing = sorted(set(canonical_ids)
+                                 - set(explicit_ids))
+                extra = sorted(set(explicit_ids)
+                               - set(canonical_ids))
+                detail = []
+                if missing:
+                    detail.append("missing " + ", ".join(missing))
+                if extra:
+                    detail.append("extra " + ", ".join(extra))
+                config_problems.append({
+                    "trial_id": trial.get("trial_id"),
+                    "configuration_id": labelled,
+                    "reason": (
+                        f"supplied components do not match the "
+                        f"{labelled!r} definition ("
+                        + "; ".join(detail)
+                        + "); label the trial with the "
+                          "configuration that ran"),
+                })
         if not any(key in supplied for key in
                    ("modules", "config_hash", "config_version")):
             continue
@@ -1022,10 +1149,9 @@ def check_fairness(trials: Any, *,
         for error in validation["errors"]:
             config_problems.append({
                 "trial_id": trial.get("trial_id"),
-                "configuration_id": _trial_configuration_id(trial),
+                "configuration_id": labelled,
                 "reason": error,
             })
-        labelled = _trial_configuration_id(trial)
         if labelled in COMPONENT_CONFIGURATION_IDS \
                 and isinstance(supplied.get("modules"), dict):
             canonical = get_component_configuration(labelled)
@@ -1072,7 +1198,8 @@ def check_fairness(trials: Any, *,
               "reason": check["reason"]}
              for check in checks if not check["passed"]]
     incomparable_checks = {
-        "both_configurations_present", "single_data_kind",
+        "both_configurations_present", "unique_trial_ids",
+        "single_data_kind",
         "same_dataset_hash", "same_rules_hash",
         "same_infrastructure", "same_telemetry",
         "same_telemetry_hash", "component_config_valid",
@@ -1843,10 +1970,17 @@ def ablation_matrix(*, base_config_id: str = "complete_framework",
                 "Conventional SIEM with only "
                 f"{_COMPONENT_BY_ID[module_id]['label'].lower()} "
                 "switched on, to measure that module on its own."))
+    warnings = []
+    if not rows:
+        warnings.append(
+            f"no ablation rows for base {base_config_id!r} in "
+            f"mode {mode!r}: the base enables no added module to "
+            "switch off (shared modules are never ablated)")
     return {
         "config_version": COMPONENT_CONFIG_VERSION,
         "base_config_id": base_config_id,
         "mode": mode,
+        "warnings": warnings,
         "rows": rows,
         "row_count": len(rows),
         "changed_module_ids": [r["changed_module_id"] for r in rows],
@@ -1918,7 +2052,19 @@ def check_component_config_comparison(left_configuration: Any,
     sides = []
     for configuration in (left_configuration, right_configuration):
         if isinstance(configuration, str):
-            sides.append(get_component_configuration(configuration))
+            if configuration in COMPONENT_CONFIGURATION_IDS:
+                sides.append(
+                    get_component_configuration(configuration))
+            else:
+                row = _ablation_row_configuration(
+                    _text(configuration, "configuration_id"))
+                if row is None:
+                    raise ValueError(
+                        f"unknown component configuration "
+                        f"{configuration!r}; expected one of "
+                        f"{list(COMPONENT_CONFIGURATION_IDS)} or "
+                        "an ablation matrix row id")
+                sides.append(row)
         elif isinstance(configuration, dict):
             sides.append(configuration)
         else:

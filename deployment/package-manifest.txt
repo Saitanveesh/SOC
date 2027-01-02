@@ -15,6 +15,13 @@
 #   frontend: vanilla HTML/CSS/JavaScript, no build step, no npm
 #   tests   : standard library unittest (pytest optional, only if present)
 #
+# Supported offline install: PYTHONPATH=src (the deployment scripts
+# set this themselves). Do NOT pip install in the laboratory:
+# pyproject.toml's build-system requires setuptools>=61, which pip
+# would fetch from an index the isolated lab does not have. That
+# setuptools requirement is build-time only (building a distribution
+# on an online machine); runtime dependencies stay empty ([]).
+#
 # Laboratory tools are NOT platform dependencies and are never downloaded
 # by the install scripts. They arrive only through the offline package
 # slots (deployment/offline-package/package-slots.example.json), each from

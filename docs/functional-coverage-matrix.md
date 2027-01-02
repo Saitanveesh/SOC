@@ -144,3 +144,33 @@ State: Implemented (software), fixtures labelled development.
 Pending physical: laboratory collector records and overhead,
 frozen protocol approval, institutional approval and consent,
 pilot measurements, blinded analyst evaluation, final results.
+
+## Research integrity and deployment qualification (2027-01-02)
+
+Independent collector with failure isolation, recorded gaps and
+load-measured overhead (synthetic-labelled); evidence integrity
+and relevance verification (orphan/mismatched flagged); twin
+accuracy per level (asset/service/configuration/relationship)
+against an independent reference; time to correct, independently
+verified resolution; analyst consistency and legitimate service
+availability wired end to end; protocol freeze with a single
+declared primary outcome (post-freeze switching blocked/flagged)
+and pilot-based sample-size planning; fair-baseline and
+component-level gating; statistics independently verified
+against published values (`docs/statistics-verification.md`);
+export reproduction with a standalone analysis script;
+clean-room offline install, stdlib-only dependency verification,
+backup/restore drill including verified collector snapshots.
+Methodology records (collector, protocol, blinded evaluation,
+consent/approval, legitimate activity, negative results) are
+recordable through the product with faculty/admin RBAC and
+durable persistence; workspace status comes from real records.
+Release record: `docs/monday-release.md` (version 0.2.0).
+Independent QA: `docs/qa-integrity-report.md`.
+
+State: Implemented and qualified (software). Pending physical:
+laboratory collector records and overhead on lab hardware,
+frozen protocol and institutional approval, pilot/final
+measurements, twin accuracy against the real range, offline
+package carried into the lab with official-media slots filled,
+Gate 9 restore drill and acceptance T01-T28 in the lab.

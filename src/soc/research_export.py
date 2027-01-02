@@ -49,7 +49,10 @@ DEFAULT_LIMITATIONS = [
     "reported with effect sizes and assumptions, not as proof.",
     "Redaction removes credential/IP/hostname/student-identifier "
     "patterns; it is a safety net, not a substitute for reviewing "
-    "the bundle before sharing it.",
+    "the bundle before sharing it. A four-part numeric version "
+    "value (for example under software_versions) is "
+    "indistinguishable from an IPv4 address and is retained as a "
+    "version, so review version fields before sharing.",
 ]
 
 # -- redaction ------------------------------------------------------------------
@@ -79,11 +82,30 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
         r"auth[_-]?token|secret|client[_-]?secret|credential)s?"
         r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"),
      r"\1\2[REDACTED:credential]"),
+    ("credential", re.compile(
+        r"(?i)\b(auth|authorization|cookie|session(?:[_-]?id)?|jwt|"
+        r"passphrase|access[_-]?key|ssh[_-]?key|private[_-]?key)"
+        r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"),
+     r"\1\2[REDACTED:credential]"),
+    # Bare HTTP Basic credentials (base64 user:password).
+    ("credential", re.compile(
+        r"(?i)\b(basic)\s+(?=[A-Za-z0-9+/]*[\d+/])"
+        r"[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=])"),
+     r"\1 [REDACTED:credential]"),
     # "the secret is <value>" prose form.
     ("credential", re.compile(
         r"(?i)\b(password|passwd|secret|token|api[_-]?key|"
         r"access[_-]?token)(\s+is\s+)(\"[^\"]*\"|'[^']*'|\S+)"),
      r"\1\2[REDACTED:credential]"),
+    # "password <value>" prose form; common following words that
+    # are not values (policy, reset, ...) are left alone.
+    ("credential", re.compile(
+        r"(?i)\b(password|passwd|passphrase)\s+"
+        r"(?!(?:is|was|policy|reset|field|hash|hashes|manager|"
+        r"strength|length|expired|expiry|authentication|based|"
+        r"required|rotation|spraying|stuffing)\b)"
+        r"(\"[^\"]*\"|'[^']*'|\S+)"),
+     r"\1 [REDACTED:credential]"),
     # Credentials embedded in a URL: scheme://user:password@host
     ("credential", re.compile(
         r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)"),
@@ -106,6 +128,12 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
      r"\1\2\3[REDACTED:student_id]"),
     ("student_id", re.compile(r"(?i)\bSTU[-_ ]?\d{3,}\b"),
      "[REDACTED:student_id]"),
+    # "student-2027-0042" / "student id 20270042" forms.
+    ("student_id", re.compile(
+        r"(?i)\b(student|roll|enrol(?:l)?ment|registration)"
+        r"(?:[-_](?:id[-_])?|\s+id\s+)"
+        r"(\d[A-Za-z0-9/_-]*)"),
+     r"\1-[REDACTED:student_id]"),
     ("ip", re.compile(
         r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
         r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?\b"),
@@ -114,11 +142,12 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
     # (10:02:00) and ratios are not eaten as addresses.
     ("ip", re.compile(
         r"(?<![\w:])(?:[0-9a-fA-F]{1,4}:){1,7}:[0-9a-fA-F]{0,4}"
-        r"(?::[0-9a-fA-F]{1,4})*(?![\w:])|"
+        r"(?::[0-9a-fA-F]{1,4})*(?:%[A-Za-z0-9._-]+)?(?![\w:])|"
         r"(?<![\w:])::(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{1,4}"
-        r"(?![\w:])|"
+        r"(?:%[A-Za-z0-9._-]+)?(?![\w:])|"
         r"(?<![\w:])(?=[0-9a-fA-F:]*[a-fA-F])"
-        r"(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}(?![\w:])"),
+        r"(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}"
+        r"(?:%[A-Za-z0-9._-]+)?(?![\w:])"),
      "[REDACTED:ip]"),
     # Hostnames: internal suffixes, or a dotted name ending in a
     # known TLD. File extensions are deliberately not TLDs here, so
@@ -126,9 +155,18 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
     ("hostname", re.compile(
         r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
         r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*"
-        r"\.(?:local|lan|internal|intranet|corp|home|"
-        r"com|net|org|io|edu|gov|ac\.in|co\.in|in|info|biz|dev|"
-        r"cloud|online|site|tech)\b(?::\d{1,5})?"),
+        r"\.(?:local|lan|internal|intranet|corp|home|lab|test|"
+        r"example|invalid|onion|arpa|localdomain|"
+        r"ac\.in|co\.in|co\.uk|org\.uk|ac\.uk|gov\.uk|"
+        r"com\.au|net\.au|org\.au|co\.nz|com\.br|co\.jp|"
+        r"com\.cn|com\.tw|co\.kr|co\.za|com\.sg|com\.hk|"
+        r"com|net|org|io|edu|gov|in|info|biz|dev|app|ai|co|me|"
+        r"xyz|website|space|store|cloud|online|site|tech)"
+        r"\b(?::\d{1,5})?"),
+     "[REDACTED:hostname]"),
+    # Bare Windows machine names (DESKTOP-XXXX / LAPTOP-XXXX).
+    ("hostname", re.compile(
+        r"(?i)\b(?:DESKTOP|LAPTOP)-[A-Z0-9]{4,}\b"),
      "[REDACTED:hostname]"),
     # host=/server= values: require a digit, dot or hyphen so role
     # names ("host: victim") survive while machine names do not.
@@ -139,18 +177,23 @@ _PATTERNS: list[tuple[str, re.Pattern, str]] = [
 ]
 
 _SENSITIVE_KEY = re.compile(
-    r"(?i)(password|passwd|secret|token|api[_-]?key|credential|"
-    r"private[_-]?key|student|roll[_-]?no|enrol|email|hostname|"
-    r"ip[_-]?address|^ip$|username|user[_-]?name)")
+    r"(?i)(password|passwd|passphrase|secret|token|api[_-]?key|"
+    r"access[_-]?key|ssh[_-]?key|credential|private[_-]?key|"
+    r"cookie|session[_-]?id|jwt|bearer|student|roll[_-]?no|enrol|"
+    r"email|hostname|ip[_-]?address|^ip$|username|user[_-]?name|"
+    r"(?:^|[_-])auth(?:[_-]id)?$|"
+    r"(?:^|[_-])user(?:[_-]?(?:id|name|email))?$|"
+    r"(?:^|[_-])session$)")
 # Exact keys whose scalar values are identifiers by design and must
 # survive: framework versions look like IPs (1.2.3.4) but are not
 # addresses. Exact match only, never a subtree exemption, and a
 # sensitive key always wins (QA defect D1: "os_version" previously
 # exempted planted credentials from redaction).
-_EXEMPT_KEYS = frozenset({
-    "version", "data_kind", "metric", "unit", "status", "formula",
-    "boundary", "direction", "method",
-})
+# Only a literal "version" key (or a direct scalar inside a
+# *_versions mapping) earns the exemption: a metric, status,
+# formula or unit whose whole value is "10.24.8.15" is an address
+# planted in a label, not a version, and must be redacted.
+_EXEMPT_KEYS = frozenset({"version"})
 _VERSION_VALUE = re.compile(r"^\d+(\.\d+){1,3}([-.+][\w.]+)?$")
 
 
@@ -196,8 +239,10 @@ def redact_obj(value: Any, *, _key: str = "",
             # keys, keeping the original key object when unchanged.
             redacted_key, sub = redact_text(key_text)
             merge(sub)
-            out_key: Any = key if redacted_key == key_text \
-                else redacted_key
+            # Keys are normalised to strings (JSON object keys
+            # are strings); an int key kept as-is would crash
+            # sorted JSON encoding and vanish from CSV columns.
+            out_key: Any = redacted_key
             if out_key in out:
                 suffix = 2
                 while f"{out_key} ({suffix})" in out:
@@ -242,14 +287,48 @@ def redact_obj(value: Any, *, _key: str = "",
     return value, counts
 
 
+def _export_safe(value: Any) -> Any:
+    """Structural normalisation applied to every exported value,
+    redacted or not: dict keys become strings (collisions after
+    conversion are suffixed, never overwritten), tuples become
+    lists, non-finite floats become None (missing, never an
+    invalid-JSON ``NaN``/``Infinity`` token), lone surrogates are
+    replaced so the bundle is encodable UTF-8, and bytes are
+    decoded with replacement so redaction can see their text."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            text_key = str(key).encode(
+                "utf-8", "replace").decode("utf-8")
+            if text_key in out:
+                suffix = 2
+                while f"{text_key} ({suffix})" in out:
+                    suffix += 1
+                text_key = f"{text_key} ({suffix})"
+            out[text_key] = _export_safe(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_export_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value
+
+
 # -- CSV helpers ------------------------------------------------------------------
 
 
 def _csv_safe(value: Any) -> str:
     if value is None:
         return ""
+    if isinstance(value, float) and not math.isfinite(value):
+        return ""
     if isinstance(value, (dict, list, tuple)):
-        text = json.dumps(value, sort_keys=True, default=str)
+        text = json.dumps(_export_safe(value), sort_keys=True,
+                          default=str, allow_nan=False)
     elif isinstance(value, bool):
         text = "true" if value else "false"
     else:
@@ -261,15 +340,16 @@ def _csv_safe(value: Any) -> str:
 def records_to_csv(records: list[dict], *, data_kind: str) -> str:
     """Raw records as CSV with a leading data_kind column."""
     kind = require_data_kind(data_kind)
-    keys: list[str] = []
-    for row in records:
-        for key in row:
-            if key not in keys and key != "data_kind":
-                keys.append(str(key))
+    rows = [_export_safe(row) for row in records]
+    # Sorted columns: deterministic regardless of input key
+    # order, so verify_bundle can regenerate the CSV exactly
+    # from the JSON records (whose keys are sorted).
+    keys = sorted({key for row in rows for key in row
+                   if key != "data_kind"})
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["data_kind"] + keys)
-    for row in records:
+    writer.writerow(["data_kind"] + [_csv_safe(k) for k in keys])
+    for row in rows:
         writer.writerow([kind] + [_csv_safe(row.get(k)) for k in keys])
     return output.getvalue()
 
@@ -285,8 +365,9 @@ def metrics_to_csv(metrics: dict[str, dict], *, data_kind: str) -> str:
     for name in sorted(metrics):
         metric = metrics[name]
         writer.writerow([
-            kind, name, _csv_safe(metric.get("value")),
-            metric.get("unit", ""), metric.get("status", ""),
+            kind, _csv_safe(name), _csv_safe(metric.get("value")),
+            _csv_safe(metric.get("unit", "")),
+            _csv_safe(metric.get("status", "")),
             _csv_safe(metric.get("undefined_reason")),
             _csv_safe(metric.get("numerator")),
             _csv_safe(metric.get("denominator")),
@@ -302,12 +383,16 @@ def definitions_to_csv(definitions: dict[str, dict]) -> str:
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["metric", "formula", "boundary", "unit",
                      "direction", "required_records", "missing_policy"])
-    for name in sorted(definitions):
-        d = definitions[name]
-        writer.writerow([name, d.get("formula", ""), d.get("boundary", ""),
-                         d.get("unit", ""), d.get("direction", ""),
-                         d.get("required_records", ""),
-                         d.get("missing_policy", "")])
+    for name in sorted(definitions, key=str):
+        d = definitions[name] if isinstance(
+            definitions[name], dict) else {}
+        writer.writerow([_csv_safe(name),
+                         _csv_safe(d.get("formula", "")),
+                         _csv_safe(d.get("boundary", "")),
+                         _csv_safe(d.get("unit", "")),
+                         _csv_safe(d.get("direction", "")),
+                         _csv_safe(d.get("required_records", "")),
+                         _csv_safe(d.get("missing_policy", ""))])
     return output.getvalue()
 
 
@@ -605,8 +690,9 @@ def framework_versions(extra: dict | None = None) -> dict:
 
 
 def _json_text(payload: Any) -> str:
-    return json.dumps(payload, indent=2, sort_keys=True,
-                      default=str) + "\n"
+    return json.dumps(_export_safe(payload), indent=2,
+                      sort_keys=True, default=str,
+                      allow_nan=False) + "\n"
 
 
 def _manifest_digest(manifest: dict) -> str:
@@ -665,18 +751,33 @@ def export_bundle(*, data_kind: str,
             any(not isinstance(r, dict) for r in raw):
         raise ValueError("raw_measurements must be a list of objects")
     metrics = metrics or {}
-    if not isinstance(metrics, dict):
-        raise ValueError("metrics must be an object")
+    if not isinstance(metrics, dict) or any(
+            not isinstance(v, dict) for v in metrics.values()):
+        raise ValueError(
+            "metrics must be an object of measurement objects")
+    for _name, _value in (("comparison", comparison),
+                          ("statistics", statistics),
+                          ("comparative_series", comparative_series)):
+        if _value is not None and not isinstance(_value, dict):
+            raise ValueError(f"{_name} must be an object")
     definitions = definitions or METRIC_DEFINITIONS
     metadata = metadata or {}
     if not isinstance(metadata, dict):
         raise ValueError("metadata must be an object")
+    if limitations is not None and not isinstance(
+            limitations, (list, tuple)):
+        raise ValueError("limitations must be a list of strings")
     limitations = list(limitations) if limitations is not None \
         else list(DEFAULT_LIMITATIONS)
 
     redaction_counts: dict[str, int] = {}
 
     def clean(value: Any) -> Any:
+        # Structural normalisation (string keys, finite numbers,
+        # encodable text) applies even when redaction is off, so
+        # the bundle is always valid JSON/CSV; only the pattern
+        # redaction is optional.
+        value = _export_safe(value)
         if not redact:
             return value
         redacted, counts = redact_obj(value)
@@ -747,25 +848,30 @@ def export_bundle(*, data_kind: str,
         files["plots/comparative_line.svg"] = comparative_line_svg(
             series_clean, title="Comparative series", data_kind=kind)
 
-    if redact:
-        # Final sweep over generated text (plot labels, CSV cells,
-        # limitations) in case a label carried an identifier the
-        # object pass could not see in context. JSON files are
-        # skipped: they were redacted as objects, and a text sweep
-        # would eat IP-shaped framework versions in metadata.
-        for name in list(files):
-            if name.endswith(".json"):
-                continue
-            files[name], counts = redact_text(files[name])
-            for category, made in counts.items():
-                redaction_counts[category] = \
-                    redaction_counts.get(category, 0) + made
+    # No final text sweep over generated files: every value
+    # interpolated into CSV/SVG/text was already redacted as an
+    # object above, and a blind sweep corrupted legitimate
+    # content -- it ate the SVG xmlns host (www.w3.org) and
+    # IP-shaped version values in CSV cells, making CSV disagree
+    # with the JSON it is supposed to mirror.
 
     manifest = {
         "bundle_type": "research_export",
         "data_kind": kind,
         "record_count": len(raw_clean),
         "framework_versions": versions_payload,
+        "evidence_count": len(evidence_clean),
+        # Optional files are named in the manifest so deleting
+        # one together with its hash entry (and resealing) is
+        # still detected by verify_bundle.
+        "comparison_file": ("comparison.json"
+                            if comparison_clean is not None
+                            else None),
+        "statistics_file": ("statistics.json"
+                            if statistics_clean is not None
+                            else None),
+        "comparative_line_plot": (
+            "plots/comparative_line.svg" if series_clean else None),
         "redaction": {
             "applied": redact,
             "counts_by_category": redaction_counts,
@@ -802,7 +908,10 @@ def write_bundle(bundle: dict, directory: Any) -> list[str]:
             raise ValueError(f"refusing to write outside bundle dir: "
                              f"{name!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        # newline="" keeps the bytes identical to the hashed
+        # text on every platform (default translation would
+        # rewrite \n to \r\n on Windows and break every hash).
+        target.write_text(content, encoding="utf-8", newline="")
         written.append(name)
     return written
 
@@ -910,6 +1019,67 @@ def _usable_value(record: dict) -> float | None:
     return float(value)
 
 
+def _is_ambiguous_csv_label(value: Any) -> bool:
+    """A label starting with "'" + a formula-guard character
+    ("'-baseline") is indistinguishable in CSV from the guarded
+    form of "-baseline", so it cannot round-trip exactly."""
+    return isinstance(value, str) and len(value) > 1 \
+        and value[0] == "'" and value[1] in ("=", "+", "-", "@")
+
+
+def _validate_pair_conditions(baseline_condition: Any,
+                              treatment_condition: Any,
+                              confidence: Any) -> tuple[str, str, float]:
+    if isinstance(confidence, bool) \
+            or not isinstance(confidence, (int, float)) \
+            or not 0.0 < float(confidence) < 1.0:
+        raise ValueError("confidence must be a number in (0, 1)")
+    baseline = str(baseline_condition).strip()
+    treatment = str(treatment_condition).strip()
+    if not baseline or not treatment:
+        raise ValueError(
+            "baseline_condition and treatment_condition must be "
+            "non-empty")
+    if baseline == treatment:
+        raise ValueError(
+            "baseline_condition and treatment_condition must "
+            "differ; paired differences against itself are "
+            "meaningless")
+    for label in (baseline, treatment):
+        if _is_ambiguous_csv_label(label):
+            raise ValueError(
+                f"condition name {label!r} cannot round-trip "
+                "through CSV (leading apostrophe before a "
+                "formula-guard character); rename it")
+    return baseline, treatment, float(confidence)
+
+
+def _finite_summary(values: list[float], confidence: float) -> dict:
+    """describe() with overflow/non-finite results refused as a
+    clear ValueError instead of an OverflowError crash or an
+    invalid-JSON Infinity in the exported headline."""
+    try:
+        summary = describe(values, confidence=confidence)
+    except OverflowError:
+        raise ValueError(
+            "values are too large in magnitude to summarise "
+            "without overflow; rescale the metric (for example "
+            "to smaller units) before exporting") from None
+    for field in ("mean", "median", "sample_sd"):
+        value = summary.get(field)
+        if value is not None and not math.isfinite(value):
+            raise ValueError(
+                "headline statistic is not finite; rescale the "
+                "metric before exporting")
+    for field in ("low", "high"):
+        value = summary["mean_ci"].get(field)
+        if value is not None and not math.isfinite(value):
+            raise ValueError(
+                "headline confidence interval is not finite; "
+                "rescale the metric before exporting")
+    return summary
+
+
 def headline_statistics(records: list[dict], *,
                         baseline_condition: str = "baseline",
                         treatment_condition: str = "treatment",
@@ -923,8 +1093,37 @@ def headline_statistics(records: list[dict], *,
     metric, their mean/median/SD/CI and Cohen dz. This is exactly
     what the bundled analysis script recomputes from the dataset.
     """
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("confidence must be in (0, 1)")
+    baseline_condition, treatment_condition, confidence = \
+        _validate_pair_conditions(baseline_condition,
+                                  treatment_condition, confidence)
+    # Normalise exactly as the bundled script does when reading
+    # the exported dataset, so both paths group identically.
+    normalised: list[dict] = []
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise ValueError(f"records[{index}] must be an object")
+        metric = record.get("metric")
+        condition = record.get("condition")
+        if not isinstance(metric, str) or not metric.strip():
+            raise ValueError(
+                f"records[{index}] needs a non-empty 'metric'")
+        if not isinstance(condition, str) or not condition.strip():
+            raise ValueError(
+                f"records[{index}] needs a non-empty 'condition'")
+        pair_id = record.get("pair_id")
+        normalised.append({
+            **record,
+            "data_origin": require_data_origin(
+                record.get("data_origin")),
+            "metric": metric.strip(),
+            "condition": condition.strip(),
+            "status": str(record.get("status")
+                          or "unspecified").strip().lower()
+                      or "unspecified",
+            "pair_id": None if pair_id in (None, "")
+                       else str(pair_id),
+        })
+    records = normalised
     groups: dict[tuple, list[dict]] = {}
     for record in records:
         key = (record["data_origin"], record["metric"],
@@ -934,14 +1133,16 @@ def headline_statistics(records: list[dict], *,
     for (origin, metric, condition), rows in sorted(groups.items()):
         values = [v for v in (_usable_value(r) for r in rows)
                   if v is not None]
-        summary = describe(values, confidence=confidence)
+        summary = _finite_summary(values, confidence)
         group_rows.append({
             "data_origin": origin, "metric": metric,
             "condition": condition,
             "n": len(values),
             "excluded_count": len(rows) - len(values),
-            "failed_count": sum(1 for r in rows
-                                if r["status"] in FAILED_STATUSES),
+            "failed_count": sum(
+                1 for r in rows
+                if str(r.get("status") or "").strip().lower()
+                in FAILED_STATUSES),
             "mean": summary["mean"], "median": summary["median"],
             "sample_sd": summary["sample_sd"],
             "mean_ci": {"low": summary["mean_ci"]["low"],
@@ -961,7 +1162,7 @@ def headline_statistics(records: list[dict], *,
         seen_pairs: set[str] = set()
         missing_pair_id = 0
         for record in rows:
-            if record["pair_id"] is None:
+            if record.get("pair_id") is None:
                 missing_pair_id += 1
                 continue
             seen_pairs.add(record["pair_id"])
@@ -983,7 +1184,22 @@ def headline_statistics(records: list[dict], *,
             if (pair, baseline_condition) in by_pair
             and (pair, treatment_condition) in by_pair
         ]
-        summary = describe(differences, confidence=confidence)
+        if any(not math.isfinite(d) for d in differences):
+            raise ValueError(
+                "paired differences overflow; rescale the metric "
+                "before exporting")
+        summary = _finite_summary(differences, confidence)
+        try:
+            dz_value = cohen_dz(differences)["value"]
+        except OverflowError:
+            raise ValueError(
+                "paired differences are too large to summarise "
+                "without overflow; rescale the metric before "
+                "exporting") from None
+        if dz_value is not None and not math.isfinite(dz_value):
+            raise ValueError(
+                "Cohen dz is not finite; rescale the metric "
+                "before exporting")
         paired_rows.append({
             "data_origin": origin, "metric": metric,
             "baseline_condition": baseline_condition,
@@ -998,7 +1214,7 @@ def headline_statistics(records: list[dict], *,
                 "low": summary["mean_ci"]["low"],
                 "high": summary["mean_ci"]["high"],
                 "confidence": confidence},
-            "cohen_dz": cohen_dz(differences)["value"],
+            "cohen_dz": dz_value,
         })
     return {"confidence": confidence, "groups": group_rows,
             "paired": paired_rows}
@@ -1007,21 +1223,20 @@ def headline_statistics(records: list[dict], *,
 def _dataset_csv(records: list[dict], *, data_kind: str) -> str:
     core = ["data_origin", "record_id", "pair_id", "metric",
             "condition", "status", "value", "evidence_refs"]
-    extras: list[str] = []
-    for row in records:
-        for key in row:
-            if key not in core and key not in extras \
-                    and key != "data_kind":
-                extras.append(str(key))
+    records = [_export_safe(row) for row in records]
+    extras = sorted({key for row in records for key in row
+                     if key not in core and key != "data_kind"})
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
-    writer.writerow(["data_kind"] + core + extras)
+    writer.writerow(["data_kind"] + core
+                    + [_csv_safe(k) for k in extras])
     for row in records:
         cells = [data_kind]
         for key in core + extras:
             value = row.get(key)
             if key == "value" and isinstance(value, (int, float)) \
-                    and not isinstance(value, bool):
+                    and not isinstance(value, bool) \
+                    and math.isfinite(value):
                 # Plain number, so a negative value is not mangled
                 # by the spreadsheet formula guard.
                 cells.append(repr(float(value)))
@@ -1029,6 +1244,37 @@ def _dataset_csv(records: list[dict], *, data_kind: str) -> str:
                 cells.append(_csv_safe(value))
         writer.writerow(cells)
     return output.getvalue()
+
+
+def _scrub_evidence_content(value: Any, index: int) -> Any:
+    """Replace every ``content`` value, at any depth, with its
+    SHA-256 and byte count. A nested ``{"details": {"content":
+    ...}}`` must not smuggle raw evidence past the top-level
+    check."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if str(key) == "content" and item is not None:
+                raw = item if isinstance(item, bytes) \
+                    else str(item).encode("utf-8", "replace")
+                digest = hashlib.sha256(raw).hexdigest()
+                claimed = value.get("sha256")
+                if claimed and str(claimed) != digest:
+                    raise ValueError(
+                        f"evidence[{index}] sha256 does not match "
+                        "its content")
+                out["sha256"] = digest
+                out["bytes"] = len(raw)
+                out["content_exported"] = False
+            elif str(key) == "content":
+                continue
+            else:
+                out[key] = _scrub_evidence_content(item, index)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_scrub_evidence_content(item, index)
+                for item in value]
+    return value
 
 
 def _evidence_manifest(evidence: Any, clean) -> tuple[list[dict], dict]:
@@ -1045,18 +1291,7 @@ def _evidence_manifest(evidence: Any, clean) -> tuple[list[dict], dict]:
             raise ValueError(
                 f"evidence[{index}] must be a reference string or "
                 "an object")
-        content = entry.pop("content", None)
-        if content is not None:
-            raw = content if isinstance(content, bytes) \
-                else str(content).encode("utf-8")
-            digest = hashlib.sha256(raw).hexdigest()
-            if entry.get("sha256") and entry["sha256"] != digest:
-                raise ValueError(
-                    f"evidence[{index}] sha256 does not match its "
-                    "content")
-            entry["sha256"] = digest
-            entry["bytes"] = len(raw)
-            entry["content_exported"] = False
+        entry = _scrub_evidence_content(entry, index)
         digest = entry.get("sha256")
         if digest is not None and not re.fullmatch(
                 r"[0-9a-f]{64}", str(digest)):
@@ -1153,14 +1388,24 @@ def t_cdf(t, df):
 def t_ppf(p, df):
     if p == 0.5:
         return 0.0
-    lo, hi = (-1000.0, 0.0) if p < 0.5 else (0.0, 1000.0)
+    # Expand the bracket until it straddles p: heavy-tailed
+    # cases (df=1, p=0.9999 -> t=3183.1) lie far beyond any
+    # fixed bound, and returning the bound would silently cap
+    # the quantile (and the confidence interval with it).
+    lo, hi = (-1.0, 0.0) if p < 0.5 else (0.0, 1.0)
+    for _ in range(200):
+        if t_cdf(lo, df) <= p <= t_cdf(hi, df):
+            break
+        lo, hi = (2.0 * lo, hi) if p < 0.5 else (lo, 2.0 * hi)
+    else:
+        raise SystemExit("could not bracket the t quantile")
     for _ in range(200):
         mid = 0.5 * (lo + hi)
         if t_cdf(mid, df) < p:
             lo = mid
         else:
             hi = mid
-        if hi - lo < 1e-12:
+        if hi - lo < 1e-12 * max(1.0, abs(lo), abs(hi)):
             break
     return 0.5 * (lo + hi)
 
@@ -1183,15 +1428,33 @@ def summarise(values, confidence):
     if n == 0:
         return {"mean": None, "median": None, "sample_sd": None,
                 "ci_low": None, "ci_high": None}
-    mean = math.fsum(values) / n
+    try:
+        mean = math.fsum(values) / n
+    except OverflowError:
+        raise SystemExit(
+            "values are too large in magnitude to summarise "
+            "without overflow; rescale the metric before "
+            "exporting")
     median = percentile(values, 50)
     if n < 2:
         return {"mean": mean, "median": median, "sample_sd": None,
                 "ci_low": None, "ci_high": None}
-    sd = math.sqrt(math.fsum((v - mean) ** 2 for v in values) / (n - 1))
+    try:
+        sd = math.sqrt(
+            math.fsum((v - mean) ** 2 for v in values) / (n - 1))
+    except OverflowError:
+        raise SystemExit(
+            "values are too large in magnitude to summarise "
+            "without overflow; rescale the metric before "
+            "exporting")
     margin = t_ppf(0.5 + confidence / 2.0, n - 1) * (sd / math.sqrt(n))
-    return {"mean": mean, "median": median, "sample_sd": sd,
-            "ci_low": mean - margin, "ci_high": mean + margin}
+    result = {"mean": mean, "median": median, "sample_sd": sd,
+              "ci_low": mean - margin, "ci_high": mean + margin}
+    if not all(math.isfinite(v) for v in result.values()):
+        raise SystemExit(
+            "headline statistic is not finite; rescale the "
+            "metric before exporting")
+    return result
 
 
 def parse_value(raw):
@@ -1211,30 +1474,72 @@ def parse_value(raw):
     return value if math.isfinite(value) else None
 
 
+def unguard(text):
+    # CSV cells starting with =, +, - or @ carry a leading
+    # apostrophe (spreadsheet formula guard); the exporter
+    # refuses labels that genuinely start with apostrophe +
+    # guard character, so stripping one apostrophe here is
+    # exact, not a guess.
+    if len(text) > 1 and text[0] == "'" and text[1] in "=+-@":
+        return text[1:]
+    return text
+
+
 def load_records(path):
     if path.suffix.lower() == ".json":
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        rows = payload["records"] if isinstance(payload, dict) else payload
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit("cannot read dataset: %s" % exc)
+        rows = payload.get("records") if isinstance(payload, dict) \
+            else payload
+        if not isinstance(rows, list):
+            raise SystemExit(
+                "dataset JSON must be a list of records or an "
+                "object with a 'records' list")
     else:
-        with path.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle))
+        try:
+            with path.open(newline="", encoding="utf-8") as handle:
+                reader = csv.DictReader(handle, strict=True)
+                fieldnames = reader.fieldnames or []
+                rows = list(reader)
+        except (OSError, ValueError, csv.Error) as exc:
+            raise SystemExit("cannot read dataset: %s" % exc)
+        missing = [name for name in
+                   ("data_origin", "metric", "condition",
+                    "status", "pair_id", "value")
+                   if name not in fieldnames]
+        if missing:
+            raise SystemExit(
+                "dataset CSV is missing required column(s): %s"
+                % ", ".join(missing))
     records = []
     for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise SystemExit(
+                "record %d is not an object" % (index + 1))
         origin = str(row.get("data_origin") or "").strip().lower()
         if origin not in DATA_ORIGINS:
             raise SystemExit(
                 "record %d has no valid data_origin (%r); records "
                 "are never pooled across development/pilot/final"
                 % (index + 1, row.get("data_origin")))
-        status = str(row.get("status") or "unspecified").strip().lower()
+        status = unguard(
+            str(row.get("status") or "unspecified").strip().lower())
         pair_id = row.get("pair_id")
+        metric = unguard(str(row.get("metric") or "").strip())
+        condition = unguard(
+            str(row.get("condition") or "all").strip()) or "all"
+        if not metric:
+            raise SystemExit(
+                "record %d has no metric" % (index + 1))
         records.append({
             "data_origin": origin,
-            "metric": str(row.get("metric") or "").strip(),
-            "condition": str(row.get("condition") or "all").strip()
-                         or "all",
+            "metric": metric,
+            "condition": condition,
             "status": status or "unspecified",
-            "pair_id": None if pair_id in (None, "") else str(pair_id),
+            "pair_id": None if pair_id in (None, "")
+                       else unguard(str(pair_id)),
             "value": parse_value(row.get("value")),
         })
     return records
@@ -1260,8 +1565,10 @@ def headline(records, baseline, treatment, confidence):
             "data_origin": origin, "metric": metric,
             "condition": condition, "n": len(values),
             "excluded_count": len(rows) - len(values),
-            "failed_count": sum(1 for r in rows
-                                if r["status"] in FAILED_STATUSES),
+            "failed_count": sum(
+                1 for r in rows
+                if str(r.get("status") or "").strip().lower()
+                in FAILED_STATUSES),
             "mean": summary["mean"], "median": summary["median"],
             "sample_sd": summary["sample_sd"],
             "mean_ci": {"low": summary["ci_low"],
@@ -1279,7 +1586,7 @@ def headline(records, baseline, treatment, confidence):
         seen_pairs = set()
         missing_pair_id = 0
         for record in rows:
-            if record["pair_id"] is None:
+            if record.get("pair_id") is None:
                 missing_pair_id += 1
                 continue
             seen_pairs.add(record["pair_id"])
@@ -1300,6 +1607,10 @@ def headline(records, baseline, treatment, confidence):
             if (pair, baseline) in by_pair
             and (pair, treatment) in by_pair
         ]
+        if any(not math.isfinite(d) for d in differences):
+            raise SystemExit(
+                "paired differences overflow; rescale the "
+                "metric before exporting")
         summary = summarise(differences, confidence)
         dz = None
         if len(differences) >= 2 and summary["sample_sd"]:
@@ -1339,10 +1650,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0.0 < args.confidence < 1.0:
         parser.error("--confidence must be in (0, 1)")
+    baseline = args.baseline.strip()
+    treatment = args.treatment.strip()
+    if not baseline or not treatment or baseline == treatment:
+        parser.error(
+            "--baseline and --treatment must be non-empty and "
+            "different")
     records = load_records(Path(args.dataset))
-    result = headline(records, args.baseline, args.treatment,
+    result = headline(records, baseline, treatment,
                       args.confidence)
-    json.dump(result, sys.stdout, indent=2, sort_keys=True)
+    json.dump(result, sys.stdout, indent=2, sort_keys=True,
+              allow_nan=False)
     sys.stdout.write("\\n")
     return 0
 
@@ -1358,12 +1676,12 @@ def analysis_script_text(*, baseline_condition: str = "baseline",
     """The standalone analysis script as text. It embeds only the
     pairing condition names and confidence level, never record
     data, so it cannot leak what redaction removed."""
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("confidence must be in (0, 1)")
+    baseline, treatment, confidence = _validate_pair_conditions(
+        baseline_condition, treatment_condition, confidence)
     return (_ANALYSIS_SCRIPT
-            .replace("__BASELINE__", repr(str(baseline_condition)))
-            .replace("__TREATMENT__", repr(str(treatment_condition)))
-            .replace("__CONFIDENCE__", repr(float(confidence))))
+            .replace("__BASELINE__", repr(baseline))
+            .replace("__TREATMENT__", repr(treatment))
+            .replace("__CONFIDENCE__", repr(confidence)))
 
 
 def reproducible_export_bundle(
@@ -1392,8 +1710,11 @@ def reproducible_export_bundle(
     ``redact=False``, which the manifest flags as a warning.
     """
     kind = require_data_kind(data_kind)
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("confidence must be in (0, 1)")
+    _validate_pair_conditions(baseline_condition,
+                              treatment_condition, confidence)
+    if limitations is not None and not isinstance(
+            limitations, (list, tuple)):
+        raise ValueError("limitations must be a list of strings")
     for name, value in (("experiment", experiment),
                         ("config", config),
                         ("software_versions", software_versions),
@@ -1405,6 +1726,7 @@ def reproducible_export_bundle(
     redaction_counts: dict[str, int] = {}
 
     def clean(value: Any) -> tuple[Any, dict[str, int]]:
+        value = _export_safe(value)
         if not redact:
             return value, {}
         return redact_obj(value)
@@ -1421,13 +1743,26 @@ def reproducible_export_bundle(
     records_clean = clean_counted(records)
     for row in records_clean:
         row["data_origin"] = require_data_origin(row["data_origin"])
+        row["metric"] = str(row["metric"]).strip()
         row["condition"] = str(row["condition"]).strip() or "all"
         row["status"] = str(row["status"]).strip().lower() \
             or "unspecified"
         row["pair_id"] = None if row.get("pair_id") in (None, "") \
             else str(row["pair_id"])
-    baseline_clean = clean_counted(str(baseline_condition))
-    treatment_clean = clean_counted(str(treatment_condition))
+        row["record_id"] = str(row.get("record_id") or "")
+        # Checked after redaction: redaction itself can create
+        # the ambiguous form ("'-10.0.0.1" -> "'-[REDACTED:ip]").
+        for field in ("metric", "condition", "status", "pair_id",
+                      "record_id"):
+            if _is_ambiguous_csv_label(row.get(field)):
+                raise ValueError(
+                    f"record {field} {row[field]!r} cannot "
+                    "round-trip through CSV (leading apostrophe "
+                    "before a formula-guard character); rename it")
+    baseline_clean = str(
+        clean_counted(str(baseline_condition))).strip()
+    treatment_clean = str(
+        clean_counted(str(treatment_condition))).strip()
     headline = headline_statistics(
         records_clean, baseline_condition=baseline_clean,
         treatment_condition=treatment_clean, confidence=confidence)
@@ -1447,8 +1782,8 @@ def reproducible_export_bundle(
             provenance["software_versions"] or None)}
     )["framework_versions"]
     config_sha256 = hashlib.sha256(json.dumps(
-        provenance["config"], sort_keys=True,
-        default=str).encode("utf-8")).hexdigest()
+        provenance["config"], sort_keys=True, default=str,
+        allow_nan=False).encode("utf-8")).hexdigest()
     evidence_entries, evidence_counts = _evidence_manifest(evidence, clean)
     for category, made in evidence_counts.items():
         redaction_counts[category] = \
@@ -1525,7 +1860,11 @@ def reproducible_export_bundle(
         "only):\n"
         "     python3 analysis.py dataset.csv\n"
         "   or: python3 analysis.py dataset.json\n"
-        "   The output must match headline_statistics.json.\n"
+        "   The output must match headline_statistics.json "
+        "(floating-point values within a 1e-9 relative "
+        "tolerance; the script computes t critical values "
+        "independently, so last-digit differences at very "
+        "small n are expected, not a mismatch).\n"
         f"3. Records by data_origin (never pooled): "
         + ", ".join(f"{origin}={origin_counts[origin]}"
                     for origin in DATA_ORIGINS) + ".\n"
@@ -1540,18 +1879,9 @@ def reproducible_export_bundle(
         "in evidence_manifest.json; limitations are in "
         "limitations.txt.\n")
 
-    if redact:
-        # Final sweep over generated text, as in export_bundle.
-        # JSON was redacted as objects; analysis.py is generated
-        # from condition names and the confidence level only and
-        # must stay byte-identical runnable code.
-        for name in list(files):
-            if name.endswith(".json") or name == "analysis.py":
-                continue
-            files[name], counts = redact_text(files[name])
-            for category, made in counts.items():
-                redaction_counts[category] = \
-                    redaction_counts.get(category, 0) + made
+    # No final text sweep: every interpolated value was redacted
+    # as an object above, and a blind sweep made CSV disagree
+    # with JSON (IP-shaped version values) -- see export_bundle.
 
     manifest = {
         "bundle_type": "reproducible_research_export",
@@ -1570,6 +1900,13 @@ def reproducible_export_bundle(
         "evidence_count": len(evidence_entries),
         "undefined_metrics": undefined_metrics,
         "analysis_script": "analysis.py",
+        # Recorded so verify_bundle can regenerate analysis.py
+        # byte-for-byte and detect a resealed replacement.
+        "analysis_parameters": {
+            "baseline_condition": baseline_clean,
+            "treatment_condition": treatment_clean,
+            "confidence": float(confidence),
+        },
         "headline_statistics_file": "headline_statistics.json",
         "limitations_file": "limitations.txt",
         "manifest_note": "manifest.json is not listed in its own "
@@ -1590,6 +1927,60 @@ def reproducible_export_bundle(
     _seal_manifest(manifest, files)
     return {"data_kind": kind, "files": files, "manifest": manifest,
             "headline_statistics": headline}
+
+
+_MARKER = re.compile(r"\[REDACTED:[a-z_]+\]")
+_MARKER_PREFIX = re.compile(
+    r"(?i)([a-z][a-z0-9 _-]*\s*[:#=]\s*|bearer\s+|basic\s+|"
+    r"student-|roll-|enrol(?:l)?ment-|registration-|"
+    r"host:\s*|hostname:\s*|server:\s*|machine:\s*)")
+
+
+def _leaked_categories(text: str) -> list[str]:
+    """Redaction-pattern categories still present in ``text``,
+    ignoring the markers redaction itself left behind
+    ("password=[REDACTED:credential]" is proof of redaction, not
+    a leak; a secret glued before/after a marker still counts).
+    IP patterns are excluded: four-part version values are
+    indistinguishable from addresses."""
+    leaked = set()
+    for category, pattern, _replacement in _PATTERNS:
+        if category == "ip":
+            continue
+        for match in pattern.finditer(text):
+            matched = match.group(0)
+            marker = _MARKER.search(matched)
+            # A value pattern may swallow trailing JSON/CSV
+            # punctuation after the marker ('password='
+            # '[REDACTED:credential]",'); that is still proof
+            # of redaction, unlike a secret glued after it.
+            suffix = matched[marker.end():] if marker else ""
+            if marker and all(
+                    char in "\"'`,)]}" for char in suffix) and (
+                    marker.start() == 0
+                    or _MARKER_PREFIX.fullmatch(
+                        matched[:marker.start()])):
+                continue
+            leaked.add(category)
+            break
+    return sorted(leaked)
+
+
+def _strict_json_loads(text: str) -> Any:
+    """JSON with NaN/Infinity tokens and duplicate keys refused:
+    both are accepted by Python's default parser but rejected or
+    interpreted differently by independent tools."""
+    def reject_constant(name: str) -> Any:
+        raise ValueError(f"invalid JSON constant {name}")
+    def no_duplicates(pairs: list) -> dict:
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            out[key] = value
+        return out
+    return json.loads(text, parse_constant=reject_constant,
+                      object_pairs_hook=no_duplicates)
 
 
 def verify_bundle(bundle_or_directory: Any) -> dict:
@@ -1626,10 +2017,13 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
     if "manifest.json" not in contents:
         raise ValueError("bundle has no manifest.json")
     try:
-        manifest = json.loads(contents["manifest.json"].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest = _strict_json_loads(
+            contents["manifest.json"].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"manifest.json is not valid JSON: {exc}") \
             from None
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json is not a JSON object")
     listed = manifest.get("files")
     if not isinstance(listed, dict):
         raise ValueError("manifest.json has no file hash table")
@@ -1695,14 +2089,86 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
         if name not in contents:
             return None
         try:
-            payload = json.loads(contents[name].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = _strict_json_loads(
+                contents[name].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             manifest_errors.append(f"{name} is not valid JSON")
             return None
         if not isinstance(payload, dict):
             manifest_errors.append(f"{name} is not a JSON object")
             return None
         return payload
+
+    def text_of(name: str) -> str | None:
+        if name not in contents:
+            return None
+        try:
+            return contents[name].decode("utf-8")
+        except UnicodeDecodeError:
+            manifest_errors.append(f"{name} is not valid UTF-8")
+            return None
+
+    def check_exact(name: str, expected: str, why: str) -> None:
+        # Cross-file consistency: a file edited and resealed
+        # (hashes + manifest self-hash recomputed) still fails
+        # when it no longer matches the data it mirrors.
+        actual = text_of(name)
+        if actual is not None and actual != expected:
+            manifest_errors.append(
+                f"{name} does not match {why}; the bundle was "
+                "altered after export (hashes alone cannot "
+                "detect a resealed edit)")
+
+    # Redaction report consistency + re-scan. When redaction was
+    # applied, no credential/email/hostname/student-identifier
+    # pattern may remain in any text file (SVG excluded: its
+    # xmlns host is legitimate and plot labels were redacted as
+    # objects; IP patterns excluded because four-part version
+    # values are indistinguishable from addresses).
+    redaction = manifest.get("redaction")
+    if not isinstance(redaction, dict) \
+            or not isinstance(redaction.get("applied"), bool):
+        manifest_errors.append(
+            "manifest redaction report is missing or malformed")
+    else:
+        counts = redaction.get("counts_by_category") or {}
+        if isinstance(counts, dict) and redaction.get(
+                "total") != sum(
+                    v for v in counts.values()
+                    if isinstance(v, int)):
+            manifest_errors.append(
+                "manifest redaction total does not match its "
+                "counts_by_category")
+        if redaction["applied"] and redaction.get("warning"):
+            manifest_errors.append(
+                "manifest claims redaction was applied but also "
+                "carries a redaction warning")
+        if not redaction["applied"] \
+                and not redaction.get("warning"):
+            manifest_errors.append(
+                "manifest claims redaction was disabled but "
+                "carries no warning")
+        if redaction["applied"]:
+            for name in sorted(contents):
+                if name.endswith(".svg"):
+                    continue
+                text = text_of(name)
+                if text is None:
+                    continue
+                leaked = _leaked_categories(text)
+                if leaked:
+                    manifest_errors.append(
+                        f"{name} still contains "
+                        f"{', '.join(leaked)} pattern(s) although "
+                        "the manifest claims redaction was "
+                        "applied")
+    limitations_text = text_of("limitations.txt")
+    if limitations_text is not None and data_kind in (
+            "lab", "synthetic") and not limitations_text.startswith(
+            f"Limitations ({data_kind} data)\n"):
+        manifest_errors.append(
+            "limitations.txt does not start with its "
+            "data_kind header; limitations were altered")
 
     def check_data_kind(name: str, payload: dict | None) -> None:
         if payload is not None and \
@@ -1755,6 +2221,15 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                         "record data_kind "
                         f"{record.get('data_kind')!r} does not "
                         f"match bundle data_kind {data_kind!r}")
+                for field in ("metric", "condition", "status",
+                              "pair_id", "record_id"):
+                    if _is_ambiguous_csv_label(record.get(field)):
+                        manifest_errors.append(
+                            f"record {field} "
+                            f"{record[field]!r} cannot round-trip "
+                            "through CSV; analysis.py on "
+                            "dataset.csv would group it "
+                            "differently from dataset.json")
             check_manifest_field("records_by_data_origin",
                                  origin_counts)
             check_manifest_field("records_by_status", status_counts)
@@ -1780,15 +2255,23 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                 check_data_kind(
                     f"dataset_by_origin/{origin}.json",
                     origin_payload)
+                subset = [r for r in records
+                          if isinstance(r, dict)
+                          and r.get("data_origin") == origin]
                 if origin_payload is not None and (
                         origin_payload.get("data_origin") != origin
                         or origin_payload.get("record_count")
                         != count
-                        or len(origin_payload.get("records") or [])
-                        != count):
+                        or origin_payload.get("records") != subset):
                     manifest_errors.append(
                         f"dataset_by_origin/{origin}.json does "
-                        f"not hold the {count} {origin} records")
+                        f"not hold exactly the {count} {origin} "
+                        "records from dataset.json")
+                if data_kind in ("lab", "synthetic"):
+                    check_exact(
+                        f"dataset_by_origin/{origin}.csv",
+                        _dataset_csv(subset, data_kind=data_kind),
+                        f"the {origin} records in dataset.json")
             if "dataset.csv" in contents:
                 try:
                     rows = list(csv.DictReader(io.StringIO(
@@ -1807,14 +2290,62 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                         "dataset.csv data_kind values "
                         f"{sorted(k for k in csv_kinds if k)} do "
                         f"not match bundle data_kind {data_kind!r}")
+            if data_kind in ("lab", "synthetic") and all(
+                    isinstance(r, dict) for r in records):
+                check_exact(
+                    "dataset.csv",
+                    _dataset_csv(records, data_kind=data_kind),
+                    "the records in dataset.json")
             headline_payload = load_json("headline_statistics.json")
             check_data_kind("headline_statistics.json",
                             headline_payload)
+            params = manifest.get("analysis_parameters")
+            if isinstance(params, dict):
+                try:
+                    check_exact(
+                        "analysis.py",
+                        analysis_script_text(
+                            baseline_condition=params.get(
+                                "baseline_condition", "baseline"),
+                            treatment_condition=params.get(
+                                "treatment_condition",
+                                "treatment"),
+                            confidence=params.get(
+                                "confidence", 0.95)),
+                        "the analysis script for the manifest "
+                        "analysis_parameters")
+                except ValueError as exc:
+                    manifest_errors.append(
+                        f"manifest analysis_parameters are "
+                        f"invalid: {exc}")
+                    params = None
             if headline_payload is not None:
                 claimed = headline_payload.get(
                     "headline_statistics")
                 try:
                     paired = (claimed or {}).get("paired") or []
+                    if isinstance(params, dict):
+                        baseline_name = params.get(
+                            "baseline_condition", "baseline")
+                        treatment_name = params.get(
+                            "treatment_condition", "treatment")
+                        confidence_value = params.get(
+                            "confidence", 0.95)
+                        if (claimed or {}).get(
+                                "confidence") != confidence_value:
+                            manifest_errors.append(
+                                "headline confidence does not "
+                                "match manifest "
+                                "analysis_parameters")
+                    else:
+                        baseline_name = (
+                            paired[0]["baseline_condition"]
+                            if paired else "baseline")
+                        treatment_name = (
+                            paired[0]["treatment_condition"]
+                            if paired else "treatment")
+                        confidence_value = (claimed or {}).get(
+                            "confidence", 0.95)
                     normalised = [{
                         **record,
                         "condition": str(
@@ -1826,14 +2357,9 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                         if isinstance(record, dict)]
                     recomputed = headline_statistics(
                         normalised,
-                        baseline_condition=(
-                            paired[0]["baseline_condition"]
-                            if paired else "baseline"),
-                        treatment_condition=(
-                            paired[0]["treatment_condition"]
-                            if paired else "treatment"),
-                        confidence=(claimed or {}).get(
-                            "confidence", 0.95))
+                        baseline_condition=baseline_name,
+                        treatment_condition=treatment_name,
+                        confidence=confidence_value)
                     if recomputed != claimed:
                         manifest_errors.append(
                             "headline_statistics.json does not "
@@ -1842,6 +2368,27 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                     manifest_errors.append(
                         "headline statistics cannot be recomputed "
                         f"from dataset.json: {exc}")
+            reproduce_text = text_of("reproduce.txt")
+            if reproduce_text is not None:
+                origin_line = ", ".join(
+                    f"{origin}={origin_counts[origin]}"
+                    for origin in DATA_ORIGINS)
+                if "python3 analysis.py dataset.csv" \
+                        not in reproduce_text \
+                        or origin_line not in reproduce_text:
+                    manifest_errors.append(
+                        "reproduce.txt does not describe "
+                        "recomputing this bundle's dataset "
+                        "(record counts by data_origin or the "
+                        "analysis.py command are missing)")
+            if limitations_text is not None:
+                for line in _REPRODUCIBLE_LIMITATIONS:
+                    if line not in limitations_text:
+                        manifest_errors.append(
+                            "limitations.txt is missing a "
+                            "reproducible-export limitation; "
+                            "limitations were altered")
+                        break
         experiment = load_json("experiment.json")
         check_data_kind("experiment.json", experiment)
         if experiment is not None:
@@ -1871,6 +2418,35 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                 manifest_errors.append(
                     "evidence_manifest.json evidence_count does "
                     "not match its evidence list")
+            if isinstance(evidence, list):
+                def has_content(value: Any) -> bool:
+                    if isinstance(value, dict):
+                        return "content" in value or any(
+                            has_content(v) for v in value.values())
+                    if isinstance(value, list):
+                        return any(has_content(v) for v in value)
+                    return False
+                for entry in evidence:
+                    if not isinstance(entry, dict):
+                        manifest_errors.append(
+                            "evidence_manifest.json contains a "
+                            "non-object entry")
+                        continue
+                    if has_content(entry):
+                        manifest_errors.append(
+                            "evidence_manifest.json contains raw "
+                            "evidence content; only references "
+                            "and hashes may be exported")
+                    digest = entry.get("sha256")
+                    if digest is not None and not re.fullmatch(
+                            r"[0-9a-f]{64}", str(digest)):
+                        manifest_errors.append(
+                            "evidence_manifest.json entry sha256 "
+                            "is not 64 lowercase hex characters")
+                    if not entry.get("ref") and not entry.get("id"):
+                        manifest_errors.append(
+                            "evidence_manifest.json entry has no "
+                            "ref or id")
         definitions_payload = load_json("metric_definitions.json")
         check_data_kind("metric_definitions.json",
                         definitions_payload)
@@ -1878,7 +2454,35 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
             check_manifest_field(
                 "undefined_metrics",
                 definitions_payload.get("undefined_metrics"))
+            definitions = definitions_payload.get("definitions")
+            if isinstance(definitions, dict):
+                check_exact(
+                    "metric_definitions.csv",
+                    definitions_to_csv(definitions),
+                    "the definitions in metric_definitions.json")
+                if isinstance(records, list):
+                    undefined = sorted(
+                        {str(r.get("metric")) for r in records
+                         if isinstance(r, dict)}
+                        - set(definitions))
+                    if definitions_payload.get(
+                            "undefined_metrics") != undefined:
+                        manifest_errors.append(
+                            "metric_definitions.json "
+                            "undefined_metrics does not match "
+                            "the dataset metrics and definitions")
+            else:
+                manifest_errors.append(
+                    "metric_definitions.json definitions is not "
+                    "an object")
     elif bundle_type in (None, "research_export"):
+        # Optional files named in the manifest are required:
+        # deleting one with its hash entry and resealing fails.
+        for field in ("comparison_file", "statistics_file",
+                      "comparative_line_plot"):
+            named = manifest.get(field)
+            if isinstance(named, str) and named:
+                required.add(named)
         raw_payload = load_json("raw_measurements.json")
         check_data_kind("raw_measurements.json", raw_payload)
         if raw_payload is not None:
@@ -1892,14 +2496,95 @@ def verify_bundle(bundle_or_directory: Any) -> dict:
                 if "record_count" in manifest:
                     check_manifest_field("record_count",
                                          len(raw_records))
-        for name in ("measurements.json",
-                     "metric_definitions.json", "metadata.json"):
-            check_data_kind(name, load_json(name))
+                if data_kind in ("lab", "synthetic") and all(
+                        isinstance(r, dict) for r in raw_records):
+                    check_exact(
+                        "raw_measurements.csv",
+                        records_to_csv(raw_records,
+                                       data_kind=data_kind),
+                        "the records in raw_measurements.json")
+            else:
+                manifest_errors.append(
+                    "raw_measurements.json records is not a list")
+        measurements_payload = load_json("measurements.json")
+        check_data_kind("measurements.json", measurements_payload)
+        metrics = measurements_payload.get("metrics") \
+            if measurements_payload else None
+        if measurements_payload is not None:
+            if isinstance(metrics, dict) and all(
+                    isinstance(v, dict) for v in metrics.values()):
+                if data_kind in ("lab", "synthetic"):
+                    check_exact(
+                        "measurements.csv",
+                        metrics_to_csv(metrics,
+                                       data_kind=data_kind),
+                        "the metrics in measurements.json")
+                    check_exact(
+                        "plots/latency.svg",
+                        latency_plot_svg(metrics,
+                                         data_kind=data_kind),
+                        "the metrics in measurements.json")
+                    check_exact(
+                        "plots/accuracy.svg",
+                        accuracy_plot_svg(metrics,
+                                          data_kind=data_kind),
+                        "the metrics in measurements.json")
+                    check_exact(
+                        "plots/resources.svg",
+                        resource_plot_svg(metrics,
+                                          data_kind=data_kind),
+                        "the metrics in measurements.json")
+            else:
+                manifest_errors.append(
+                    "measurements.json metrics is not an object "
+                    "of measurement objects")
+        definitions_payload = load_json("metric_definitions.json")
+        check_data_kind("metric_definitions.json",
+                        definitions_payload)
+        if definitions_payload is not None:
+            definitions = definitions_payload.get("definitions")
+            if isinstance(definitions, dict):
+                check_exact(
+                    "metric_definitions.csv",
+                    definitions_to_csv(definitions),
+                    "the definitions in metric_definitions.json")
+            else:
+                manifest_errors.append(
+                    "metric_definitions.json definitions is not "
+                    "an object")
         metadata_payload = load_json("metadata.json")
+        check_data_kind("metadata.json", metadata_payload)
         if metadata_payload is not None:
             check_manifest_field(
                 "framework_versions",
                 metadata_payload.get("framework_versions"))
+            if "evidence_count" in manifest:
+                refs = metadata_payload.get("evidence_refs")
+                check_manifest_field(
+                    "evidence_count",
+                    len(refs) if isinstance(refs, list) else None)
+        if "comparison.json" in contents:
+            comparison_payload = load_json("comparison.json")
+            check_data_kind("comparison.json", comparison_payload)
+            comparison = comparison_payload.get("comparison") \
+                if comparison_payload else None
+            if isinstance(comparison, dict) and data_kind in (
+                    "lab", "synthetic"):
+                for metric in sorted(
+                        comparison.get("baseline_metrics") or []):
+                    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_",
+                                  str(metric))
+                    plot = f"plots/comparative_{safe}.svg"
+                    required.add(plot)
+                    check_exact(
+                        plot,
+                        comparative_bar_svg(
+                            comparison, metric=str(metric),
+                            data_kind=data_kind),
+                        "the comparison in comparison.json")
+        if "statistics.json" in contents:
+            check_data_kind("statistics.json",
+                            load_json("statistics.json"))
 
     missing_required = sorted(required - set(contents))
     unlisted_required = sorted(

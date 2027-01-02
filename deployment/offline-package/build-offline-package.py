@@ -13,11 +13,17 @@ Standard library only. Nothing is downloaded.
 
 Usage:
     python3 build-offline-package.py [--repo DIR] [--slots FILE]
-        [--manifest FILE] [--out PACKAGE.zip]
+        [--manifest FILE] [--out PACKAGE.zip] [--dev]
 
 Defaults: the repository two folders above this script, the slots
 file beside this script, and ``offline-package-manifest.json`` in
 the current folder.
+
+Exit code is non-zero while any required slot is still missing, so
+an incomplete package cannot pass a scripted build step by accident.
+``--dev`` is the explicit developer opt-out (mirroring the verify
+script): the manifest/zip are still written, but the package is not
+ready for the laboratory.
 """
 
 from __future__ import annotations
@@ -44,7 +50,50 @@ SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".iso", ".qcow2", ".vmdk", ".zip",
                  # Never package secrets or live data that happen to
                  # sit in an included folder.
-                 ".key", ".pem", ".db", ".sqlite", ".env"}
+                 ".key", ".pem", ".db", ".sqlite", ".env",
+                 ".pfx", ".p12", ".pcap", ".pcapng", ".evtx",
+                 ".tar", ".gz"}
+# Filled-in/private file names that must never be packaged, wherever
+# they sit in an included folder. Example/template files are exempt.
+_PRIVATE_NAME_PARTS = (
+    "token", "secret", "credential", "password", "filled-slots",
+    "private-key", "private_key",
+)
+_PRIVATE_NAMES = {
+    # Generated on the source tree over the whole checkout, so it
+    # names files (tests/, ...) the package does not carry; carrying
+    # it would make verify-install/doctor fail in the extracted
+    # tree. The offline manifest.json is authoritative there.
+    "checksums.sha256",
+    "offline-package-manifest.json", "manifest.json",
+    "package-slots.json",  # filled copy; only .example is packaged
+    "soc.env", ".env",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+}
+
+
+def _is_private(relative: Path) -> bool:
+    """True for filled/private/generated files, never packaged."""
+    name = relative.name.lower()
+    if ".example." in name or name.endswith(".example"):
+        return False
+    if name in _PRIVATE_NAMES or name.startswith(
+            (".env.", "id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    if ".local." in name or name.endswith(".local"):
+        return True
+    if any(part in name for part in _PRIVATE_NAME_PARTS):
+        return True
+    if ".db-" in name or name.endswith(("-wal", "-shm", "-journal")) \
+            and ".db" in name:
+        return True
+    if name.endswith(".log") and not name.endswith(".synthetic.log"):
+        return True
+    # A non-example JSON file in config/ is a filled lab config.
+    if relative.parts and relative.parts[0] == "config" \
+            and name.endswith(".json"):
+        return True
+    return False
 
 
 def digest(path: Path) -> str:
@@ -84,6 +133,8 @@ def iter_repo_files(repo: Path, exclude: set[Path] | None = None):
         if any(part in SKIP_DIRS for part in relative.parts):
             continue
         if path.suffix.lower() in SKIP_SUFFIXES:
+            continue
+        if _is_private(relative):
             continue
         if path.resolve() in exclude:
             continue
@@ -246,6 +297,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="where to write manifest.json")
     parser.add_argument("--out", default=None,
                         help="also write a package zip to this path")
+    parser.add_argument("--dev", action="store_true",
+                        help="exit 0 even while required CONFIGURE "
+                             "slots are missing (developer build; "
+                             "not ready for the laboratory)")
     args = parser.parse_args(argv)
 
     repo = Path(args.repo).resolve()
@@ -282,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
         print("Missing CONFIGURE slot(s), package NOT ready for the "
               "laboratory: "
               + ", ".join(manifest["missing_configure"]))
+        if not args.dev:
+            print("Build FAILED (incomplete package). Use --dev only "
+                  "for a developer build.", file=sys.stderr)
+            return 1
+        print("Development build (--dev): incomplete package.")
     else:
         print("All required slots present. Verify before transfer.")
     return 0

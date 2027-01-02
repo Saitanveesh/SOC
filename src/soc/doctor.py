@@ -100,7 +100,12 @@ def check_python() -> dict:
 
 
 def check_stdlib_only(root: Path) -> dict:
-    """AST-scan src/soc imports; only stdlib + soc itself is allowed."""
+    """AST-scan src/ and deployment/ imports; stdlib + soc only.
+
+    Deployment scripts run on the lab machine too, so a third-party
+    import there breaks the offline install just as surely as one
+    in the backend.
+    """
     source_dir = root / "src" / "soc"
     if not source_dir.is_dir():
         return _check(
@@ -110,7 +115,11 @@ def check_stdlib_only(root: Path) -> dict:
     stdlib = set(sys.stdlib_module_names) | {"__future__", "soc"}
     offenders: dict[str, list[str]] = {}
     unreadable: list[str] = []
-    for path in sorted(source_dir.rglob("*.py")):
+    scan_files = sorted((root / "src").rglob("*.py"))
+    deployment_dir = root / "deployment"
+    if deployment_dir.is_dir():
+        scan_files += sorted(deployment_dir.rglob("*.py"))
+    for path in scan_files:
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
         except (OSError, SyntaxError) as exc:
@@ -141,13 +150,13 @@ def check_stdlib_only(root: Path) -> dict:
         )
         return _check(
             "stdlib-only", FAIL,
-            "Backend imports non-standard-library modules, so the "
-            f"offline install would break: {detail}.",
+            "Backend/deployment code imports non-standard-library "
+            f"modules, so the offline install would break: {detail}.",
         )
     return _check(
         "stdlib-only", PASS,
-        "Backend imports only the Python standard library; "
-        "nothing to download.",
+        "Backend and deployment scripts import only the Python "
+        "standard library; nothing to download.",
     )
 
 
@@ -166,6 +175,7 @@ def check_dependency_manifest(root: Path) -> dict:
         data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         dependencies = data.get("project", {}).get("dependencies")
         requires_python = data.get("project", {}).get("requires-python")
+        build_requires = data.get("build-system", {}).get("requires")
     except Exception as exc:  # malformed TOML must not crash doctor
         return _check(
             "dependency-manifest", FAIL,
@@ -182,6 +192,17 @@ def check_dependency_manifest(root: Path) -> dict:
     detail = "pyproject.toml declares no runtime dependencies."
     if requires_python:
         detail += f" requires-python: {requires_python}."
+    # The supported offline install is PYTHONPATH=src (see the
+    # deployment scripts); pip install would need the build-system
+    # backend (setuptools) from an index, which the lab does not
+    # have. That is a build-time note, not a runtime dependency.
+    detail += (
+        " Install offline with PYTHONPATH=src; do not pip install "
+        "in the lab"
+        + (f" (build-system requires {', '.join(map(str, build_requires))}"
+           ", fetched only when building a distribution online)."
+           if build_requires else ".")
+    )
     manifest = root / "deployment" / "package-manifest.txt"
     if manifest.is_file():
         pins = [
@@ -202,18 +223,175 @@ def check_dependency_manifest(root: Path) -> dict:
     return _check("dependency-manifest", PASS, detail)
 
 
-def check_manifest_hashes(root: Path, manifest_path: Path | None) -> dict:
-    """Verify deployment/checksums.sha256 when present."""
+_PRIVATE_NAME_PARTS = (
+    "token", "secret", "credential", "password", "filled-slots",
+    "private-key", "private_key",
+)
+_PRIVATE_NAMES = {
+    "checksums.sha256", "offline-package-manifest.json",
+    "package-slots.json", "soc.env", ".env",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+}
+
+
+def _is_private_rel(relative: Path) -> bool:
+    """Filled/private files: never packaged, not "extra" tampering."""
+    name = relative.name.lower()
+    if ".example." in name or name.endswith(".example"):
+        return False
+    if name in _PRIVATE_NAMES or name.startswith(
+            (".env.", "id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    if ".local." in name or name.endswith(".local"):
+        return True
+    if any(part in name for part in _PRIVATE_NAME_PARTS):
+        return True
+    if relative.parts and relative.parts[0] == "config" \
+            and name.endswith(".json"):
+        return True
+    return False
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _extra_files(root: Path, allowed: set[str],
+                 exclude: Path | None = None) -> list[str]:
+    """Files under root the manifest does not list (tamper hiding)."""
+    extra = []
+    exclude_resolved = exclude.resolve() if exclude else None
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if any(part in {".git", "__pycache__", ".venv", "node_modules"}
+               for part in relative.parts):
+            continue
+        if path.is_symlink():
+            extra.append(f"{relative.as_posix()}: unlisted symlink")
+            continue
+        if not path.is_file() or path.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        if exclude_resolved is not None \
+                and path.resolve() == exclude_resolved:
+            continue
+        if _is_private_rel(relative):
+            continue
+        if relative.as_posix() not in allowed:
+            extra.append(f"{relative.as_posix()}: not in manifest")
+    return extra
+
+
+def _check_offline_manifest(root: Path, laboratory: bool) -> dict:
+    """Package tree: manifest.json is authoritative.
+
+    A deployment/checksums.sha256 generated over the source
+    checkout names files the package does not carry, so it is
+    ignored here rather than failing every extracted tree.
+    """
+    manifest = root / "manifest.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _check(
+            "file-checksums", FAIL,
+            f"Offline package manifest.json could not be read: {exc}")
+    if not isinstance(data, dict) or data.get("format_version") != 1:
+        return _check(
+            "file-checksums", FAIL,
+            "Offline package manifest.json has an unsupported "
+            "format_version; rebuild the package.")
+    failures: list[str] = []
+    allowed = {"manifest.json"}
+    checked = 0
+    root_resolved = root.resolve()
+    for entry in data.get("repo_files") or []:
+        if not isinstance(entry, dict):
+            failures.append("manifest repo_files entry is not an object")
+            continue
+        relative = str(entry.get("path", ""))
+        allowed.add(relative)
+        target = (root / relative).resolve()
+        if Path(relative).is_absolute() or ".." in Path(relative).parts \
+                or root_resolved not in target.parents:
+            failures.append(f"{relative}: path escapes the package")
+            continue
+        if not target.is_file():
+            failures.append(f"{relative}: missing")
+            continue
+        checked += 1
+        if entry.get("size_bytes") != target.stat().st_size:
+            failures.append(f"{relative}: size mismatch")
+        if _sha256_of(target) != str(entry.get("sha256", "")).lower():
+            failures.append(f"{relative}: checksum mismatch")
+    missing_slots = []
+    for slot in data.get("slots") or []:
+        if not isinstance(slot, dict):
+            failures.append("manifest slot entry is not an object")
+            continue
+        package_path = slot.get("package_path")
+        if slot.get("status") == "present" and isinstance(
+                package_path, str):
+            allowed.add(package_path)
+            target = (root / package_path).resolve()
+            if root_resolved not in target.parents \
+                    or not target.is_file():
+                failures.append(
+                    f"slot {slot.get('slot_id')}: file missing "
+                    f"({package_path})")
+            elif _sha256_of(target) != str(
+                    slot.get("sha256", "")).lower():
+                failures.append(
+                    f"slot {slot.get('slot_id')}: checksum mismatch")
+            else:
+                checked += 1
+        elif slot.get("required", True):
+            missing_slots.append(str(slot.get("slot_id", "?")))
+    failures.extend(_extra_files(root, allowed, exclude=manifest))
+    if failures:
+        return _check(
+            "file-checksums", FAIL,
+            f"{len(failures)} problem(s) against manifest.json: "
+            + "; ".join(failures[:8])
+            + ". Do not use this copy in the laboratory.")
+    if missing_slots:
+        return _check(
+            "file-checksums", FAIL if laboratory else WARN,
+            f"All {checked} packaged files match manifest.json, "
+            "but required offline slot(s) are still missing: "
+            + ", ".join(missing_slots) + ".")
+    return _check(
+        "file-checksums", PASS,
+        f"All {checked} packaged files match manifest.json.")
+
+
+def check_manifest_hashes(
+    root: Path, manifest_path: Path | None,
+    laboratory: bool = False,
+) -> dict:
+    """Verify package manifest.json, else deployment/checksums.sha256.
+
+    Unlisted extra files fail in both modes: that is exactly how a
+    tampered copy hides. Filled/private files (never packaged) are
+    not counted as extra.
+    """
+    if manifest_path is None and (root / "manifest.json").is_file():
+        return _check_offline_manifest(root, laboratory)
     manifest = manifest_path or (root / "deployment" / "checksums.sha256")
     if not manifest.is_file():
         return _check(
             "file-checksums", WARN,
-            "No checksum manifest (deployment/checksums.sha256). "
-            "Generate one on the source machine with "
-            "deployment/verify-packages.py before carrying the "
-            "repository into the lab.",
+            "No checksum manifest (manifest.json in a package tree, "
+            "or deployment/checksums.sha256 in a source checkout). "
+            "Build/verify the offline package, or generate "
+            "checksums on the source machine with "
+            "deployment/verify-packages.py, before laboratory use.",
         )
     failures: list[str] = []
+    listed: set[str] = set()
     checked = 0
     root_resolved = root.resolve()
     for number, line in enumerate(
@@ -228,6 +406,10 @@ def check_manifest_hashes(root: Path, manifest_path: Path | None) -> dict:
             failures.append(f"line {number} is not '<sha256>  <path>'")
             continue
         expected, relative = parts[0].lower(), parts[1].strip().lstrip("*")
+        if relative in listed:
+            failures.append(f"{relative}: duplicate manifest entry")
+            continue
+        listed.add(relative)
         target = (root / relative).resolve()
         if root_resolved not in target.parents and target != root_resolved:
             failures.append(f"{relative}: path escapes the repository")
@@ -235,13 +417,10 @@ def check_manifest_hashes(root: Path, manifest_path: Path | None) -> dict:
         if not target.is_file():
             failures.append(f"{relative}: missing")
             continue
-        digest = hashlib.sha256()
-        with target.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(65536), b""):
-                digest.update(chunk)
         checked += 1
-        if digest.hexdigest() != expected:
+        if _sha256_of(target) != expected:
             failures.append(f"{relative}: checksum mismatch")
+    failures.extend(_extra_files(root, listed, exclude=manifest))
     if failures:
         return _check(
             "file-checksums", FAIL,
@@ -827,7 +1006,8 @@ def run_doctor(
         check_stdlib_only(root_path),
         check_dependency_manifest(root_path),
         check_manifest_hashes(
-            root_path, Path(manifest_path) if manifest_path else None
+            root_path, Path(manifest_path) if manifest_path else None,
+            laboratory=laboratory,
         ),
         check_web_files(root_path),
     ]

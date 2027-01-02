@@ -28,6 +28,7 @@ states ``{"nodes": [...], "edges": [...]}``, or a bare entity list.
 from __future__ import annotations
 
 import copy
+import json
 from collections import deque
 from typing import Any
 
@@ -1322,4 +1323,260 @@ def state_accuracy(state: Any, reference_records: Any = None, *,
         "basis": "field-level comparison against caller-supplied "
                  "independently verified reference records; only "
                  "reference fields are scored",
+    }
+
+
+# ----------------------------------------------------------------------
+# Per-level accuracy against an independent reference
+# ----------------------------------------------------------------------
+
+TWIN_ACCURACY_LEVELS = ("asset", "service", "configuration",
+                        "relationship")
+_SERVICE_TYPES = ("service", "application")
+_STATE_KEYS = {"entities", "nodes", "state", "relationships",
+               "edges", "services"}
+
+
+def _canonical_value(value: Any) -> str:
+    """Stable hashable form of a configuration value.
+
+    ``1`` and ``1.0`` are the same claim; ``True`` and ``1`` are
+    not. Dict key order does not matter.
+    """
+    if isinstance(value, bool) or value is None \
+            or isinstance(value, str):
+        return json.dumps(value, sort_keys=True)
+    if isinstance(value, (int, float)):
+        return json.dumps(int(value) if float(value).is_integer()
+                          else float(value))
+    if isinstance(value, dict):
+        return json.dumps(
+            {str(k): json.loads(_canonical_value(v))
+             for k, v in value.items()}, sort_keys=True)
+    if isinstance(value, (list, tuple)):
+        return json.dumps([json.loads(_canonical_value(v))
+                           for v in value])
+    return json.dumps(str(value))
+
+
+def _level_items(value: Any, *, configuration_fields: Any = None
+                 ) -> tuple[dict[str, dict[tuple, list]], set[str] | None]:
+    """({level: {item_key: display}}, asserted_levels or None).
+
+    ``asserted`` says which levels the supplied record actually
+    makes claims about, so an unasserted level is unavailable
+    rather than scored against an invented empty reference:
+
+    - a state dict (entities/nodes/relationships/services keys)
+      asserts all four levels, including asserting a level empty;
+    - a bare entity list asserts asset/service/configuration;
+    - an ``{entity_id: {field: value}}`` mapping asserts only
+      asset/configuration;
+    - anything else (None, a roles-only dict, ...) asserts
+      nothing and returns ``None``.
+    """
+    empty = {level: {} for level in TWIN_ACCURACY_LEVELS}
+    if value is None:
+        return empty, None
+    if isinstance(value, dict) and value and all(
+            isinstance(v, dict) for v in value.values()) \
+            and not (_STATE_KEYS & set(value)):
+        value = _mapping_to_state(value, "observed")
+        asserted = {"asset", "configuration"}
+    elif isinstance(value, (list, tuple)):
+        asserted = {"asset", "service", "configuration"}
+    elif isinstance(value, dict) and (_STATE_KEYS & set(value)):
+        asserted = set(TWIN_ACCURACY_LEVELS)
+    else:
+        return empty, None
+
+    inner = value.get("state") if isinstance(value, dict) \
+        and isinstance(value.get("state"), dict) else value
+    if isinstance(inner, dict):
+        for key in ("entities", "nodes", "relationships", "edges",
+                    "services"):
+            if inner.get(key) is not None and not isinstance(
+                    inner[key], (list, tuple)):
+                raise ValueError(f"state {key} must be a list")
+    entities, relationships = _state_parts(value)
+    wanted = ({str(f) for f in configuration_fields}
+              if configuration_fields is not None else None)
+    items: dict[str, dict[tuple, list]] = {
+        level: {} for level in TWIN_ACCURACY_LEVELS}
+
+    def add_service(owner: Any, name: Any) -> None:
+        name_text = str(name or "").strip()
+        if not name_text:
+            return
+        owner_text = str(owner or "").strip()
+        key = (owner_text, name_text.lower())
+        items["service"].setdefault(key, [owner_text, name_text])
+
+    for entity in entities:
+        eid = _entity_id(entity)
+        if not eid or entity.get("deleted"):
+            continue
+        attrs = entity.get("attributes") or {}
+        entity_type = str(entity.get("type") or "").strip().lower()
+        if entity_type in _SERVICE_TYPES:
+            owner = (attrs.get("asset_id") or attrs.get("host")
+                     or attrs.get("owner_id")
+                     or entity.get("asset_id") or entity.get("host"))
+            add_service(owner, attrs.get("name") or entity.get("name")
+                        or eid)
+        else:
+            items["asset"].setdefault((eid,), [eid])
+            for field, field_value in attrs.items():
+                if field == "services" or (
+                        wanted is not None and field not in wanted):
+                    continue
+                key = (eid, str(field), _canonical_value(field_value))
+                items["configuration"].setdefault(
+                    key, [eid, str(field),
+                          copy.deepcopy(field_value)])
+        for raw_services in (entity.get("services"),
+                             attrs.get("services")):
+            if isinstance(raw_services, (list, tuple)):
+                for service in raw_services:
+                    if isinstance(service, dict):
+                        add_service(
+                            service.get("asset_id")
+                            or service.get("host") or eid,
+                            service.get("name"))
+                    else:
+                        add_service(eid, service)
+    if isinstance(inner, dict):
+        for service in inner.get("services") or []:
+            if not isinstance(service, dict) or service.get("deleted"):
+                continue
+            owners = service.get("node_ids")
+            if isinstance(owners, (list, tuple)) and owners:
+                for owner in owners:
+                    add_service(owner, service.get("name"))
+            else:
+                add_service(service.get("asset_id")
+                            or service.get("host"),
+                            service.get("name"))
+    for rel in relationships:
+        if rel.get("deleted") or not rel["source_id"] \
+                or not rel["target_id"]:
+            continue
+        key = (rel["source_id"], rel["type"], rel["target_id"])
+        items["relationship"].setdefault(key, list(key))
+    return items, asserted
+
+
+def twin_accuracy_by_level(state: Any, reference_records: Any = None,
+                           *, configuration_fields: Any = None
+                           ) -> dict:
+    """Precision/recall per level vs an independent reference.
+
+    Four levels are scored separately -- never folded into one
+    number that could hide a broken level:
+
+    - ``asset``: non-service entity ids present;
+    - ``service``: (owning asset, service name) pairs, from
+      service entities, a top-level ``services`` list, or
+      per-entity ``services`` (existence only; a service's status
+      is a configuration claim);
+    - ``configuration``: (entity, field, value) attribute claims,
+      optionally restricted with ``configuration_fields``; extra
+      twin claims count against precision, unlike
+      :func:`state_accuracy`, which scores reference fields only;
+    - ``relationship``: (source, type, target) triples.
+
+    Items are sets: a duplicated claim is one claim. Deleted
+    records claim nothing on either side. A level the reference
+    does not assert (see :func:`_level_items`), or where both
+    sides are empty, is ``unavailable`` with precision/recall/F1
+    ``None`` -- never 0 and never 1. Where exactly one side is
+    empty, the defined rate is a measured 0 and the undefined
+    rate stays ``None`` with its reason. Independence of the
+    reference is the caller's responsibility and is not checked.
+    """
+    predicted, twin_asserted = _level_items(
+        state, configuration_fields=configuration_fields)
+    reference, reference_asserted = _level_items(
+        reference_records, configuration_fields=configuration_fields)
+    levels: dict[str, dict] = {}
+    for level in TWIN_ACCURACY_LEVELS:
+        twin_items, ref_items = predicted[level], reference[level]
+        matched = sorted(set(twin_items) & set(ref_items), key=str)
+        extra = sorted(set(twin_items) - set(ref_items), key=str)
+        missing = sorted(set(ref_items) - set(twin_items), key=str)
+        entry: dict[str, Any] = {
+            "level": level,
+            "true_positives": len(matched),
+            "false_positives": len(extra),
+            "false_negatives": len(missing),
+            "twin_count": len(twin_items),
+            "reference_count": len(ref_items),
+            "matched": [twin_items[key] for key in matched],
+            "extra_in_twin": [twin_items[key] for key in extra],
+            "missing_from_twin": [ref_items[key] for key in missing],
+            "precision": None, "recall": None, "f1": None,
+            "precision_undefined_reason": None,
+            "recall_undefined_reason": None,
+        }
+        if reference_asserted is None:
+            reason = ("no independently verified reference state "
+                      "supplied; accuracy is unavailable, not 0 or 1")
+        elif level not in reference_asserted:
+            reason = (f"the supplied reference does not assert the "
+                      f"{level} level, so it is unavailable rather "
+                      "than scored against an invented empty "
+                      "reference")
+        elif twin_asserted is None:
+            reason = ("the twin state supplied is not an entity "
+                      "state, so its claims cannot be scored")
+        elif not twin_items and not ref_items:
+            reason = (f"neither twin nor reference claims any "
+                      f"{level} item; with no evidence the level "
+                      "is unavailable, not perfect")
+        else:
+            reason = None
+        if reason is not None:
+            entry.update(available=False, status="unavailable",
+                         undefined_reason=reason,
+                         precision_undefined_reason=reason,
+                         recall_undefined_reason=reason)
+            levels[level] = entry
+            continue
+        if twin_items:
+            entry["precision"] = round(
+                len(matched) / len(twin_items), 6)
+        else:
+            entry["precision_undefined_reason"] = (
+                "the twin claims no item at this level, so "
+                "precision is undefined (recall is a measured 0)")
+        if ref_items:
+            entry["recall"] = round(len(matched) / len(ref_items), 6)
+        else:
+            entry["recall_undefined_reason"] = (
+                "the reference asserts no item at this level, so "
+                "recall is undefined (precision is a measured 0)")
+        precision, recall = entry["precision"], entry["recall"]
+        if precision is not None and recall is not None:
+            entry["f1"] = round(
+                2 * len(matched)
+                / (2 * len(matched) + len(extra) + len(missing)), 6)
+        entry.update(available=True, status="available",
+                     undefined_reason=None)
+        levels[level] = entry
+    available_levels = [level for level in TWIN_ACCURACY_LEVELS
+                        if levels[level]["available"]]
+    return {
+        "available": bool(available_levels),
+        "status": "available" if available_levels else "unavailable",
+        "levels": levels,
+        "available_levels": available_levels,
+        "unavailable_levels": [level for level in TWIN_ACCURACY_LEVELS
+                               if level not in available_levels],
+        "provenance_display": "observed" if available_levels
+                              else "unavailable",
+        "basis": "per-level precision/recall of twin claims "
+                 "against caller-supplied independently verified "
+                 "reference records; levels are reported "
+                 "separately and unavailable levels are explicit, "
+                 "never zero or perfect",
     }

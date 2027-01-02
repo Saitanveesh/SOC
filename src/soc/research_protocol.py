@@ -38,6 +38,16 @@ opposed to the experiment records themselves
   is re-approved. Development, pilot and final data are kept
   separate: final statistics refuse pilot/development input unless
   the analysis is explicitly labelled a sensitivity analysis.
+* **Outcomes and sample size.** Exactly one primary outcome is
+  declared before freezing, with any secondary outcomes labelled
+  as secondary; a pilot-based sample-size plan (estimate,
+  alpha/power/design and its assumptions) is recorded the same
+  way. Declaring or changing either after the freeze is blocked
+  as a direct edit and, via ``amend()``, flagged as an integrity
+  deviation (outcome switching) that re-approval must explicitly
+  acknowledge. Reporting a secondary or unregistered outcome as
+  the primary outcome is flagged by
+  :meth:`ResearchProtocol.check_reported_outcome`.
 * **Task order.** Randomized and counterbalanced task orders are
   generated from a recorded seed, so the order an analyst saw can
   be reproduced exactly.
@@ -86,6 +96,16 @@ VERSION_KINDS = (
 TASK_ORDER_METHODS = ("randomized", "counterbalanced")
 
 PROTOCOL_STATUSES = ("draft", "frozen", "pending_reapproval", "approved")
+
+OUTCOME_ROLES = ("primary", "secondary")
+
+OUTCOME_DIRECTIONS = ("higher_is_better", "lower_is_better", "two_sided")
+
+# Content keys whose post-freeze change is an integrity deviation,
+# not an ordinary amendment.
+_INTEGRITY_CONTENT_KEYS = (
+    "primary_outcome", "secondary_outcomes", "sample_size_plan",
+)
 
 _EXCLUSION_SCOPES = ("statistics", "export", "both")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -235,6 +255,182 @@ def _task_list(tasks: Any) -> list[str]:
     if len(set(cleaned)) != len(cleaned):
         raise ValueError("tasks lists a task twice")
     return cleaned
+
+
+# -- outcome declaration and sample-size plan ----------------------------------
+#
+# The declaration lives in the protocol content, so the freeze hash
+# pins it exactly like every other protocol field. These helpers
+# normalise and validate it; a malformed declaration is refused
+# wherever it appears (constructor content, declare_outcomes, or a
+# post-freeze amendment) rather than being pinned by a freeze.
+
+
+def _outcome_spec(value: Any, role: str) -> dict:
+    if isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"{role} outcome must be a single outcome object, not "
+            f"a list: exactly one primary outcome may be declared"
+            if role == "primary" else
+            "each secondary outcome must be a single outcome object")
+    if not isinstance(value, dict):
+        raise ValueError(f"{role} outcome must be an object with "
+                         "outcome_id, label and measure")
+    direction = value.get("direction")
+    if direction is not None and direction not in OUTCOME_DIRECTIONS:
+        raise ValueError(
+            "outcome direction must be one of "
+            + ", ".join(OUTCOME_DIRECTIONS))
+    spec = {
+        "outcome_id": _identifier(value.get("outcome_id"),
+                                  "outcome_id"),
+        "label": _text(value.get("label"), "outcome label",
+                       limit=500),
+        "measure": _text(value.get("measure"), "outcome measure",
+                         limit=500),
+        "unit": _text(value.get("unit"), "outcome unit",
+                      required=False, limit=200),
+        "direction": direction,
+        "role": role,
+    }
+    return spec
+
+
+def _validate_outcome_declaration(content: dict) -> dict | None:
+    """Normalised {primary, secondary} from content, or None.
+
+    Raises ``ValueError`` on a malformed declaration: more than
+    one primary outcome, secondary outcomes without a primary,
+    duplicate outcome ids, or a primary also listed as secondary.
+    """
+    primary_raw = content.get("primary_outcome")
+    secondary_raw = content.get("secondary_outcomes")
+    if primary_raw is None and not secondary_raw:
+        return None
+    if primary_raw is None:
+        raise ValueError(
+            "secondary outcomes are declared without a primary "
+            "outcome; declare exactly one primary outcome first")
+    primary = _outcome_spec(primary_raw, "primary")
+    if secondary_raw is None:
+        secondary_raw = []
+    if not isinstance(secondary_raw, (list, tuple)):
+        raise ValueError("secondary_outcomes must be a list of "
+                         "outcome objects")
+    secondary = [_outcome_spec(item, "secondary")
+                 for item in secondary_raw]
+    ids = [primary["outcome_id"]] + [o["outcome_id"]
+                                     for o in secondary]
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            "outcome ids must be unique across the primary and "
+            "secondary outcomes (an outcome cannot be both)")
+    return {"primary": primary, "secondary": secondary}
+
+
+def _validate_sample_size_plan(plan: Any) -> dict:
+    """Normalised pilot-based sample-size plan, or ValueError.
+
+    Accepts the shape returned by
+    ``statistics_engine.sample_size_estimate`` and
+    ``methodology_metrics.estimate_sample_size`` (``value`` /
+    ``required_n`` plus alpha, power, design, pilot basis and
+    assumptions). The assumptions are mandatory: a bare number
+    with no recorded basis is not a plan.
+    """
+    if not isinstance(plan, dict):
+        raise ValueError("sample_size_plan must be an object")
+    required = plan.get("required_n", plan.get("value"))
+    if isinstance(required, bool) or not isinstance(required, int) \
+            or required < 1:
+        raise ValueError(
+            "sample_size_plan needs a positive whole-number "
+            "required_n (the pilot-based estimate)")
+    design = plan.get("design")
+    if design not in ("paired", "two_sample"):
+        raise ValueError(
+            "sample_size_plan design must be 'paired' or "
+            "'two_sample'")
+    normalised: dict[str, Any] = {
+        "required_n": required,
+        "unit": _text(plan.get("unit"), "sample_size_plan unit",
+                      required=False, limit=100)
+        or ("pairs" if design == "paired"
+            else "observations per group"),
+        "design": design,
+    }
+    for field in ("alpha", "power"):
+        value = plan.get(field)
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) \
+                or not 0.0 < value < 1.0:
+            raise ValueError(
+                f"sample_size_plan {field} must be a number "
+                "in (0, 1)")
+        normalised[field] = float(value)
+    two_sided = plan.get("two_sided", True)
+    if not isinstance(two_sided, bool):
+        raise ValueError("sample_size_plan two_sided must be "
+                         "true or false")
+    normalised["two_sided"] = two_sided
+    # Pilot basis: at least one recorded source for the variance
+    # (or a standardized effect, which already folds it in).
+    pilot_n = plan.get("pilot_n")
+    if pilot_n is not None and (isinstance(pilot_n, bool)
+                                or not isinstance(pilot_n, int)
+                                or pilot_n < 0):
+        raise ValueError("sample_size_plan pilot_n must be a "
+                         "whole number")
+    basis = {}
+    for field in ("pilot_sd", "pilot_variance", "effect_size",
+                  "standardized_effect", "unrounded_n"):
+        value = plan.get(field)
+        if value is not None:
+            if isinstance(value, bool) \
+                    or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                raise ValueError(
+                    f"sample_size_plan {field} must be a finite "
+                    "number")
+            basis[field] = float(value)
+    has_pilot = (
+        (pilot_n is not None and pilot_n >= 2)
+        or basis.get("pilot_sd", 0) > 0
+        or basis.get("pilot_variance", 0) > 0
+        or basis.get("standardized_effect") not in (None, 0))
+    if not has_pilot:
+        raise ValueError(
+            "sample_size_plan must record its pilot basis "
+            "(pilot_n >= 2, pilot_sd, pilot_variance, or a "
+            "standardized_effect); an estimate with no pilot "
+            "basis is not recorded as a plan")
+    if basis.get("effect_size") in (None, 0) \
+            and basis.get("standardized_effect") in (None, 0):
+        raise ValueError(
+            "sample_size_plan must record the target effect "
+            "(effect_size or standardized_effect)")
+    normalised["pilot_n"] = pilot_n
+    normalised.update(basis)
+    assumptions = plan.get("assumptions")
+    if not isinstance(assumptions, (list, tuple)) or not assumptions:
+        raise ValueError(
+            "sample_size_plan must record its assumptions as a "
+            "non-empty list")
+    normalised["assumptions"] = [
+        _text(item, "sample_size_plan assumption")
+        for item in assumptions]
+    warnings = plan.get("warnings") or []
+    if not isinstance(warnings, (list, tuple)):
+        raise ValueError("sample_size_plan warnings must be a list")
+    normalised["warnings"] = [
+        _text(item, "sample_size_plan warning") for item in warnings]
+    normalised["estimate"] = True
+    normalised["estimate_label"] = _text(
+        plan.get("estimate_label"), "estimate_label",
+        required=False, limit=300) or (
+        "Estimate only (normal approximation from pilot variance)")
+    return normalised
 
 
 # -- task order generation ----------------------------------------------------
@@ -492,6 +688,17 @@ class ResearchProtocol:
         if not isinstance(content, dict):
             raise ValueError("content must be an object")
         self._content = _json_clean(content, "content")
+        declaration = _validate_outcome_declaration(self._content)
+        if declaration is not None:
+            self._content["primary_outcome"] = declaration["primary"]
+            self._content["secondary_outcomes"] = \
+                declaration["secondary"]
+        if self._content.get("sample_size_plan") is not None:
+            self._content["sample_size_plan"] = \
+                _validate_sample_size_plan(
+                    self._content["sample_size_plan"])
+        self._deviation_flags: list[dict] = []
+        self._declaration_history: list[dict] = []
         self._version = 1
         self._status = "draft"
         self._created_by = _text(created_by, "created_by", limit=200)
@@ -566,6 +773,11 @@ class ResearchProtocol:
             "content_hash": self.content_hash(),
             "created_by": self._created_by,
             "created_at": self._created_at,
+            "outcome_declaration": self.outcome_declaration(),
+            "sample_size_plan": self.sample_size_plan(),
+            "deviation_flags": self.deviation_flags(),
+            "declaration_history": copy.deepcopy(
+                getattr(self, "_declaration_history", [])),
             "freeze_record": copy.deepcopy(self._freeze_record),
             "freeze_history": copy.deepcopy(self._freeze_history),
             "approvals": copy.deepcopy(self._approvals),
@@ -585,8 +797,21 @@ class ResearchProtocol:
 
     # -- freeze / amend / re-approve -----------------------------------------
 
-    def freeze(self, *, approver: Any, at: Any = None) -> dict:
-        """Freeze the current version: hash + timestamp + approver."""
+    def freeze(self, *, approver: Any, at: Any = None,
+               require_primary_outcome: bool = False,
+               require_sample_size_plan: bool = False) -> dict:
+        """Freeze the current version: hash + timestamp + approver.
+
+        The outcome declaration and sample-size plan in the
+        content at freeze time are pinned in the freeze record.
+        Freezing without a declared primary outcome or without a
+        recorded sample-size plan is flagged in the record
+        (``declaration_warnings``); pass
+        ``require_primary_outcome`` / ``require_sample_size_plan``
+        to refuse the freeze instead. The strict flags are opt-in
+        so existing freeze callers keep working while a study
+        that wants the guarantee can demand it.
+        """
         if self._status == "frozen":
             raise ProtocolGateError(
                 "protocol version is already frozen; amend it to "
@@ -605,12 +830,55 @@ class ResearchProtocol:
                 "create a new version",
                 blockers=["already approved"],
             )
+        declaration = _validate_outcome_declaration(self._content)
+        plan = self.sample_size_plan()
+        blockers = []
+        warnings = []
+        if declaration is None:
+            warnings.append(
+                "no primary outcome declared before freeze; any "
+                "outcome named later is a post-freeze declaration "
+                "and will be flagged as a deviation")
+            if require_primary_outcome:
+                blockers.append(
+                    "no primary outcome declared; declare exactly "
+                    "one primary outcome (secondary outcomes "
+                    "labelled) before freezing")
+        if plan is None:
+            warnings.append(
+                "no pilot-based sample-size plan recorded before "
+                "freeze")
+            if require_sample_size_plan:
+                blockers.append(
+                    "no sample-size plan recorded; record the "
+                    "pilot-based estimate with its assumptions "
+                    "before freezing")
+        if blockers:
+            self._log("protocol_freeze_refused",
+                      actor=_text(approver, "approver", limit=200),
+                      at=at, detail="; ".join(blockers))
+            raise ProtocolGateError(
+                "protocol cannot be frozen: " + "; ".join(blockers),
+                blockers=blockers)
         record = {
             "protocol_id": self._protocol_id,
             "protocol_version": self._version,
             "content_hash": self.content_hash(),
             "frozen_at": _timestamp(at, "frozen_at"),
             "approver": _text(approver, "approver", limit=200),
+            "primary_outcome_id": (
+                declaration["primary"]["outcome_id"]
+                if declaration else None),
+            "secondary_outcome_ids": (
+                [o["outcome_id"] for o in declaration["secondary"]]
+                if declaration else []),
+            "outcome_declaration_hash": (
+                content_hash(declaration) if declaration else None),
+            "sample_size_required_n": (
+                plan["required_n"] if plan else None),
+            "sample_size_plan_hash": (
+                content_hash(plan) if plan else None),
+            "declaration_warnings": warnings,
         }
         record["freeze_hash"] = content_hash(record)
         self._freeze_record = record
@@ -640,7 +908,29 @@ class ResearchProtocol:
         previous_version = self._version
         post_freeze = self._status in ("frozen", "approved",
                                        "pending_reapproval")
-        self._content = {**self._content, **changes}
+        # Validate the would-be declaration/plan before applying
+        # anything: a malformed outcome declaration must not be
+        # pinned by a later freeze or re-approval.
+        candidate = {**self._content, **changes}
+        declaration = _validate_outcome_declaration(candidate)
+        if declaration is not None:
+            candidate["primary_outcome"] = declaration["primary"]
+            candidate["secondary_outcomes"] = \
+                declaration["secondary"]
+            changes = {**changes,
+                       "primary_outcome": declaration["primary"],
+                       "secondary_outcomes":
+                           declaration["secondary"]}
+        if candidate.get("sample_size_plan") is not None:
+            candidate["sample_size_plan"] = \
+                _validate_sample_size_plan(
+                    candidate["sample_size_plan"])
+            changes = {**changes,
+                       "sample_size_plan":
+                           candidate["sample_size_plan"]}
+        integrity_flags = self._integrity_flags_for(
+            self._content, candidate) if post_freeze else []
+        self._content = candidate
         if post_freeze:
             self._version += 1
             self._status = "pending_reapproval"
@@ -653,30 +943,84 @@ class ResearchProtocol:
             "reason": reason,
             "changed_at": when,
             "post_freeze": post_freeze,
+            "integrity_flags": integrity_flags,
             "content_hash": self.content_hash(),
         }
         self._changes.append(change)
+        for flag in integrity_flags:
+            record = {
+                **flag,
+                "protocol_version": self._version,
+                "changed_by": actor,
+                "reason": reason,
+                "changed_at": when,
+                "acknowledged": False,
+                "acknowledged_by": None,
+                "acknowledged_at": None,
+            }
+            self._deviation_flags_list().append(record)
+            self._log("protocol_deviation_flagged", actor=actor,
+                      at=when,
+                      detail=f"{flag['flag']}: {flag['detail']}")
         self._log("protocol_amended", actor=actor, at=when,
                   detail=f"version {previous_version} -> "
                          f"{self._version}; {reason}")
         return copy.deepcopy(change)
 
-    def approve(self, *, approver: Any, at: Any = None) -> dict:
-        """Re-approve a post-freeze version, unblocking final marking."""
+    def approve(self, *, approver: Any, at: Any = None,
+                acknowledge_deviations: bool = False) -> dict:
+        """Re-approve a post-freeze version, unblocking final marking.
+
+        If the amendment carried integrity deviations (outcome
+        switching, a post-freeze outcome declaration, a changed
+        sample-size plan), re-approval is refused unless
+        ``acknowledge_deviations`` is true; the acknowledgement
+        and the flags it covers are recorded on the approval and
+        stay visible in ``deviation_flags()`` afterwards.
+        """
         if self._status != "pending_reapproval":
             raise ProtocolGateError(
                 f"nothing to re-approve: protocol status is "
                 f"{self._status!r}",
                 blockers=[f"status is {self._status}"],
             )
+        pending = [flag for flag in self._deviation_flags_list()
+                   if not flag["acknowledged"]]
+        approver = _text(approver, "approver", limit=200)
+        when = _timestamp(at, "approved_at")
+        if pending and not acknowledge_deviations:
+            blockers = [
+                f"unacknowledged integrity deviation "
+                f"({flag['flag']}): {flag['detail']}"
+                for flag in pending]
+            self._log("protocol_reapproval_refused",
+                      actor=approver, at=when,
+                      detail="; ".join(blockers))
+            raise ProtocolGateError(
+                "re-approval refused: the amendment changed the "
+                "declared outcomes or sample-size plan after the "
+                "freeze. Re-approve with "
+                "acknowledge_deviations=True to record that this "
+                "deviation is accepted and will be reported, or "
+                "amend back to the frozen declaration. Blockers: "
+                + "; ".join(blockers),
+                blockers=blockers)
         record = {
             "protocol_id": self._protocol_id,
             "protocol_version": self._version,
             "content_hash": self.content_hash(),
-            "approved_at": _timestamp(at, "approved_at"),
-            "approver": _text(approver, "approver", limit=200),
+            "approved_at": when,
+            "approver": approver,
             "kind": "reapproval_after_change",
+            "acknowledged_deviations": [
+                {"flag": flag["flag"], "detail": flag["detail"],
+                 "protocol_version": flag["protocol_version"]}
+                for flag in pending],
         }
+        for flag in pending:
+            flag["acknowledged"] = True
+            flag["acknowledged_by"] = approver
+            flag["acknowledged_at"] = when
         record["approval_hash"] = content_hash(record)
         self._approvals.append(record)
         self._status = "approved"
@@ -689,12 +1033,334 @@ class ResearchProtocol:
         """Protocol-level reasons final marking is currently blocked."""
         if self._status == "draft":
             return ["protocol is not frozen"]
+        blockers = []
         if self._status == "pending_reapproval":
-            return [
+            blockers.append(
                 f"protocol version {self._version} changed after "
-                "freeze and has not been re-approved"
-            ]
-        return []
+                "freeze and has not been re-approved")
+        for flag in self._deviation_flags_list():
+            if not flag["acknowledged"]:
+                blockers.append(
+                    f"unacknowledged integrity deviation "
+                    f"({flag['flag']}): {flag['detail']}")
+        return blockers
+
+    # -- outcome declaration and sample-size plan ---------------------------
+
+    def _deviation_flags_list(self) -> list[dict]:
+        # getattr: snapshots restored from before deviation flags
+        # existed have no such attribute.
+        flags = getattr(self, "_deviation_flags", None)
+        if flags is None:
+            flags = self._deviation_flags = []
+        return flags
+
+    def deviation_flags(self) -> list[dict]:
+        """Integrity deviations flagged on this protocol.
+
+        Outcome switching and friends stay listed here after
+        re-approval (marked acknowledged), so a reader can always
+        see that the declared outcome changed after the freeze.
+        """
+        return copy.deepcopy(self._deviation_flags_list())
+
+    @staticmethod
+    def _integrity_flags_for(old: dict, new: dict) -> list[dict]:
+        """Classify integrity-key changes between two contents."""
+        flags = []
+        old_decl = _validate_outcome_declaration(old)
+        new_decl = _validate_outcome_declaration(new)
+        if old_decl != new_decl:
+            if old_decl is None:
+                flags.append({
+                    "flag": "post_freeze_outcome_declaration",
+                    "detail": "primary outcome "
+                              f"{new_decl['primary']['outcome_id']!r} "
+                              "was declared after the freeze, not "
+                              "before it",
+                })
+            elif new_decl is None:
+                flags.append({
+                    "flag": "outcome_switching",
+                    "detail": "the declared primary outcome "
+                              f"{old_decl['primary']['outcome_id']!r} "
+                              "was removed after the freeze",
+                })
+            elif (old_decl["primary"]["outcome_id"]
+                    != new_decl["primary"]["outcome_id"]):
+                promoted = new_decl["primary"]["outcome_id"] in {
+                    o["outcome_id"] for o in old_decl["secondary"]}
+                flags.append({
+                    "flag": "outcome_switching",
+                    "detail": "primary outcome changed after the "
+                              "freeze from "
+                              f"{old_decl['primary']['outcome_id']!r} "
+                              f"to "
+                              f"{new_decl['primary']['outcome_id']!r}"
+                              + (" (a declared secondary outcome "
+                                 "was promoted to primary)"
+                                 if promoted else ""),
+                })
+            elif old_decl["primary"] != new_decl["primary"]:
+                flags.append({
+                    "flag": "primary_outcome_redefinition",
+                    "detail": "the primary outcome "
+                              f"{old_decl['primary']['outcome_id']!r} "
+                              "was redefined (label/measure/unit/"
+                              "direction) after the freeze",
+                })
+            else:
+                flags.append({
+                    "flag": "secondary_outcome_change",
+                    "detail": "secondary outcomes changed after "
+                              "the freeze (primary outcome "
+                              "unchanged)",
+                })
+        if old.get("sample_size_plan") != new.get("sample_size_plan"):
+            old_plan = old.get("sample_size_plan") or {}
+            new_plan = new.get("sample_size_plan") or {}
+            flags.append({
+                "flag": "sample_size_plan_change",
+                "detail": "sample-size plan changed after the "
+                          "freeze (required_n "
+                          f"{old_plan.get('required_n')} -> "
+                          f"{new_plan.get('required_n')})",
+            })
+        return flags
+
+    def outcome_declaration(self) -> dict:
+        """The declared primary/secondary outcomes, labelled.
+
+        ``declared`` is False when no primary outcome is on
+        record; secondary outcomes always carry
+        ``role: "secondary"`` so they cannot be quoted as the
+        primary outcome by accident.
+        """
+        declaration = _validate_outcome_declaration(self._content)
+        if declaration is None:
+            return {
+                "declared": False,
+                "primary": None,
+                "secondary": [],
+                "primary_outcome_id": None,
+                "secondary_outcome_ids": [],
+                "warnings": [
+                    "no primary outcome declared; declare exactly "
+                    "one primary outcome before freezing"],
+            }
+        return {
+            "declared": True,
+            "primary": copy.deepcopy(declaration["primary"]),
+            "secondary": copy.deepcopy(declaration["secondary"]),
+            "primary_outcome_id":
+                declaration["primary"]["outcome_id"],
+            "secondary_outcome_ids": [
+                o["outcome_id"] for o in declaration["secondary"]],
+            "declaration_hash": content_hash(declaration),
+            "warnings": [],
+        }
+
+    def declare_outcomes(self, primary: Any, secondary: Any = (),
+                         *, declared_by: Any,
+                         at: Any = None) -> dict:
+        """Declare the single primary outcome (draft only).
+
+        ``primary`` is one outcome object
+        ``{outcome_id, label, measure, unit?, direction?}``;
+        ``secondary`` is a list of the same shape, labelled
+        secondary. Re-declaring while still in draft replaces the
+        declaration and keeps the history. After the freeze this
+        is blocked: the attempt is logged and flagged, and the
+        only route is ``amend()``, which flags the change as an
+        integrity deviation for re-approval to acknowledge.
+        """
+        actor = _text(declared_by, "declared_by", limit=200)
+        when = _timestamp(at, "declared_at")
+        if self._status != "draft":
+            self._deviation_flags_list().append({
+                "flag": "outcome_declaration_after_freeze_attempt",
+                "detail": "declare_outcomes was called after the "
+                          f"freeze (status {self._status!r}) and "
+                          "was blocked; the frozen declaration "
+                          "stands",
+                "protocol_version": self._version,
+                "changed_by": actor,
+                "reason": "blocked direct declaration",
+                "changed_at": when,
+                # A blocked attempt changed nothing, so it does
+                # not block re-approval; it stays on record.
+                "acknowledged": True,
+                "acknowledged_by": None,
+                "acknowledged_at": None,
+            })
+            self._log("outcome_declaration_blocked", actor=actor,
+                      at=when,
+                      detail=f"status {self._status}")
+            raise ProtocolGateError(
+                "outcomes cannot be declared or changed after "
+                "the freeze by direct edit; use amend(), which "
+                "flags the change as an integrity deviation "
+                "(outcome switching) for re-approval",
+                blockers=["protocol is not in draft"])
+        candidate = {
+            **self._content,
+            "primary_outcome": primary,
+            "secondary_outcomes": list(secondary or ()),
+        }
+        declaration = _validate_outcome_declaration(candidate)
+        previous = _validate_outcome_declaration(self._content)
+        self._content["primary_outcome"] = declaration["primary"]
+        self._content["secondary_outcomes"] = \
+            declaration["secondary"]
+        history = getattr(self, "_declaration_history", None)
+        if history is None:
+            history = self._declaration_history = []
+        history.append({
+            "primary_outcome_id":
+                declaration["primary"]["outcome_id"],
+            "secondary_outcome_ids": [
+                o["outcome_id"] for o in declaration["secondary"]],
+            "previous_primary_outcome_id": (
+                previous["primary"]["outcome_id"]
+                if previous else None),
+            "declared_by": actor,
+            "declared_at": when,
+            "protocol_version": self._version,
+            "declaration_hash": content_hash(declaration),
+        })
+        self._log("outcomes_declared", actor=actor, at=when,
+                  detail="primary "
+                         + declaration["primary"]["outcome_id"])
+        return self.outcome_declaration()
+
+    def sample_size_plan(self) -> dict | None:
+        """The recorded pilot-based sample-size plan, or None."""
+        plan = self._content.get("sample_size_plan")
+        if plan is None:
+            return None
+        return copy.deepcopy(_validate_sample_size_plan(plan))
+
+    def record_sample_size_plan(self, plan: Any, *,
+                                recorded_by: Any,
+                                at: Any = None) -> dict:
+        """Record the pilot-based sample-size plan (draft only).
+
+        ``plan`` is an estimate record as returned by
+        ``statistics_engine.sample_size_estimate`` (or the
+        methodology-metrics equivalent): required n, alpha,
+        power, design, pilot basis, target effect and the
+        assumptions, all of which are recorded in the protocol
+        content so the freeze hash pins them. After the freeze
+        this is blocked and flagged, like outcome declaration.
+        """
+        actor = _text(recorded_by, "recorded_by", limit=200)
+        when = _timestamp(at, "recorded_at")
+        if self._status != "draft":
+            self._deviation_flags_list().append({
+                "flag": "sample_size_plan_after_freeze_attempt",
+                "detail": "record_sample_size_plan was called "
+                          f"after the freeze (status "
+                          f"{self._status!r}) and was blocked; "
+                          "the frozen plan stands",
+                "protocol_version": self._version,
+                "changed_by": actor,
+                "reason": "blocked direct edit",
+                "changed_at": when,
+                "acknowledged": True,
+                "acknowledged_by": None,
+                "acknowledged_at": None,
+            })
+            self._log("sample_size_plan_blocked", actor=actor,
+                      at=when, detail=f"status {self._status}")
+            raise ProtocolGateError(
+                "the sample-size plan cannot be recorded or "
+                "changed after the freeze by direct edit; use "
+                "amend(), which flags the change as an integrity "
+                "deviation for re-approval",
+                blockers=["protocol is not in draft"])
+        normalised = _validate_sample_size_plan(
+            _json_clean(plan, "sample_size_plan"))
+        self._content["sample_size_plan"] = normalised
+        self._log("sample_size_plan_recorded", actor=actor,
+                  at=when,
+                  detail=f"required_n={normalised['required_n']} "
+                         f"({normalised['unit']}, "
+                         f"{normalised['design']})")
+        return copy.deepcopy(normalised)
+
+    def check_reported_outcome(self, outcome_id: Any, *,
+                               claimed_role: str = "primary",
+                               strict: bool = False) -> dict:
+        """Check a reported outcome against the declaration.
+
+        Reporting a declared secondary outcome, or an outcome
+        that was never declared, as the primary outcome is
+        outcome switching and is flagged (``ok`` False). With
+        ``strict=True`` it raises :class:`ProtocolGateError`
+        instead. Reporting the primary as primary, or a
+        secondary as secondary, is fine.
+        """
+        outcome_id = _identifier(outcome_id, "outcome_id")
+        if claimed_role not in OUTCOME_ROLES:
+            raise ValueError(
+                "claimed_role must be one of "
+                + ", ".join(OUTCOME_ROLES))
+        declaration = self.outcome_declaration()
+        if not declaration["declared"]:
+            declared_role = None
+        elif outcome_id == declaration["primary_outcome_id"]:
+            declared_role = "primary"
+        elif outcome_id in declaration["secondary_outcome_ids"]:
+            declared_role = "secondary"
+        else:
+            declared_role = "unregistered"
+        flags = []
+        if claimed_role == "primary" and declared_role != "primary":
+            flags.append({
+                "flag": "outcome_switching",
+                "detail": (
+                    f"outcome {outcome_id!r} is reported as the "
+                    "primary outcome but was "
+                    + ("never declared (no primary outcome is on "
+                       "record)" if declared_role is None else
+                       "declared as a secondary outcome"
+                       if declared_role == "secondary" else
+                       "never declared in the protocol")),
+            })
+        elif claimed_role == "secondary" \
+                and declared_role == "primary":
+            flags.append({
+                "flag": "primary_outcome_demoted",
+                "detail": f"the declared primary outcome "
+                          f"{outcome_id!r} is reported as "
+                          "secondary; the primary result must "
+                          "still be reported as primary",
+            })
+        elif declared_role == "unregistered":
+            flags.append({
+                "flag": "unregistered_outcome",
+                "detail": f"outcome {outcome_id!r} was never "
+                          "declared; report it as exploratory, "
+                          "not as a protocol outcome",
+            })
+        result = {
+            "outcome_id": outcome_id,
+            "claimed_role": claimed_role,
+            "declared_role": declared_role,
+            "primary_outcome_id": declaration["primary_outcome_id"],
+            "ok": not flags,
+            "outcome_switching": any(
+                flag["flag"] == "outcome_switching"
+                for flag in flags),
+            "flags": flags,
+        }
+        if strict and flags:
+            raise ProtocolGateError(
+                "reported outcome does not match the declaration: "
+                + "; ".join(flag["detail"] for flag in flags),
+                blockers=[flag["detail"] for flag in flags])
+        return result
+
 
     # -- blinded evaluation ----------------------------------------------------
 

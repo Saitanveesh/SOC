@@ -11,6 +11,11 @@ Usage:
 
 Defaults: manifest = deployment/checksums.sha256, root = repository top.
 Manifest lines are "<sha256>  <relative/path>", like sha256sum output.
+
+This list covers the whole source checkout (including tests/), so
+it is a source-tree check only: it is deliberately excluded from
+the offline package, whose manifest.json is authoritative in the
+extracted tree. Filled/private files are never listed.
 """
 
 from __future__ import annotations
@@ -20,16 +25,47 @@ import sys
 from pathlib import Path
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules"}
-SKIP_SUFFIXES = {".pyc", ".pyo"}
+SKIP_SUFFIXES = {".pyc", ".pyo", ".key", ".pem", ".pfx", ".p12",
+                 ".db", ".sqlite", ".env"}
+_PRIVATE_NAME_PARTS = (
+    "token", "secret", "credential", "password", "filled-slots",
+    "private-key", "private_key",
+)
+_PRIVATE_NAMES = {
+    "checksums.sha256", "offline-package-manifest.json",
+    "package-slots.json", "soc.env", ".env",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+}
+
+
+def _is_private(relative: Path) -> bool:
+    name = relative.name.lower()
+    if ".example." in name or name.endswith(".example"):
+        return False
+    if name in _PRIVATE_NAMES or name.startswith(
+            (".env.", "id_rsa", "id_ed25519", "id_ecdsa")):
+        return True
+    if ".local." in name or name.endswith(".local"):
+        return True
+    if any(part in name for part in _PRIVATE_NAME_PARTS):
+        return True
+    if relative.parts and relative.parts[0] == "config" \
+            and name.endswith(".json"):
+        return True
+    return False
 
 
 def iter_files(root: Path, manifest: Path):
     for path in sorted(root.rglob("*")):
         if path.is_symlink() or not path.is_file():
             continue  # a link target outside root is not packaged
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+        relative = path.relative_to(root)
+        if any(part in SKIP_DIRS for part in relative.parts):
             continue
-        if path.suffix in SKIP_SUFFIXES or path.resolve() == manifest.resolve():
+        if path.suffix.lower() in SKIP_SUFFIXES \
+                or path.resolve() == manifest.resolve():
+            continue
+        if _is_private(relative):
             continue
         yield path
 

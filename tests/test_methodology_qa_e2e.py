@@ -750,11 +750,11 @@ class WorkspaceMethodologyVerifiedTests(WorkspaceApiBase):
                           methodology["objective"])
             self.assertEqual(
                 methodology["evidence_collector"]["status"],
-                "not_connected")
-            self.assertIsNone(
-                methodology["evidence_collector"]["records"]["value"])
+                "no_records_yet")
             self.assertEqual(
-                methodology["protocol"]["freeze_status"], "not_frozen")
+                methodology["evidence_collector"]["records"], 0)
+            self.assertEqual(
+                methodology["protocol"]["freeze_status"], "none_recorded")
             self.assertIsNone(methodology["blinded_evaluation"]["value"])
             self.assertIsNone(methodology["legitimate_activity"]["value"])
             self.assertIsNone(methodology["sample_size"]["value"])

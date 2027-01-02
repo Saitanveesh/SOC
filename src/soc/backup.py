@@ -17,7 +17,9 @@ It adds what an operator needs before trusting a backup:
   recorded at backup time. It returns a report; it never raises for
   a merely-corrupt file, so callers can show the plain reason.
 - ``restore_backup`` verifies first and refuses a bad backup without
-  touching the destination. The restore itself goes through the
+  touching the destination. It requires the manifest sidecar by
+  default (``require_manifest=True``); deleting the manifest must
+  not make a tampered file restorable. The restore itself goes through the
   SQLite backup API into a temporary file beside the destination,
   is verified again (integrity plus counts must match the backup),
   and is then renamed over the destination. Stale ``-wal``/``-shm``/
@@ -394,16 +396,19 @@ def restore_backup(
     dest: str | Path,
     *,
     overwrite: bool = False,
-    require_manifest: bool = False,
+    require_manifest: bool = True,
 ) -> dict:
     """Restore ``backup_path`` onto ``dest`` after full verification.
 
     Refuses (leaving ``dest`` untouched) when the backup fails
     verification, when ``dest`` exists and ``overwrite`` is false, or
     when another connection holds an exclusive lock on ``dest``.
-    ``require_manifest=True`` (recommended for laboratory restores)
-    refuses a backup whose manifest sidecar is missing, so a
-    tampered file cannot be restored by deleting its manifest.
+    Strict by default: ``require_manifest=True`` refuses a backup
+    whose manifest sidecar is missing, so a tampered file cannot be
+    restored by deleting its manifest. This is the path the CLI
+    (``python3 -m soc restore``) and ``deployment/restore.sh`` use.
+    Pass ``require_manifest=False`` only as an explicit opt-out for
+    a file whose provenance is already established another way.
     """
     source = Path(backup_path)
     destination = Path(dest)
