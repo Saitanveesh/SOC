@@ -179,6 +179,19 @@ pre.report {
   background: var(--surface); border-color: var(--warning-border);
   border-style: dashed; color: var(--warning);
 }
+.chip.fair, .chip.measured, .chip.live, .chip.measuring {
+  background: var(--verified-bg); border-color: var(--verified-border); color: var(--verified);
+}
+.chip.not_fair, .chip.unfair {
+  background: var(--critical-bg); border-color: var(--critical-border); color: var(--critical);
+}
+.chip.unavailable {
+  background: var(--unknown-bg); border-color: var(--unknown-border); color: var(--unknown);
+}
+.chip.development_fixture, .chip.fixture {
+  background: var(--warning-bg); border-color: var(--warning-border);
+  border-style: dashed; color: var(--warning);
+}
 .state {
   padding: 14px; background: var(--surface); border: 1px solid var(--border);
   color: var(--grey-dark);
@@ -409,6 +422,35 @@ svg.twin-canvas:active { cursor: grabbing; }
   background: var(--warning-bg); border: 1px solid var(--warning-border);
   color: var(--warning); padding: 6px 10px; font-weight: 600;
   margin-bottom: 8px;
+}
+
+/* ---------- research workspace ---------- */
+.research-origin {
+  border-left: 3px solid var(--warning-border);
+  background: var(--warning-bg); color: var(--warning);
+}
+.research-plots {
+  display: grid; gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+}
+.research-plot {
+  margin: 0; background: var(--surface);
+  border: 1px solid var(--border); min-width: 0;
+}
+.research-plot figcaption {
+  padding: 6px 10px; background: var(--wash);
+  border-bottom: 1px solid var(--border); overflow-wrap: anywhere;
+}
+.research-plot img {
+  display: block; max-width: 100%; height: auto;
+  background: var(--surface);
+}
+.research-export-links {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin-bottom: 8px;
+}
+.research-export-links .btn[aria-disabled="true"] {
+  opacity: .55; cursor: not-allowed;
 }
 
 /* ---------- responsive: 2560 / 1920 / 1366 and below ---------- */

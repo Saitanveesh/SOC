@@ -43,10 +43,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 PAGES = (
-    "overview assets vms network events alerts incidents exercises "
-    "sandbox automation detection forensics intel topology soar twin "
-    "reconstruction coverage posture adaptive replay validation "
-    "faculty ai reports health settings"
+    "overview assets vms network events alerts incidents redteam "
+    "blueteam sandbox topology health detection intel coverage "
+    "forensics reconstruction replay reports twin posture "
+    "validation research automation soar adaptive ai exercises "
+    "exerciserun training faculty settings"
 ).split()
 
 # Pages whose rendered text contained raw JSON objects ({"key": ...})
@@ -264,7 +265,8 @@ class BrowserQaTest(unittest.TestCase):
                     page + " renders a raw ISO timestamp")
 
     def test_screenshots_at_three_resolutions(self):
-        for page in ("overview", "twin", "events", "validation"):
+        for page in ("overview", "twin", "events", "validation",
+                     "research"):
             for width, height in ((1366, 768), (1920, 1080),
                                   (2560, 1440)):
                 with self.subTest(page=page, size=(width, height)):

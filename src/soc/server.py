@@ -667,6 +667,8 @@ class Domain:
     redteam: Any = None
     blueteam: Any = None
     exercise_runs: Any = None
+    experiments: Any = None
+    ground_truth: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -781,6 +783,11 @@ def load_domain(
 
     lab_config = config or resolve_config(cli_mode=mode, config_path=config_path)
     exercise_runs = ExerciseRunService(db_path, mode=lab_config.mode)
+    from .experiment_engine import ExperimentEngine
+    from .ground_truth import GroundTruthStore
+
+    experiments = ExperimentEngine(db_path)
+    ground_truth = GroundTruthStore(db_path)
     adapters = build_adapters(
         lab_config, db_path, platform=platform, store=store
     )
@@ -811,6 +818,8 @@ def load_domain(
         redteam=redteam,
         blueteam=blueteam,
         exercise_runs=exercise_runs,
+        experiments=experiments,
+        ground_truth=ground_truth,
         mock_services=mocks,
     )
 
@@ -2818,6 +2827,9 @@ class SOCApplication:
             "false_negative_rate": dict(undefined),
             "validation_campaigns": {
                 "value": len(campaigns), "unit": "campaigns",
+                "status": "measured",
+                "source": "validation campaign store",
+                "sample_size": len(campaigns),
                 "data_kind": data_kind},
         }
         return 200, {
@@ -2831,6 +2843,266 @@ class SOCApplication:
             "note": "Metrics need labelled outcomes. Missing "
                     "metrics are unknown, not zero and not perfect.",
         }, None
+
+    # -- research framework -------------------------------------------
+
+    def _research_data_kind(self) -> str:
+        return "lab" if self.laboratory else "synthetic"
+
+    def _research_workspace(self, ctx: _Context):
+        from .comparative import configuration_definitions
+        from .measurement_engine import METRIC_DEFINITIONS
+        from .research_readiness import list_workflows
+
+        from .research_export import redact_obj
+
+        experiments = []
+        if self.domain.experiments is not None:
+            for record in self.domain.experiments.list_experiments():
+                # Integrity is verified on every read; a tampered
+                # record is flagged, never served as trustworthy.
+                check = self.domain.experiments.verify(record["id"])
+                record = dict(record)
+                record["integrity_valid"] = bool(check.get("valid"))
+                record["integrity"] = (
+                    "verified" if check.get("valid")
+                    else "FAILED - record may have been altered")
+                if not check.get("valid"):
+                    record["integrity_failures"] = \
+                        check.get("failures") or ["hash mismatch"]
+                experiments.append(redact_obj(record)[0])
+        overview = self._research_overview(ctx)[1]
+        definitions = [
+            {"metric": name, **definition}
+            for name, definition in sorted(METRIC_DEFINITIONS.items())
+        ]
+        return 200, {
+            "experiments": experiments,
+            "configurations": configuration_definitions(),
+            "comparisons": [{
+                "left_configuration": "A",
+                "right_configuration": "B",
+                "metric": "paired trial measurements",
+                "fairness_status": "unavailable",
+                "sample_size": 0,
+                "note": "No paired A/B trials recorded yet. "
+                        "Fairness is checked when trials exist; "
+                        "it is never assumed.",
+            }],
+            "statistics": {
+                name: {
+                    "value": None,
+                    "status": "unavailable",
+                    "undefined_reason":
+                        "no repeated paired trials recorded yet",
+                }
+                for name in ("mean_difference", "effect_size",
+                             "confidence_interval", "significance")
+            },
+            "measurements": overview["metrics"],
+            "definitions": definitions,
+            "evidence_trace": {
+                "experiments_recorded": len(experiments),
+                "note": "End-to-end traceability is reported per "
+                        "experiment once evidence, decisions, "
+                        "response, recovery and retest records "
+                        "are linked.",
+            },
+            "readiness_workflows": list_workflows(),
+            "plots": [
+                {"name": name,
+                 "url": f"/api/research/plots/{name}.svg"}
+                for name in ("latency", "accuracy", "resources",
+                             "comparative")
+            ],
+            "data_origin": ("lab" if self.laboratory
+                            else "development_fixture"),
+            "data_kind": self._research_data_kind(),
+            "mode": self.mode,
+            "generated_at": _now(),
+            "note": "Comparisons and statistics appear only after "
+                    "paired trials with labelled outcomes are "
+                    "recorded. Missing values are unavailable, "
+                    "never zero.",
+        }, None
+
+    def _research_create_experiment(self, ctx: _Context):
+        body = ctx.body
+        configuration = str(body.get("configuration") or "B")
+        baseline = str(body.get("baseline_configuration") or "A")
+        allowed = {"A", "B", "B_no_twin", "B_no_evidence_analysis",
+                   "B_no_adaptive"}
+        if configuration not in allowed or baseline not in allowed:
+            raise ApiError(
+                400, "configuration must be A, B or a B ablation "
+                     "variant (B_no_twin, B_no_evidence_analysis, "
+                     "B_no_adaptive)")
+        if configuration == baseline:
+            raise ApiError(
+                400, "configuration and baseline must differ")
+        if baseline != "A" and not (
+                baseline == "B" and configuration.startswith("B_no_")):
+            raise ApiError(
+                400, "baseline must be A (conventional), or B when "
+                     "the configuration is a B ablation variant")
+        data = {
+            "title": str(body.get("title") or body.get("objective")
+                         or "Research experiment"),
+            "objective": str(body.get("objective") or ""),
+            "hypothesis": str(body.get("hypothesis") or ""),
+            "framework_config": {
+                "design": "a_b",
+                "variants": [baseline, configuration],
+                "baseline_variant": baseline,
+            },
+            "hardware_config": body.get("hardware_config") or {},
+            "os_version": str(body.get("os_version")
+                              or "not recorded yet"),
+            "tool_versions": body.get("tool_versions") or {},
+            "rule_versions": body.get("rule_versions") or [],
+            "initial_infrastructure_state":
+                body.get("initial_infrastructure_state") or {},
+            "approved_scenario": str(body.get("scenario")
+                                     or body.get("scenario_id")
+                                     or ""),
+            "independent_variables":
+                body.get("independent_variables")
+                or ["framework configuration"],
+            "dependent_variables":
+                body.get("dependent_variables")
+                or ["detection and response measurements"],
+            "expected_observations":
+                body.get("expected_observations") or [],
+            "limitations": body.get("limitations")
+            or ["configuration details must be completed "
+                "before approval"],
+            # Empty until measured; approval requires real values.
+            "clock_sync": body.get("clock_sync") or {},
+            "data_origin": ("lab" if self.laboratory
+                            else "development_fixture"),
+        }
+        result = self._mutate(
+            ctx, "research_experiment_create", data["title"],
+            lambda: self.domain.experiments.create_experiment(
+                data, actor=ctx.actor))
+        return 201, result, None
+
+    def _research_export(self, ctx: _Context):
+        from .research_export import export_bundle
+
+        fmt = ctx.query.get("format", "json").lower()
+        if fmt not in ("json", "csv"):
+            raise ApiError(400, "format must be json or csv")
+        overview = self._research_overview(ctx)[1]
+        experiments = []
+        if self.domain.experiments is not None:
+            # Tampered records are excluded from export entirely.
+            experiments = [
+                record for record in
+                self.domain.experiments.list_experiments()
+                if self.domain.experiments.verify(
+                    record["id"]).get("valid")
+            ]
+        bundle = export_bundle(
+            data_kind=self._research_data_kind(),
+            raw_measurements=[],
+            metrics={
+                name: {"value": metric.get("value"),
+                       "unit": metric.get("unit", ""),
+                       "status": ("available"
+                                  if metric.get("value") is not None
+                                  else "unavailable"),
+                       "undefined_reason":
+                           metric.get("undefined_reason")}
+                for name, metric in overview["metrics"].items()
+            },
+            metadata={"experiments": experiments,
+                      "mode": self.mode},
+            limitations=[
+                "No laboratory result is included unless the "
+                "record is labelled lab.",
+                "Missing measurements are unavailable, not zero.",
+            ],
+        )
+        files = bundle["files"]
+        if fmt == "csv":
+            text = files.get("measurements.csv", "")
+            return 200, text.encode(), {
+                "Content-Type": "text/csv",
+                "Content-Disposition":
+                    "attachment; filename=research-measurements.csv",
+                "X-Content-Type-Options": "nosniff",
+            }
+        return 200, {
+            "files": files,
+            "manifest": bundle["manifest"],
+            "data_kind": self._research_data_kind(),
+        }, None
+
+    def _research_plot(self, ctx: _Context):
+        from . import research_export
+
+        name = ctx.params["name"]
+        overview = self._research_overview(ctx)[1]
+        metrics = overview["metrics"]
+        kind = self._research_data_kind()
+        builders = {
+            "latency": lambda: research_export.latency_plot_svg(
+                metrics, data_kind=kind),
+            "accuracy": lambda: research_export.accuracy_plot_svg(
+                metrics, data_kind=kind),
+            "resources": lambda: research_export.resource_plot_svg(
+                metrics, data_kind=kind),
+            "comparative": lambda:
+                research_export.comparative_bar_svg(
+                    {}, metric="precision", data_kind=kind),
+        }
+        if name not in builders:
+            raise ApiError(404, "no such research plot")
+        return 200, builders[name]().encode(), {
+            "Content-Type": "image/svg+xml",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+        }
+
+    def _ground_truth_create(self, ctx: _Context):
+        body = ctx.body
+        # Verifier identity comes from the signed-in user, never
+        # from the request body.
+        result = self._mutate(
+            ctx, "ground_truth_create", str(body.get("kind") or ""),
+            lambda: self.domain.ground_truth.add_record(
+                kind=str(body.get("kind") or "independent_observation"),
+                source=str(body.get("source") or ""),
+                payload=body.get("payload") or {},
+                title=str(body.get("title") or ""),
+                exercise_id=body.get("exercise_id"),
+                data_kind=self._research_data_kind(),
+                recorded_by=ctx.actor,
+                verification_status=str(
+                    body.get("verification_status") or "unverified"),
+                verifier=(ctx.actor if body.get(
+                    "verification_status") == "verified" else None),
+                verifier_role=(ctx.user.get("role") if body.get(
+                    "verification_status") == "verified" else None),
+            ))
+        return 201, result, None
+
+    def _ground_truth_list(self, ctx: _Context):
+        return 200, {
+            "records": self.domain.ground_truth.list_records(
+                purpose="evaluation", actor=ctx.actor),
+            "evaluation_only": True,
+        }, None
+
+    def _ground_truth_compare(self, ctx: _Context):
+        body = ctx.body
+        result = self.domain.ground_truth.compare_to_ground_truth(
+            body.get("observed") or [],
+            str(body.get("gt_id") or ""),
+            purpose="evaluation", actor=ctx.actor,
+            require_verified=bool(body.get("require_verified")))
+        return 200, result, None
 
     def _exercise_runs_list(self, ctx: _Context):
         svc = self.domain.exercise_runs
@@ -3209,6 +3481,22 @@ class SOCApplication:
             self._training_submit_evidence,
             allowed=("admin", "faculty", "student"))
         add("GET", r"/api/research", "viewer", self._research_overview)
+        add("GET", r"/api/research/workspace", "viewer",
+            self._research_workspace)
+        add("POST", r"/api/research/experiments", "analyst",
+            self._research_create_experiment)
+        add("GET", r"/api/research/export", "viewer",
+            self._research_export)
+        add("GET", r"/api/research/plots/(?P<name>[a-z]+)\.svg",
+            "viewer", self._research_plot)
+        # Ground truth: faculty/admin only via allowed= (faculty and
+        # analyst share a rank, so min_role cannot protect it).
+        add("POST", r"/api/research/ground-truth", None,
+            self._ground_truth_create, allowed=("faculty", "admin"))
+        add("GET", r"/api/research/ground-truth", None,
+            self._ground_truth_list, allowed=("faculty", "admin"))
+        add("POST", r"/api/research/ground-truth/compare", None,
+            self._ground_truth_compare, allowed=("faculty", "admin"))
         add("GET", r"/api/exercise-runs", "viewer",
             self._exercise_runs_list)
         add("POST", r"/api/exercise-runs", "analyst",

@@ -104,3 +104,22 @@ expected-failure tests now pass as plain tests.
 
 Nothing above proves Monday lab behaviour. The range is not
 operational until Gates 0–9 and T01–T28 pass on real hardware.
+
+## Research framework cycle (2027-01-02)
+
+Comparative A/B evaluation with fairness checks and ablation
+variants, versioned experiment records, unified evidence graph,
+advanced incident analysis with a reconstruction completeness
+gate, twin analytics (predicted kept separate from measured),
+adaptive recommendations with explained ranking, telemetry
+resilience on copies with original-hash preservation, 18 defined
+metrics, independent ground truth (faculty/admin, evaluation
+only, access logged), statistics with hand-verified fixtures,
+redacted CSV/JSON/SVG export, research workspace, and 10
+laboratory readiness workflows. Detail:
+`docs/research-framework.md`, `docs/research-metrics.md`.
+
+State: Implemented (software); development fixtures labelled and
+never presented as laboratory results. Pending physical: paired
+A/B trials on real infrastructure, genuine telemetry, instructor
+ground truth, analyst counterbalancing with real analysts.

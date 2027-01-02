@@ -73,6 +73,10 @@ const STATUS_LABELS = {
   paused: "Paused", planned: "Planned",
   investigating: "Investigating", false_positive: "False positive",
   acknowledged_status: "Acknowledged",
+  fair: "Fair", not_fair: "Not fair", unfair: "Not fair",
+  development_fixture: "Development fixture",
+  fixture: "Development fixture", measured: "Measured",
+  live: "Live", measuring: "Measuring", baseline: "Baseline",
 };
 const TEXT_REPLACEMENTS = [
   [/synthetic file integrity check:\s*fictional document changed/gi, "Training document modified"],
@@ -214,7 +218,18 @@ function label(key) {
     provenance: "Evidence basis", os_provenance: "OS evidence basis",
     soc: "SOC", db_bytes: "Database size", tls: "TLS",
     configured: "Registered", tls_enabled: "TLS enabled",
-    tls_required: "TLS required" };
+    tls_required: "TLS required",
+    configuration_a: "Configuration A",
+    configuration_b: "Configuration B",
+    value_a: "Value A", value_b: "Value B",
+    fairness_status: "Fairness status",
+    std_dev: "Standard deviation",
+    confidence_interval: "Confidence interval",
+    sample_size: "Sample size", data_origin: "Data origin",
+    evidence_id: "Evidence ID", experiment_id: "Experiment ID",
+    sha256: "SHA-256", baseline_value: "Baseline value",
+    compared_configuration: "Compared configuration",
+    undefined_reason: "Why unavailable" };
   if (special[key]) return special[key];
   return String(key).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -339,7 +354,9 @@ function denseCell(row, col, first) {
     cell = esc(v === null || v === undefined ? "—" : String(v));
   else if (isObj(v)) cell = esc(fmtVal(v));
   else if (col === "severity" || col === "status" || col === "state" ||
-      col === "provenance") cell = chip(v);
+      col === "provenance" || col === "fairness_status" ||
+      col === "measurement_status" || col === "data_origin")
+    cell = chip(v);
   else if (["kind", "category", "type", "role", "segment",
             "agent_status", "sensor_status", "mode"].includes(col))
     cell = esc(displayStatus(v));
@@ -3263,55 +3280,581 @@ async function pageTraining() {
     "/api/training/assignments");
 }
 
-async function pageResearch() {
-  const loaded = await loadPageData("/api/research");
-  const data = loaded.data || {};
-  const metrics = data.metrics;
-  const experiments = sectionList(data, "experiments");
-  let metricsHtml;
-  if (Array.isArray(metrics)) {
-    metricsHtml = table(metrics,
-      ["name", "title", "metric", "value", "unit", "status",
-       "source", "sample_size", "updated_at", "generated_at"],
-      null,
-      "No research metrics yet. Metrics appear after an " +
-        "experiment records results.",
-      { id: "research-metrics", title: "Metric",
-        source: "Research metrics" });
-  } else if (isObj(metrics) && Object.keys(metrics).length) {
-    const rows = Object.keys(metrics).map((k) => {
-      const v = metrics[k];
-      return isObj(v)
-        ? Object.assign({ metric: label(k) }, v)
-        : { metric: label(k), value: v };
-    });
-    metricsHtml = table(rows,
-      ["metric", "value", "unit", "status", "source",
-       "sample_size", "updated_at"],
-      null, "No research metrics yet.",
-      { id: "research-metrics", title: "Metric",
-        source: "Research metrics" });
-  } else {
-    metricsHtml = stateBox("empty",
-      "No research metrics yet. Metrics appear after an " +
-      "experiment records results; missing metrics are unknown, " +
-      "not zero.");
+/* ---------- research workspace ---------- */
+
+/* A missing research value is "Unavailable", never zero and never a
+   blank that could be read as a measured result. */
+function researchUnavailable(value) {
+  return value === null || value === undefined || value === "" ||
+    (typeof value === "number" && !isFinite(value));
+}
+function researchVal(value) {
+  if (researchUnavailable(value)) return "Unavailable";
+  if (Array.isArray(value))
+    return value.length ? value.map(researchVal).join(", ")
+      : "Unavailable";
+  if (isObj(value)) {
+    const keys = Object.keys(value);
+    return keys.length
+      ? keys.map((k) => label(k) + ": " + researchVal(value[k]))
+          .join("; ")
+      : "Unavailable";
   }
-  content(loadErrorBox(loaded.error, "Research records") +
-    pageSourceLine(data, "Research records") +
-    note("Measured results from range experiments. Each number " +
-      "keeps its source; training records are labelled and are " +
-      "not evidence about real systems.") +
-    section("Metrics", metricsHtml) +
-    section("Experiments", table(experiments,
-      ["name", "title", "status", "hypothesis", "method",
-       "sample_size", "result", "conclusion", "owner",
-       "created_by", "started_at", "finished_at", "created_at"],
+  return fmtVal(value);
+}
+function researchPick(row, keys) {
+  if (!isObj(row)) return null;
+  for (const key of keys)
+    if (!researchUnavailable(row[key])) return row[key];
+  return null;
+}
+function researchCell(value) {
+  if (researchUnavailable(value)) return "Unavailable";
+  if (Array.isArray(value) || isObj(value)) return researchVal(value);
+  return value;
+}
+/* Normalise one API row to the columns a section shows: aliases are
+   folded together, missing columns become "Unavailable", and the
+   original fields stay available in the expandable detail row. */
+function researchRow(row, spec) {
+  const base = isObj(row) ? row : { value: row };
+  const out = {};
+  Object.keys(base).forEach((k) => {
+    out[k] = researchUnavailable(base[k]) ? "Unavailable" : base[k];
+  });
+  spec.forEach(([column, aliases]) => {
+    out[column] = researchCell(researchPick(base, aliases));
+  });
+  return out;
+}
+function researchRows(list, spec) {
+  return (Array.isArray(list) ? list : [])
+    .map((row) => researchRow(row, spec));
+}
+/* null when the API did not return the field at all, so the page can
+   say "Unavailable" instead of implying an empty, healthy result. */
+function researchList(data, key) {
+  if (!isObj(data)) return null;
+  if (Array.isArray(data[key])) return data[key];
+  if (isObj(data[key]) && Array.isArray(data[key].items))
+    return data[key].items;
+  return null;
+}
+function researchFairness(row) {
+  const raw = researchPick(row,
+    ["fairness_status", "fairness", "fair_status"]);
+  if (typeof raw === "boolean") return raw ? "fair" : "not_fair";
+  if (!researchUnavailable(raw)) {
+    const s = String(raw).toLowerCase().replace(/[\s-]+/g, "_");
+    if (["fair", "pass", "passed", "ok", "verified"].includes(s))
+      return "fair";
+    if (["not_fair", "unfair", "fail", "failed"].includes(s))
+      return "not_fair";
+    return s;
+  }
+  const flag = researchPick(row, ["fair", "is_fair", "fairness_ok"]);
+  if (typeof flag === "boolean") return flag ? "fair" : "not_fair";
+  const checks = isObj(row) ? row.fairness_checks : null;
+  const list = Array.isArray(checks) ? checks
+    : isObj(checks) ? Object.values(checks) : [];
+  if (list.length) {
+    const verdicts = list.map((check) => {
+      if (typeof check === "boolean") return check;
+      if (isObj(check)) {
+        if (typeof check.passed === "boolean") return check.passed;
+        if (typeof check.pass === "boolean") return check.pass;
+        const s = String(check.status || "").toLowerCase();
+        if (["pass", "passed", "ok", "fair"].includes(s)) return true;
+        if (["fail", "failed", "not_fair", "unfair"].includes(s))
+          return false;
+      }
+      return null;
+    });
+    if (verdicts.includes(false)) return "not_fair";
+    if (verdicts.every((v) => v === true)) return "fair";
+  }
+  return "unavailable";
+}
+function researchComparisonRows(list) {
+  const spec = [
+    ["comparison", ["comparison", "label", "name", "title",
+      "comparison_id", "id"]],
+    ["configuration_a", ["configuration_a", "left_configuration",
+      "config_a", "a", "left", "baseline"]],
+    ["configuration_b", ["configuration_b", "right_configuration",
+      "config_b", "b", "right", "treatment"]],
+    ["metric", ["metric", "metric_name"]],
+    ["value_a", ["value_a", "a_value", "configuration_a_value", "mean_a"]],
+    ["value_b", ["value_b", "b_value", "configuration_b_value", "mean_b"]],
+    ["difference", ["difference", "delta", "effect"]],
+    ["sample_size", ["sample_size", "samples", "n"]],
+  ];
+  return (Array.isArray(list) ? list : []).map((row) => {
+    const out = researchRow(row, spec);
+    if (isObj(row) && Array.isArray(row.configurations) &&
+        row.configurations.length >= 2) {
+      if (out.configuration_a === "Unavailable")
+        out.configuration_a = researchCell(row.configurations[0]);
+      if (out.configuration_b === "Unavailable")
+        out.configuration_b = researchCell(row.configurations[1]);
+    }
+    out.fairness_status = researchFairness(row);
+    return out;
+  });
+}
+function researchBaselineList(data, comparisons, statistics) {
+  const explicit = researchList(data, "baselines") ||
+    researchList(data, "baseline_comparisons") ||
+    researchList(data, "baseline");
+  if (explicit && explicit.length) return explicit;
+  const fromComparisons = (comparisons || []).filter((row) => {
+    if (!isObj(row)) return false;
+    const kind = String(row.kind || row.type ||
+      row.comparison_type || "").toLowerCase();
+    return kind.includes("baseline") || row.is_baseline === true ||
+      !researchUnavailable(row.baseline) ||
+      !researchUnavailable(row.baseline_value) ||
+      String(row.configuration_a || "").toLowerCase()
+        .includes("baseline");
+  });
+  if (fromComparisons.length) return fromComparisons;
+  if (isObj(statistics)) {
+    const nested = statistics.baseline_comparison ||
+      statistics.baseline || statistics.baselines;
+    if (Array.isArray(nested)) return nested;
+    if (isObj(nested) && Object.keys(nested).length) return [nested];
+  }
+  return explicit || [];
+}
+function researchEntryRows(value, nameKey, metaKeys) {
+  if (Array.isArray(value)) return value;
+  if (!isObj(value)) return [];
+  const nested = value.items || value.measurements || value.readings ||
+    value.metrics || value.records || value.evidence || value.trace ||
+    value.steps;
+  if (Array.isArray(nested)) return nested;
+  const rows = [];
+  Object.keys(value).forEach((key) => {
+    if ((metaKeys || []).includes(key)) return;
+    const entry = value[key];
+    if (Array.isArray(entry)) {
+      entry.forEach((item) => rows.push(isObj(item)
+        ? Object.assign({}, item, { [nameKey]: item[nameKey] || key })
+        : { [nameKey]: key, detail: item }));
+    } else if (isObj(entry)) {
+      rows.push(Object.assign({}, entry,
+        { [nameKey]: entry[nameKey] || label(key) }));
+    } else if (!researchUnavailable(entry)) {
+      rows.push({ [nameKey]: label(key), value: entry,
+        status: value.status || null,
+        measured_at: value.measured_at || value.updated_at ||
+          value.generated_at || null });
+    }
+  });
+  return rows;
+}
+function researchStatisticRows(statistics) {
+  const summaryKeys = ["value", "mean", "median", "std_dev",
+    "standard_deviation", "min", "minimum", "max", "maximum",
+    "confidence_interval", "sample_size", "undefined_reason"];
+  const rows = [];
+  function collect(prefix, value, depth) {
+    if (Array.isArray(value)) {
+      value.forEach((item) => collect(prefix, item, depth + 1));
+      return;
+    }
+    if (!isObj(value)) {
+      if (!researchUnavailable(value))
+        rows.push({ metric: prefix || "Statistic", value: value });
+      return;
+    }
+    const isSummary = summaryKeys.some((k) => k in value) ||
+      !researchUnavailable(value.name) ||
+      !researchUnavailable(value.metric);
+    if (isSummary || depth >= 2) {
+      rows.push(Object.assign({}, value, {
+        metric: value.metric || value.name || prefix || "Statistic",
+      }));
+      return;
+    }
+    Object.keys(value).forEach((key) => {
+      if (["status", "generated_at", "updated_at", "data_origin",
+           "source", "note"].includes(key)) return;
+      collect(prefix ? prefix + " — " + label(key) : label(key),
+        value[key], depth + 1);
+    });
+  }
+  collect("", statistics, 0);
+  return rows;
+}
+function researchPlotUrl(plot) {
+  const url = isObj(plot) && typeof plot.url === "string"
+    ? plot.url.trim() : "";
+  if (/^\/api\/research\/plots\/[A-Za-z0-9._-]+\.svg(\?[A-Za-z0-9._~%&=+-]*)?$/
+      .test(url))
+    return url;
+  const name = researchPick(plot, ["name", "id", "plot", "title"]);
+  if (!researchUnavailable(name))
+    return "/api/research/plots/" +
+      encodeURIComponent(String(name).replace(/\.svg$/i, "")) + ".svg";
+  return null;
+}
+
+async function pageResearch() {
+  const loaded = await loadPageData("/api/research/workspace");
+  const data = isObj(loaded.data) ? loaded.data : {};
+  const experiments = researchList(data, "experiments");
+  const comparisons = researchList(data, "comparisons");
+  const definitions = researchList(data, "definitions");
+  const plots = researchList(data, "plots");
+  const statistics = isObj(data.statistics) || Array.isArray(data.statistics)
+    ? data.statistics : null;
+  const measurements = isObj(data.measurements) ||
+      Array.isArray(data.measurements) ? data.measurements : null;
+  const evidenceTrace = isObj(data.evidence_trace) ||
+      Array.isArray(data.evidence_trace) ? data.evidence_trace : null;
+  const unavailable = (what) => loaded.error
+    ? what + " unavailable: the research workspace could not be " +
+      "loaded, so nothing here can be read as a result."
+    : what + " unavailable: the API did not return this section. " +
+      "Missing values are unknown, not zero.";
+
+  /* Data origin stays visible on every render. Development fixture
+     data is labelled as such and never presented as measurement. */
+  const origin = researchPick(data,
+    ["data_origin", "data_kind", "origin", "source_kind"]);
+  const fixture = data.development_fixture === true ||
+    data.fixture === true ||
+    /fixture|development|synthetic|demo|simulat|training|mock/i
+      .test(String(origin || ""));
+  const originHtml = fixture
+    ? '<div class="panel research-origin"><strong>Development ' +
+      "fixture data.</strong> Records on this page are development " +
+      "fixture / training data (data origin: " +
+      esc(displayStatus(origin || "development_fixture")) +
+      "), not measured laboratory evidence. Do not use them as " +
+      "research results.</div>"
+    : '<div class="context-bar"><span>Data origin: <strong>' +
+      esc(researchUnavailable(origin)
+        ? "Unavailable — the API did not label where this data came " +
+          "from, so treat its provenance as unknown, not as " +
+          "measured evidence"
+        : displayStatus(origin)) + "</strong></span></div>";
+  const countText = (list) => list === null ? "Unavailable"
+    : String(list.length);
+  const countsHtml = '<div class="context-bar">' +
+    "<span>Experiments: <strong>" + esc(countText(experiments)) +
+    "</strong></span><span>Comparisons: <strong>" +
+    esc(countText(comparisons)) +
+    "</strong></span><span>Graphs: <strong>" +
+    esc(countText(plots)) + "</strong></span></div>";
+
+  const experimentSpec = [
+    ["experiment_id", ["experiment_id", "id"]],
+    ["objective", ["objective", "title", "name"]],
+    ["hypothesis", ["hypothesis"]],
+    ["configuration", ["configuration", "config",
+      "configuration_name", "hardware_config", "framework_config"]],
+    ["scenario", ["scenario", "approved_scenario", "scenario_name",
+      "scenario_id"]],
+    ["status", ["status", "state"]],
+    ["sample_size", ["sample_size", "sample_count", "repetitions",
+      "runs", "n"]],
+    ["created_at", ["created_at"]],
+    ["updated_at", ["updated_at", "started_at"]],
+  ];
+  const createForm = '<div class="panel"><h3>Create experiment</h3>' +
+    '<form class="inline" id="research-experiment-form">' +
+    '<label>Objective <input name="objective" required size="34" ' +
+    'placeholder="What this experiment must establish"></label>' +
+    '<label>Hypothesis <input name="hypothesis" required size="34" ' +
+    'placeholder="Expected result, stated before measuring"></label>' +
+    '<label>Configuration <input name="configuration" required ' +
+    'placeholder="Configuration under test"></label>' +
+    '<label>Scenario <input name="scenario" required ' +
+    'placeholder="Scenario name or reference"></label>' +
+    '<label>Baseline configuration ' +
+    '<input name="baseline_configuration" ' +
+    'placeholder="Optional, for A/B comparison"></label>' +
+    '<label>Repetitions <input name="repetitions" type="number" ' +
+    'min="1" step="1" placeholder="Optional"></label>' +
+    '<label>Notes <input name="notes" size="28" ' +
+    'placeholder="Optional"></label>' +
+    '<button class="btn primary" type="submit"' +
+    (loaded.error
+      ? ' disabled title="Research workspace could not be loaded"'
+      : "") + ">Create experiment</button>" +
+    (loaded.error
+      ? '<span class="disabled-reason">Unavailable until the ' +
+        "research workspace loads.</span>" : "") +
+    "</form>" +
+    note("Creating an experiment records the plan only. It does not " +
+      "run a live exercise; faculty approval is still required " +
+      "before any live work, and results appear only after " +
+      "measurements are recorded.") + "</div>";
+  const experimentsHtml = section("Experiment management",
+    createForm + table(researchRows(experiments, experimentSpec),
+      ["experiment_id", "objective", "hypothesis", "configuration",
+       "scenario", "status", "sample_size", "created_at", "updated_at"],
       null,
-      "No experiments recorded yet. Planned and finished " +
-        "experiments will appear here with their results.",
+      experiments === null ? unavailable("Experiments")
+        : "No experiments yet. Create one above; planned, running " +
+          "and finished experiments will appear here.",
       { id: "research-experiments", title: "Experiment",
-        source: "Research experiments" })));
+        source: "Research experiments", timeField: "created_at" }));
+
+  const comparisonsHtml = section("Configuration A/B comparison",
+    note("Configuration A and B are compared on the same metric. " +
+      "The fairness status says whether the two sides were measured " +
+      "under comparable conditions; a comparison without a fairness " +
+      "status is Unavailable, not fair by default.") +
+    table(researchComparisonRows(comparisons),
+      ["comparison", "configuration_a", "configuration_b", "metric",
+       "value_a", "value_b", "difference", "sample_size",
+       "fairness_status"],
+      null,
+      comparisons === null ? unavailable("Comparisons")
+        : "No A/B comparisons yet. Comparisons appear after two " +
+          "configurations have been measured on the same metric.",
+      { id: "research-comparisons", title: "Comparison",
+        source: "Research comparisons" }));
+
+  const measurementRows = researchEntryRows(measurements, "measurement",
+    ["status", "state", "generated_at", "updated_at", "measured_at",
+     "data_origin", "source", "note"]);
+  const measurementStatus = researchPick(
+    isObj(measurements) ? measurements : {}, ["status", "state"]) ||
+    researchPick(measurementRows.find((r) => isObj(r) &&
+      !researchUnavailable(r.status || r.state)) || {},
+      ["status", "state"]);
+  const liveNote = measurementRows.length &&
+      /live|running|active|measuring/i.test(String(measurementStatus || ""))
+    ? "Live measurement reported by the API (status: " +
+      displayStatus(measurementStatus) + ")."
+    : measurementRows.length
+      ? "Measurement status: " +
+        (researchUnavailable(measurementStatus)
+          ? "Unavailable — the API returned measurements but did " +
+            "not report whether measurement is live."
+          : displayStatus(measurementStatus) +
+            " — not reported as live.")
+      : "Live measurement status: Unavailable — no measurements " +
+        "have been reported.";
+  const measurementsHtml = section("Live measurement status",
+    note(liveNote + " Missing readings are Unavailable, not zero.") +
+    table(researchRows(measurementRows, [
+      ["measurement", ["measurement", "name", "metric", "title"]],
+      ["value", ["value", "reading", "mean"]],
+      ["unit", ["unit"]],
+      ["status", ["status", "state", "measurement_status"]],
+      ["source", ["source"]],
+      ["sample_size", ["sample_size", "sample_count", "samples", "n"]],
+      ["measured_at", ["measured_at", "updated_at", "timestamp",
+        "generated_at"]],
+    ]),
+      ["measurement", "value", "unit", "status", "source",
+       "sample_size", "measured_at"],
+      null,
+      measurements === null ? unavailable("Measurements")
+        : "No measurements yet. Readings appear here once an " +
+          "experiment records them.",
+      { id: "research-measurements", title: "Measurement",
+        source: "Research measurements" }));
+
+  const baselineRows = researchBaselineList(data, comparisons, statistics);
+  const baselineHtml = section("Baseline comparison",
+    note("Each configuration is shown against its recorded " +
+      "baseline. Without a baseline measurement there is nothing " +
+      "to compare against, so the section stays empty rather " +
+      "than inventing a reference value.") +
+    table(researchRows(baselineRows, [
+      ["baseline", ["baseline", "baseline_name",
+        "baseline_configuration", "configuration_a", "name"]],
+      ["compared_configuration", ["compared_configuration",
+        "configuration", "configuration_b", "candidate"]],
+      ["metric", ["metric", "metric_name"]],
+      ["baseline_value", ["baseline_value", "value_a", "baseline_mean"]],
+      ["value", ["value", "value_b", "candidate_value", "mean"]],
+      ["difference", ["difference", "delta", "effect"]],
+      ["status", ["status", "fairness_status", "state"]],
+      ["updated_at", ["updated_at", "measured_at", "generated_at"]],
+    ]),
+      ["baseline", "compared_configuration", "metric",
+       "baseline_value", "value", "difference", "status", "updated_at"],
+      null,
+      comparisons === null && !baselineRows.length
+        ? unavailable("Baseline comparison")
+        : "No baseline comparison yet. Record a baseline " +
+          "measurement, then measure a configuration against it.",
+      { id: "research-baseline", title: "Baseline comparison",
+        source: "Research baseline comparison" }));
+
+  const historical = (experiments || []).filter((row) => isObj(row) &&
+    (TERMINAL_STATUSES.includes(statusOf(row)) ||
+     !researchUnavailable(row.finished_at) ||
+     !researchUnavailable(row.completed_at) ||
+     !researchUnavailable(row.ended_at)));
+  const historicalHtml = section("Historical experiments",
+    table(researchRows(historical, [
+      ["experiment_id", ["experiment_id", "id"]],
+      ["objective", ["objective", "title", "name"]],
+      ["configuration", ["configuration", "config",
+        "configuration_name"]],
+      ["scenario", ["scenario", "scenario_name", "scenario_id"]],
+      ["status", ["status", "state"]],
+      ["result", ["result", "conclusion", "outcome"]],
+      ["sample_size", ["sample_size", "repetitions", "runs", "n"]],
+      ["finished_at", ["finished_at", "completed_at", "ended_at",
+        "updated_at"]],
+    ]),
+      ["experiment_id", "objective", "configuration", "scenario",
+       "status", "result", "sample_size", "finished_at"],
+      null,
+      experiments === null ? unavailable("Historical experiments")
+        : "No finished experiments yet. Completed, failed and " +
+          "stopped experiments will be kept here with their " +
+          "results.",
+      { id: "research-historical", title: "Historical experiment",
+        source: "Research experiments", timeField: "finished_at" }));
+
+  const statisticRows = researchStatisticRows(statistics);
+  const statisticsHtml = section("Statistical analysis summary",
+    note("Summary statistics exactly as returned by the API. A " +
+      "statistic that cannot be computed yet is Unavailable with " +
+      "its reason, never zero and never a perfect score.") +
+    table(researchRows(statisticRows, [
+      ["metric", ["metric", "name", "title"]],
+      ["value", ["value", "mean"]],
+      ["median", ["median"]],
+      ["std_dev", ["std_dev", "standard_deviation", "sd"]],
+      ["confidence_interval", ["confidence_interval", "ci", "ci_95"]],
+      ["sample_size", ["sample_size", "sample_count", "samples",
+        "n", "count", "n_pairs"]],
+      ["unit", ["unit"]],
+      ["status", ["status", "state"]],
+      ["undefined_reason", ["undefined_reason", "reason", "note"]],
+    ]),
+      ["metric", "value", "median", "std_dev", "confidence_interval",
+       "sample_size", "unit", "status", "undefined_reason"],
+      null,
+      statistics === null ? unavailable("Statistical analysis")
+        : "No statistics yet. Statistics appear after experiments " +
+          "record measurements with labelled outcomes.",
+      { id: "research-statistics", title: "Statistic",
+        source: "Research statistics" }) +
+    "<h3>Metric definitions</h3>" +
+    table(researchRows(definitions, [
+      ["name", ["name", "metric", "title"]],
+      ["definition", ["definition", "description", "meaning"]],
+      ["unit", ["unit"]],
+      ["method", ["method", "calculation", "formula"]],
+      ["source", ["source"]],
+    ]),
+      ["name", "definition", "unit", "method", "source"],
+      null,
+      definitions === null ? unavailable("Metric definitions")
+        : "No metric definitions returned. Definitions state what " +
+          "each metric means and how it is calculated.",
+      { id: "research-definitions", title: "Metric definition",
+        source: "Research definitions" }));
+
+  const evidenceRows = researchEntryRows(evidenceTrace, "record",
+    ["status", "generated_at", "updated_at", "data_origin", "source",
+     "note"]);
+  const evidenceHtml = section("Evidence inspection",
+    note("The evidence behind each result. Select a row to inspect " +
+      "the full record, or expand it in place; hashes and " +
+      "timestamps are shown as returned by the API.") +
+    table(researchRows(evidenceRows, [
+      ["record", ["record", "step", "name", "title", "experiment_id"]],
+      ["evidence_id", ["evidence_id", "id", "reference", "ref"]],
+      ["source", ["source"]],
+      ["status", ["status", "state"]],
+      ["sha256", ["sha256", "hash", "dataset_hash"]],
+      ["timestamp", ["timestamp", "created_at", "recorded_at",
+        "updated_at"]],
+      ["detail", ["detail", "human_description", "description",
+        "note"]],
+    ]),
+      ["record", "evidence_id", "source", "status", "sha256",
+       "timestamp", "detail"],
+      null,
+      evidenceTrace === null ? unavailable("Evidence trace")
+        : "No evidence trace yet. Evidence records appear here " +
+          "once experiments produce results that cite them.",
+      { id: "research-evidence", title: "Evidence record",
+        source: "Research evidence trace" }));
+
+  const plotFigures = (plots || []).map((plot) => {
+    const url = researchPlotUrl(plot);
+    if (!url) return "";
+    const name = researchVal(researchPick(plot,
+      ["name", "title", "id", "plot"]));
+    const description = researchPick(plot,
+      ["description", "caption", "detail"]);
+    return '<figure class="research-plot"><figcaption><strong>' +
+      esc(displayText(name)) + "</strong>" +
+      (researchUnavailable(description) ? ""
+        : " — " + esc(displayText(description))) +
+      '<br><span class="muted small mono">' + esc(url) +
+      '</span></figcaption><img src="' + esc(url) +
+      '" alt="Research graph: ' + esc(displayText(name)) +
+      '" loading="lazy"></figure>';
+  }).filter(Boolean);
+  const plotsHtml = section("Research graphs",
+    plotFigures.length
+      ? '<div class="research-plots">' + plotFigures.join("") + "</div>"
+      : stateBox("empty", plots === null
+          ? unavailable("Research graphs")
+          : plots.length
+            ? "Research graphs unavailable: the API returned plots " +
+              "without a usable graph endpoint."
+            : "No research graphs yet. Graphs are drawn by the API " +
+              "from recorded measurements and appear here once " +
+              "there is data to plot."));
+
+  const exportHtml = section("Dataset export",
+    '<div class="panel"><div class="research-export-links">' +
+    (loaded.error
+      ? '<span class="btn" aria-disabled="true">Download JSON ' +
+        'dataset</span><span class="btn" aria-disabled="true">' +
+        "Download CSV dataset</span>" +
+        '<span class="disabled-reason">Unavailable until the ' +
+        "research workspace loads.</span>"
+      : '<a class="btn" href="/api/research/export?format=json" ' +
+        'download>Download JSON dataset</a>' +
+        '<a class="btn" href="/api/research/export?format=csv" ' +
+        "download>Download CSV dataset</a>") +
+    "</div>" +
+    note("The export contains the dataset behind this page. Check " +
+      "the data-origin label in the file before using it" +
+      (fixture
+        ? ": this workspace currently holds development fixture " +
+          "data, not measured laboratory evidence."
+        : ".") +
+      " An empty workspace exports an empty dataset; missing " +
+      "values must stay Unavailable, not become zero.") + "</div>");
+
+  content(loadErrorBox(loaded.error, "Research workspace") +
+    pageSourceLine(data, "Research workspace records") +
+    originHtml + countsHtml +
+    note("Plan experiments, compare configurations fairly, and " +
+      "inspect the measurements, statistics and evidence behind " +
+      "each result. Every number keeps its source and data " +
+      "origin; anything not measured yet is Unavailable.") +
+    experimentsHtml + comparisonsHtml + measurementsHtml +
+    baselineHtml + historicalHtml + statisticsHtml + evidenceHtml +
+    plotsHtml + exportHtml);
+  wireForm("research-experiment-form", "research",
+    "Experiment created.", (body) => {
+      if (body.repetitions !== undefined) {
+        const repetitions = Number(body.repetitions);
+        if (isFinite(repetitions) && repetitions > 0)
+          body.repetitions = repetitions;
+        else delete body.repetitions;
+      }
+      return body;
+    }, "/api/research/experiments");
 }
 
 async function pageExerciseRun() {

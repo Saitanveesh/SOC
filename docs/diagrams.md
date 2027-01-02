@@ -178,3 +178,19 @@ flowchart TD
     M -.->|alerts and incidents| B
     M -.->|observed state| D
 ```
+
+## 7. Comparative research evaluation
+
+```mermaid
+flowchart TD
+    R[Real Cyber Range] --> C[Common Experimental Conditions]
+    C --> A[Conventional SIEM Workflow]
+    C --> B[Our Unified Framework]
+    A --> MA[Measured Results]
+    B --> MB[Measured Results]
+    G[Independent Ground Truth] --> E[Comparative Evaluation]
+    MA --> E
+    MB --> E
+    E --> S[Statistical Analysis]
+    S --> F[Research Findings]
+```
