@@ -366,3 +366,68 @@ class PresentationLayerTest(unittest.TestCase):
 
     def test_no_raw_json_validation_summary(self):
         self.assertNotIn("gaps_by_severity: JSON.stringify", self.js)
+
+
+class ResearchWorkspaceTest(unittest.TestCase):
+    """Research workspace page: contract routes, sections, honesty."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (WEB / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB / "styles.css").read_text(encoding="utf-8")
+        start = cls.js.index("async function pageResearch()")
+        end = cls.js.index("async function pageExerciseRun()")
+        cls.page = cls.js[start:end]
+
+    def test_workspace_api_contract(self):
+        for route in ('loadPageData("/api/research/workspace")',
+                      '"/api/research/experiments"',
+                      "/api/research/export?format=json",
+                      "/api/research/export?format=csv",
+                      "/api/research/plots/"):
+            self.assertIn(route, self.js, route)
+        # The old overview endpoint is no longer the research page.
+        self.assertNotIn('loadPageData("/api/research")', self.js)
+
+    def test_workspace_sections_in_order(self):
+        sections = [
+            "Experiment management",
+            "Configuration A/B comparison",
+            "Live measurement status",
+            "Baseline comparison",
+            "Historical experiments",
+            "Statistical analysis summary",
+            "Evidence inspection",
+            "Research graphs",
+            "Dataset export",
+        ]
+        positions = [self.page.index('section("' + name + '"')
+                     for name in sections]
+        self.assertEqual(positions, sorted(positions), sections)
+        self.assertIn("Metric definitions", self.page)
+
+    def test_create_experiment_form(self):
+        self.assertIn('id="research-experiment-form"', self.page)
+        for field in ("objective", "hypothesis", "configuration",
+                      "scenario"):
+            self.assertIn('name="' + field + '"', self.page, field)
+        self.assertIn('wireForm("research-experiment-form", "research"',
+                      self.page)
+
+    def test_fairness_and_unavailable_honesty(self):
+        self.assertIn("fairness_status", self.page)
+        self.assertIn("function researchFairness(", self.js)
+        self.assertIn('"Unavailable"', self.js)
+        self.assertIn("not zero", self.page)
+        self.assertIn("Development ", self.page)
+        self.assertIn("fixture data.", self.page)
+        self.assertIn("data_origin", self.page)
+        self.assertIn("not measured laboratory evidence", self.page)
+
+    def test_graphs_rendered_as_img_from_plot_endpoint(self):
+        self.assertIn("function researchPlotUrl(", self.js)
+        self.assertIn("<img src=", self.page)
+        self.assertIn("Research graph: ", self.page)
+        self.assertIn(".research-plot img", self.css)
+        self.assertIn(".chip.not_fair", self.css)
+        self.assertIn(".chip.development_fixture", self.css)

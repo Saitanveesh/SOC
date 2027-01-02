@@ -64,7 +64,7 @@ PAGE_ENDPOINTS = {
     "blueteam": ["/api/blueteam"],
     "exerciserun": ["/api/exercise-runs"],
     "training": ["/api/training"],
-    "research": ["/api/research"],
+    "research": ["/api/research/workspace"],
     "ai": ["/api/ai/evaluate", "/api/ai/evaluate-full",
            "/api/ai/simulations"],
     "reports": ["/api/exercises", "/api/evidence"],
