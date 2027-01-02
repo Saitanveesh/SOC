@@ -31,7 +31,16 @@ built around leakage prevention:
   ``faculty``); nobody else can mark a record verified. Comparison
   can require verified ground truth and refuses otherwise.
 * **Integrity.** Each payload is stored with a SHA-256 hash of its
-  canonical JSON, re-checked on every read.
+  canonical JSON, and each record with a ``record_hash`` over all
+  of its metadata (kind, source, exercise/instance linkage,
+  verification status, verifier, timestamps, item count) plus the
+  payload hash. Both are re-checked on every read, list, summary,
+  comparison and verification, so editing the stored source or
+  marking a record instructor-verified behind the store's back is
+  detected and refused, not laundered. The access log is
+  append-only (SQLite triggers refuse update/delete/replace).
+  Records written before ``record_hash`` existed have none and are
+  refused as integrity-unverifiable rather than trusted.
 
 Comparison returns confusion counts (TP/FP/FN, plus TN only when the
 caller supplies the universe of possible items -- without a universe
@@ -149,6 +158,22 @@ def _payload_hash(payload: Any) -> str:
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+_RECORD_HASH_FIELDS = (
+    "gt_id", "kind", "source", "title", "exercise_id", "instance_id",
+    "data_kind", "payload_hash", "item_count", "verification_status",
+    "verifier", "verifier_role", "recorded_by", "created_at",
+    "updated_at",
+)
+
+
+def _record_hash(fields: dict) -> str:
+    """SHA-256 over every metadata field plus the payload hash."""
+    canonical = {field: fields.get(field)
+                 for field in _RECORD_HASH_FIELDS}
+    return hashlib.sha256(
+        _canonical_json(canonical).encode("utf-8")).hexdigest()
+
+
 def _check_source(source: Any) -> str:
     label = _normalise_label(source)
     if label not in ALLOWED_SOURCES:
@@ -162,21 +187,27 @@ def _check_source(source: Any) -> str:
 
 
 def _check_nested_sources(payload: dict) -> None:
-    """Refuse payloads that embed system-under-evaluation output."""
-    candidates = [payload.get("source")]
-    items = payload.get("items")
-    if isinstance(items, list):
-        candidates.extend(
-            item.get("source") for item in items
-            if isinstance(item, dict))
-    for candidate in candidates:
-        label = _normalise_label(candidate)
-        if label and any(marker in label
-                         for marker in _FORBIDDEN_SOURCE_MARKERS):
-            raise GroundTruthError(
-                f"payload embeds source {candidate!r}, which is "
-                "output of the system under evaluation; ground "
-                "truth must be independent of it")
+    """Refuse payloads that embed system-under-evaluation output.
+
+    Every ``source`` attribution anywhere in the payload -- nested
+    objects and item sub-objects included -- is checked, so wrapping
+    detection output one level deeper does not slip it past.
+    """
+    stack: list[Any] = [payload]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            candidate = current.get("source")
+            label = _normalise_label(candidate)
+            if label and any(marker in label
+                             for marker in _FORBIDDEN_SOURCE_MARKERS):
+                raise GroundTruthError(
+                    f"payload embeds source {candidate!r}, which is "
+                    "output of the system under evaluation; ground "
+                    "truth must be independent of it")
+            stack.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
 
 
 def _check_verification(status: Any, verifier: Any,
@@ -258,6 +289,7 @@ class GroundTruthStore:
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._lock = threading.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(str(db_path),
                                      check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -280,7 +312,8 @@ class GroundTruthStore:
                     verifier_role TEXT,
                     recorded_by TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    record_hash TEXT
                 );
                 CREATE TABLE IF NOT EXISTS gt_access_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -292,13 +325,57 @@ class GroundTruthStore:
                     allowed INTEGER NOT NULL,
                     detail TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TRIGGER IF NOT EXISTS gt_access_log_no_update
+                BEFORE UPDATE ON gt_access_log
+                BEGIN
+                    SELECT RAISE(ABORT,
+                        'ground-truth access log is append-only');
+                END;
+                CREATE TRIGGER IF NOT EXISTS gt_access_log_no_delete
+                BEFORE DELETE ON gt_access_log
+                BEGIN
+                    SELECT RAISE(ABORT,
+                        'ground-truth access log is append-only');
+                END;
+                CREATE TRIGGER IF NOT EXISTS gt_access_log_no_replace
+                BEFORE INSERT ON gt_access_log
+                WHEN NEW.id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM gt_access_log WHERE id = NEW.id)
+                BEGIN
+                    SELECT RAISE(ABORT,
+                        'ground-truth access log is append-only: replace refused');
+                END;
                 """)
+            # Stores created before record_hash existed: add the
+            # column; their rows keep NULL and are refused as
+            # integrity-unverifiable on read, never trusted.
+            columns = {row[1] for row in self._conn.execute(
+                "PRAGMA table_info(gt_records)")}
+            if "record_hash" not in columns:
+                with self._conn:
+                    self._conn.execute(
+                        "ALTER TABLE gt_records"
+                        " ADD COLUMN record_hash TEXT")
 
     # -- lifecycle -----------------------------------------------------
 
     def close(self) -> None:
+        """Close the store. Safe to call more than once."""
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self._conn.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise GroundTruthError(
+                "ground-truth store is closed; no record can be "
+                "written or read through it")
 
     def __enter__(self) -> "GroundTruthStore":
         return self
@@ -341,6 +418,27 @@ class GroundTruthStore:
 
     @staticmethod
     def _metadata(row: sqlite3.Row) -> dict:
+        """Metadata for one row, after its integrity check.
+
+        The ``record_hash`` covers every metadata field and the
+        payload hash, so a stored source, verification status or
+        verifier edited behind the store's back is detected here --
+        on list and summary reads too, not only full reads.
+        """
+        fields = {field: row[field] for field in _RECORD_HASH_FIELDS}
+        stored_hash = row["record_hash"]
+        if not isinstance(stored_hash, str) or not stored_hash:
+            raise GroundTruthError(
+                f"ground-truth record {row['gt_id']!r} has no "
+                "record hash (it predates integrity hashing or the "
+                "hash was removed); it is integrity-unverifiable "
+                "and is refused, not trusted")
+        if _record_hash(fields) != stored_hash:
+            raise GroundTruthError(
+                f"ground-truth record {row['gt_id']!r} failed its "
+                "integrity check: stored metadata does not match "
+                "its recorded hash; the record was altered outside "
+                "the store")
         return {
             "gt_id": row["gt_id"],
             "kind": row["kind"],
@@ -351,6 +449,7 @@ class GroundTruthStore:
             "data_kind": row["data_kind"],
             "item_count": row["item_count"],
             "payload_hash": row["payload_hash"],
+            "record_hash": stored_hash,
             "verification_status": row["verification_status"],
             "verifier": row["verifier"],
             "verifier_role": row["verifier_role"],
@@ -362,13 +461,29 @@ class GroundTruthStore:
         }
 
     def _full_record(self, row: sqlite3.Row) -> dict:
-        payload = json.loads(row["payload_json"])
+        record = self._metadata(row)
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError) as exc:
+            raise GroundTruthError(
+                f"ground-truth record {row['gt_id']!r} failed its "
+                "integrity check: stored payload is not valid JSON"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise GroundTruthError(
+                f"ground-truth record {row['gt_id']!r} failed its "
+                "integrity check: stored payload is not an object")
         if _payload_hash(payload) != row["payload_hash"]:
             raise GroundTruthError(
                 f"ground-truth record {row['gt_id']!r} failed its "
                 "integrity check: stored payload does not match "
                 "its recorded hash")
-        record = self._metadata(row)
+        items, _duplicates = _item_set(payload, "payload items")
+        if len(items) != row["item_count"]:
+            raise GroundTruthError(
+                f"ground-truth record {row['gt_id']!r} failed its "
+                "integrity check: stored item_count "
+                f"{row['item_count']!r} does not match the payload")
         record["payload"] = payload
         return record
 
@@ -397,6 +512,7 @@ class GroundTruthStore:
         scores against. The payload itself is not echoed back --
         reading it requires an evaluation-purpose ``get_record``.
         """
+        self._require_open()
         if kind not in RECORD_KINDS:
             raise GroundTruthError(
                 "kind must be one of: " + ", ".join(RECORD_KINDS))
@@ -421,8 +537,25 @@ class GroundTruthStore:
             raise GroundTruthError(
                 "gt_id must start alphanumeric and contain only "
                 "letters, digits, '.', '_' or '-' (max 128 chars)")
+        for field, value in (("title", title),
+                             ("recorded_by", recorded_by)):
+            if not isinstance(value, str):
+                raise GroundTruthError(f"{field} must be text")
         items, _duplicates = _item_set(payload, "payload items")
         now = _now()
+        fields = {
+            "gt_id": gt_id, "kind": kind, "source": source_label,
+            "title": title.strip(),
+            "exercise_id": _optional_text(exercise_id, "exercise_id"),
+            "instance_id": _optional_text(instance_id, "instance_id"),
+            "data_kind": data_kind,
+            "payload_hash": _payload_hash(payload),
+            "item_count": len(items),
+            "verification_status": status,
+            "verifier": verifier_text, "verifier_role": role,
+            "recorded_by": recorded_by.strip(),
+            "created_at": now, "updated_at": now,
+        }
         with self._lock:
             try:
                 with self._conn:
@@ -431,19 +564,16 @@ class GroundTruthStore:
                         " title, exercise_id, instance_id, data_kind,"
                         " payload_json, payload_hash, item_count,"
                         " verification_status, verifier, verifier_role,"
-                        " recorded_by, created_at, updated_at)"
+                        " recorded_by, created_at, updated_at,"
+                        " record_hash)"
                         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
-                        " ?, ?, ?, ?)",
-                        (gt_id, kind, source_label,
-                         title.strip() if isinstance(title, str) else "",
-                         _optional_text(exercise_id, "exercise_id"),
-                         _optional_text(instance_id, "instance_id"),
+                        " ?, ?, ?, ?, ?)",
+                        (gt_id, kind, source_label, fields["title"],
+                         fields["exercise_id"], fields["instance_id"],
                          data_kind, payload_json,
-                         _payload_hash(payload), len(items), status,
-                         verifier_text, role,
-                         recorded_by.strip()
-                         if isinstance(recorded_by, str) else "",
-                         now, now))
+                         fields["payload_hash"], len(items), status,
+                         verifier_text, role, fields["recorded_by"],
+                         now, now, _record_hash(fields)))
             except sqlite3.IntegrityError as exc:
                 raise GroundTruthError(
                     f"ground-truth record {gt_id!r} already exists; "
@@ -482,18 +612,39 @@ class GroundTruthStore:
                       status: str = "verified") -> dict:
         """Set verification status; 'verified' needs an instructor.
 
-        Returns metadata only. The change is access-logged.
+        The stored record must pass its integrity checks first: a
+        tampered payload or metadata is refused, never laundered
+        into a verified record by re-hashing it. Returns metadata
+        only. The change (or refusal) is access-logged.
         """
+        self._require_open()
         checked, verifier_text, role = _check_verification(
             status, verifier, verifier_role)
         with self._lock:
-            self._fetch_row(gt_id)
+            try:
+                current = self._full_record(self._fetch_row(gt_id))
+            except GroundTruthError as exc:
+                self._log(actor=verifier_text or "", purpose=None,
+                          action="verify_record", gt_id=gt_id,
+                          allowed=False, detail=str(exc))
+                raise
+            now = _now()
+            fields = {field: current[field]
+                      for field in _RECORD_HASH_FIELDS}
+            fields.update({
+                "verification_status": checked,
+                "verifier": verifier_text,
+                "verifier_role": role,
+                "updated_at": now,
+            })
             with self._conn:
                 self._conn.execute(
                     "UPDATE gt_records SET verification_status = ?,"
                     " verifier = ?, verifier_role = ?,"
-                    " updated_at = ? WHERE gt_id = ?",
-                    (checked, verifier_text, role, _now(), gt_id))
+                    " updated_at = ?, record_hash = ?"
+                    " WHERE gt_id = ?",
+                    (checked, verifier_text, role, now,
+                     _record_hash(fields), gt_id))
             self._log(actor=verifier_text or "", purpose=None,
                       action="verify_record", gt_id=gt_id, allowed=True,
                       detail=f"status={checked} role={role}")
@@ -504,6 +655,7 @@ class GroundTruthStore:
     def get_record(self, gt_id: str, *, purpose: str,
                    actor: str = "") -> dict:
         """Full record including payload. Evaluation purpose only."""
+        self._require_open()
         with self._lock:
             self._require_evaluation(purpose=purpose, actor=actor,
                                      action="get_record", gt_id=gt_id)
@@ -523,6 +675,7 @@ class GroundTruthStore:
                      exercise_id: str | None = None,
                      verification_status: str | None = None) -> list[dict]:
         """Metadata for matching records (never payloads)."""
+        self._require_open()
         with self._lock:
             self._require_evaluation(purpose=purpose, actor=actor,
                                      action="list_records")
@@ -538,22 +691,44 @@ class GroundTruthStore:
             rows = self._conn.execute(
                 f"SELECT * FROM gt_records{where}"
                 " ORDER BY created_at, gt_id", params).fetchall()
+            try:
+                # Integrity-check every row before returning any:
+                # forged metadata must not ride along in a list.
+                records = [self._metadata(row) for row in rows]
+            except GroundTruthError as exc:
+                self._log(actor=actor, purpose=purpose,
+                          action="list_records", gt_id=None,
+                          allowed=False, detail=str(exc))
+                raise
             self._log(actor=actor, purpose=purpose,
                       action="list_records", gt_id=None, allowed=True,
                       detail=f"returned={len(rows)}")
-            return [self._metadata(row) for row in rows]
+            return records
 
     def summary(self, *, purpose: str, actor: str = "") -> dict:
         """Counts by kind/verification status. Evaluation only."""
+        self._require_open()
         with self._lock:
             self._require_evaluation(purpose=purpose, actor=actor,
                                      action="summary")
-            by_kind = dict(self._conn.execute(
-                "SELECT kind, COUNT(*) FROM gt_records"
-                " GROUP BY kind").fetchall())
-            by_status = dict(self._conn.execute(
-                "SELECT verification_status, COUNT(*) FROM gt_records"
-                " GROUP BY verification_status").fetchall())
+            rows = self._conn.execute(
+                "SELECT * FROM gt_records").fetchall()
+            try:
+                # Counts over forged metadata would be fabricated
+                # results; verify every record first.
+                records = [self._metadata(row) for row in rows]
+            except GroundTruthError as exc:
+                self._log(actor=actor, purpose=purpose,
+                          action="summary", gt_id=None,
+                          allowed=False, detail=str(exc))
+                raise
+            by_kind: dict[str, int] = {}
+            by_status: dict[str, int] = {}
+            for record in records:
+                by_kind[record["kind"]] = \
+                    by_kind.get(record["kind"], 0) + 1
+                by_status[record["verification_status"]] = \
+                    by_status.get(record["verification_status"], 0) + 1
             self._log(actor=actor, purpose=purpose, action="summary",
                       gt_id=None, allowed=True)
             return {
@@ -573,6 +748,7 @@ class GroundTruthStore:
         Reading the log is itself an evaluation-purpose read and is
         logged (the entry for this read appears in later reads).
         """
+        self._require_open()
         if isinstance(limit, bool) or not isinstance(limit, int) \
                 or not 1 <= limit <= 10000:
             raise GroundTruthError("limit must be an integer 1..10000")
@@ -604,6 +780,8 @@ class GroundTruthStore:
         universe: Any = None,
         require_verified: bool = False,
         include_item_detail: bool = False,
+        expected_exercise_id: str | None = None,
+        expected_instance_id: str | None = None,
     ) -> dict:
         """Score observed items against one ground-truth record.
 
@@ -615,8 +793,16 @@ class GroundTruthStore:
         ``undefined_reason``. With ``require_verified=True`` an
         unverified record is refused (and the refusal logged).
         Item identities are returned only with
-        ``include_item_detail=True``.
+        ``include_item_detail=True``. With
+        ``expected_exercise_id`` / ``expected_instance_id`` the
+        record must be linked to that exercise/instance; an
+        unlinked or differently linked record is mismatched ground
+        truth for this experiment and comparison is refused (and
+        logged). A ``universe`` that does not contain every truth
+        and observed item is inconsistent and likewise refused,
+        rather than producing a meaningless TN count.
         """
+        self._require_open()
         with self._lock:
             self._require_evaluation(
                 purpose=purpose, actor=actor,
@@ -630,12 +816,31 @@ class GroundTruthStore:
                         f"{record['verification_status']}, not "
                         "instructor-verified; comparison with "
                         "require_verified=True is refused")
+                for field, expected in (
+                        ("exercise_id", expected_exercise_id),
+                        ("instance_id", expected_instance_id)):
+                    if expected is not None and \
+                            record[field] != _require_text(
+                                expected, f"expected_{field}"):
+                        raise AccessRefusedError(
+                            f"ground-truth record {gt_id!r} is "
+                            f"linked to {field}={record[field]!r}, "
+                            f"not {expected!r}; it is mismatched "
+                            "ground truth for this experiment and "
+                            "comparison is refused")
                 truth, truth_dupes = _item_set(record["payload"],
                                                "ground truth items")
                 seen, seen_dupes = _item_set(observed, "observed")
                 universe_set = None
                 if universe is not None:
                     universe_set, _ = _item_set(universe, "universe")
+                    outside = (truth | seen) - universe_set
+                    if outside:
+                        raise GroundTruthError(
+                            "universe does not contain "
+                            f"{len(outside)} truth/observed item(s); "
+                            "true negatives against an inconsistent "
+                            "universe would be meaningless")
             except GroundTruthError as exc:
                 self._log(actor=actor, purpose=purpose,
                           action="compare_to_ground_truth", gt_id=gt_id,

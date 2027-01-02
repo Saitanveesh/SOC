@@ -17,11 +17,21 @@ if [ -f "$ROOT/web/index.html" ] && [ -f "$ROOT/web/app.js" ] && [ -f "$ROOT/web
 if [ ! -f "$DATA_DIR/soc.env" ] || ! grep -q '{{' "$DATA_DIR/soc.env"; then
   ok "no placeholder in env file"; else bad "no placeholder in env file"; fi
 if [ -d "$DATA_DIR" ]; then ok "data directory"; else bad "data directory"; fi
-if [ -f "$ROOT/deployment/checksums.sha256" ]; then
+# Package tree (manifest.json at the root): the offline manifest is
+# authoritative. A checksums.sha256 generated over the source
+# checkout names files the package does not carry, so it must not
+# fail an extracted tree. --dev here only means missing installer
+# slots warn at install-check time; laboratory readiness still
+# requires verify-offline-package.py without --dev.
+if [ -f "$ROOT/manifest.json" ]; then
+  if python3 "$ROOT/deployment/offline-package/verify-offline-package.py" \
+      "$ROOT/manifest.json" --root "$ROOT" --package --dev; then
+    ok "offline package manifest"; else bad "offline package manifest"; fi
+elif [ -f "$ROOT/deployment/checksums.sha256" ]; then
   if (cd "$ROOT" && python3 deployment/verify-packages.py verify deployment/checksums.sha256); then
     ok "file checksums"; else bad "file checksums"; fi
 else
-  echo "SKIP file checksums (deployment/checksums.sha256 not generated yet)"
+  echo "SKIP file checksums (no manifest.json or deployment/checksums.sha256 yet)"
 fi
 if [ "$FAIL" -eq 0 ]; then echo "Verification passed."; else echo "Verification FAILED - see above." >&2; fi
 exit "$FAIL"

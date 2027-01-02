@@ -110,7 +110,11 @@ METRIC_DEFINITIONS = {
                    "analysts' decision marginals",
         "boundary": "Two analysts deciding the same cases "
                     "independently. Cases missing either decision "
-                    "are excluded and counted. Kappa corrects for "
+                    "are excluded and counted; decision labels "
+                    "match case-insensitively, an identical repeat "
+                    "of a case counts once, and a conflicting "
+                    "repeat is refused rather than overwritten. "
+                    "Kappa corrects for "
                     "agreement expected from each analyst's "
                     "overall decision rates; it is undefined when "
                     "chance agreement is 1 (both analysts always "
@@ -162,12 +166,15 @@ METRIC_DEFINITIONS = {
         "boundary": "Probes measure the protected service from "
                     "a recorded vantage point. Latency means use "
                     "successful probes only. Downtime needs probe "
-                    "timestamps and a later probe after the last "
-                    "failure; without them downtime is "
-                    "unavailable, never zero.",
+                    "timestamps, a later probe after the last "
+                    "failure, and no excluded probes that could "
+                    "hide or bound an outage; without them "
+                    "downtime is unavailable, never zero (all "
+                    "probes succeeding is a measured zero).",
         "unit": "ratio (availability), seconds (downtime), "
                 "milliseconds (latency)",
-        "direction": "degradation and downtime lower is better",
+        "direction": "degradation higher (closer to zero) is "
+                     "better; downtime and latency lower is better",
         "unavailable_when": "a phase has no probes, or downtime "
                             "cannot be bounded from timestamps",
     },
@@ -715,6 +722,15 @@ def _decision_pairs(records: Any,
     pairs: list[tuple[str, str]] = []
     excluded = 0
     grouped: dict[str, dict[str, str]] = {}
+    paired_cases: dict[str, tuple[str, str]] = {}
+
+    def normalised(decision: Any) -> str | None:
+        # Decision labels are categories; case/whitespace variants
+        # of one label are the same decision, not a disagreement.
+        if isinstance(decision, str) and decision.strip():
+            return decision.strip().casefold()
+        return None
+
     for record in rows:
         decision_a = record.get("analyst_a_decision",
                                 record.get("decision_a"))
@@ -726,23 +742,45 @@ def _decision_pairs(records: Any,
                 and len(record["decisions"]) == 2:
             decision_a, decision_b = record["decisions"]
         if decision_a is not None or decision_b is not None:
-            if isinstance(decision_a, str) and decision_a.strip() \
-                    and isinstance(decision_b, str) \
-                    and decision_b.strip():
-                pairs.append((decision_a.strip(),
-                              decision_b.strip()))
+            pair_a, pair_b = normalised(decision_a), \
+                normalised(decision_b)
+            if pair_a is not None and pair_b is not None:
+                pair = (pair_a, pair_b)
+                case_id = record.get("case_id")
+                if isinstance(case_id, str) and case_id.strip():
+                    # One case is one unit: an identical repeat is
+                    # a duplicate, a conflicting repeat is a data
+                    # error -- neither may silently inflate or
+                    # overwrite the sample.
+                    if case_id.strip() in paired_cases:
+                        if paired_cases[case_id.strip()] != pair:
+                            raise ValueError(
+                                f"case {case_id.strip()!r} has "
+                                "conflicting paired decisions: "
+                                f"{paired_cases[case_id.strip()]} "
+                                f"and {pair}")
+                        excluded += 1
+                        continue
+                    paired_cases[case_id.strip()] = pair
+                pairs.append(pair)
             else:
                 excluded += 1
             continue
         case_id = record.get("case_id")
         analyst_id = record.get("analyst_id")
-        decision = record.get("decision")
+        decision = normalised(record.get("decision"))
         if isinstance(case_id, str) and case_id.strip() \
                 and isinstance(analyst_id, str) \
-                and analyst_id.strip() \
-                and isinstance(decision, str) and decision.strip():
-            grouped.setdefault(case_id.strip(), {})[
-                analyst_id.strip()] = decision.strip()
+                and analyst_id.strip() and decision is not None:
+            case_decisions = grouped.setdefault(case_id.strip(), {})
+            previous = case_decisions.setdefault(
+                analyst_id.strip(), decision)
+            if previous != decision:
+                raise ValueError(
+                    f"analyst {analyst_id.strip()!r} has "
+                    f"conflicting decisions for case "
+                    f"{case_id.strip()!r}: {previous!r} and "
+                    f"{decision!r}; refusing to keep only the last")
         else:
             excluded += 1
     if grouped:
@@ -1021,6 +1059,23 @@ def availability_impact(probes: Any, *, data_kind: str,
     rows = [_probe(record, index, start, end)
             for index, record in enumerate(
                 _records(probes, "probes", data_kind=kind))]
+    seen_probes: dict[str, tuple] = {}
+    deduplicated = []
+    for row in rows:
+        probe_id = row["probe_id"]
+        if isinstance(probe_id, str) and probe_id.strip():
+            fingerprint = (row["phase"], row["available"],
+                           row["timestamp"], row["latency_ms"])
+            if probe_id.strip() in seen_probes:
+                if seen_probes[probe_id.strip()] != fingerprint:
+                    raise ValueError(
+                        f"probe {probe_id.strip()!r} is recorded "
+                        "twice with conflicting results; refusing "
+                        "to count both")
+                continue  # identical repeat: one probe, one unit
+            seen_probes[probe_id.strip()] = fingerprint
+        deduplicated.append(row)
+    rows = deduplicated
     usable = [row for row in rows
               if row["phase"] is not None
               and row["available"] is not None]
@@ -1091,7 +1146,19 @@ def availability_impact(probes: Any, *, data_kind: str,
         downtime, downtime_reason = None, (
             "no usable probes supplied, so downtime is "
             "unavailable (not zero)")
-    elif not failed and len(timed) == len(usable):
+    elif excluded:
+        # An excluded probe (unknown phase or result) may itself
+        # be a failure, or may bound an outage earlier than the
+        # next usable probe; either way the gap sum is not the
+        # observed downtime. The lower bound still stands.
+        downtime, downtime_reason = None, (
+            f"{excluded} probe(s) were excluded as unusable, so "
+            "downtime cannot be bounded from the usable probes "
+            "alone; observed_minimum_downtime_seconds is a "
+            "lower bound")
+    elif not any(not row["available"] for row in usable):
+        # Every usable probe succeeded: observed downtime is a
+        # measured zero whether or not probes were timestamped.
         downtime, downtime_reason = 0.0, None
     elif not timed or len(timed) < len(usable):
         downtime, downtime_reason = None, (

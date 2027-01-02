@@ -43,6 +43,7 @@ EXPECTED_METRICS = {
     "twin_sync_latency", "twin_state_accuracy",
     "defensive_effectiveness", "cpu_percent", "memory_mb",
     "throughput", "storage_bytes",
+    "time_to_correct_verified_resolution",
 }
 
 

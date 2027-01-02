@@ -669,6 +669,7 @@ class Domain:
     exercise_runs: Any = None
     experiments: Any = None
     ground_truth: Any = None
+    methodology: Any = None
     mock_services: list[str] = field(default_factory=list)
     mode: str = "development"
     lab_config: Any = None
@@ -788,6 +789,10 @@ def load_domain(
 
     experiments = ExperimentEngine(db_path)
     ground_truth = GroundTruthStore(db_path)
+    from .methodology_store import MethodologyStore
+
+    methodology = MethodologyStore(
+        db_path, laboratory=lab_config.mode == "laboratory")
     adapters = build_adapters(
         lab_config, db_path, platform=platform, store=store
     )
@@ -820,6 +825,7 @@ def load_domain(
         exercise_runs=exercise_runs,
         experiments=experiments,
         ground_truth=ground_truth,
+        methodology=methodology,
         mock_services=mocks,
     )
 
@@ -2850,79 +2856,54 @@ class SOCApplication:
         return "lab" if self.laboratory else "synthetic"
 
     def _research_methodology(self):
-        """Methodology strengthening state, honest when unrecorded.
+        """Methodology state from real records (QA defect D9).
 
-        The independent evidence collector, protocol freeze, blinded
-        evaluation and negative-result records exist as enforced
-        software; until laboratory records are created their state
-        is unavailable, never invented.
+        Collector, protocol, blinded-evaluation, consent and
+        negative-result state come from the persisted methodology
+        store; with no records they are unavailable with a reason,
+        never invented and never zero-filled.
         """
         from .comparative import ablation_matrix, component_configurations
         from .methodology_metrics import metric_definitions
 
-        unavailable = lambda reason: {  # noqa: E731
-            "value": None, "status": "unavailable",
-            "undefined_reason": reason}
+        store = getattr(self.domain, "methodology", None)
+        if store is not None:
+            state = store.status()
+        else:
+            unavailable = lambda reason: {  # noqa: E731
+                "value": None, "status": "unavailable",
+                "undefined_reason": reason}
+            state = {
+                "evidence_collector": unavailable(
+                    "methodology store is not connected"),
+                "protocol": {"freeze_status": "none_recorded",
+                             "protocols": 0},
+                "blinded_evaluation": unavailable(
+                    "methodology store is not connected"),
+                "human_subjects": unavailable(
+                    "methodology store is not connected"),
+                "negative_results": {"records": [], "count": 0},
+                "legitimate_activity": unavailable(
+                    "methodology store is not connected"),
+                "availability_impact": unavailable(
+                    "methodology store is not connected"),
+            }
         return {
             "objective": (
                 "Determine scientifically where the framework "
                 "performs better, where it does not, and why. "
                 "The objective is not to prove superiority."),
-            "evidence_collector": {
-                "status": "not_connected",
-                "note": "Independent write-once collector with "
-                        "hash-chained original telemetry is "
-                        "implemented; no laboratory collector "
-                        "records exist yet.",
-                "records": unavailable(
-                    "no laboratory collector records yet"),
-                "overhead": unavailable(
-                    "collector overhead is measured when the "
-                    "collector runs in the laboratory"),
-                "reference_store": (
-                    "evaluation-only; cannot influence "
-                    "detection, analysis or recommendations"),
-            },
+            **state,
             "component_configurations": component_configurations(),
             "ablation_rows": len(
                 ablation_matrix(mode="both").get("rows", [])),
-            "protocol": {
-                "freeze_status": "not_frozen",
-                "note": "The evaluation protocol must be frozen "
-                        "and approved before final results are "
-                        "collected. Development and pilot data "
-                        "stay separate from final data.",
-                "data_origins": ["development", "pilot", "final"],
-            },
-            "blinded_evaluation": unavailable(
-                "no blinded evaluation recorded yet; scoring "
-                "hides configuration identity until scores lock"),
-            "human_subjects": {
-                "institutional_approval": unavailable(
-                    "approval record required before analyst "
-                    "tasks can be marked final"),
-                "participant_consent": unavailable(
-                    "consent record required per participant"),
-                "analyst_experience": unavailable(
-                    "recorded per analyst before final tasks"),
-            },
-            "negative_results": {
-                "records": [],
-                "note": "Failed experiments, incorrect "
-                        "conclusions, missing measurements and "
-                        "negative results are recorded and "
-                        "retained; exclusion needs a reason and "
-                        "a sensitivity note.",
-            },
-            "legitimate_activity": unavailable(
-                "no legitimate-activity windows recorded yet; "
-                "false alerts are measured against them"),
-            "availability_impact": unavailable(
-                "no defensive-response availability probes "
-                "recorded yet"),
-            "sample_size": unavailable(
-                "final sample size is estimated from pilot "
-                "variance after pilot measurements"),
+            "sample_size": {
+                "value": None, "status": "unavailable",
+                "undefined_reason":
+                    "final sample size is estimated from pilot "
+                    "variance after pilot measurements; the "
+                    "estimate and its assumptions are recorded "
+                    "on the frozen protocol"},
             "methodology_metrics": [
                 {"metric": name, **definition}
                 for name, definition in sorted(
@@ -2933,6 +2914,195 @@ class SOCApplication:
                 "a standalone analysis script; development, "
                 "pilot and final data are never pooled."),
         }
+
+    # -- methodology records (collector / protocol / blinded) ----------
+    # Writes are faculty/admin only (allowed=, since faculty and
+    # analyst share a rank). Sealed blinded mappings and reference
+    # observations are never returned by these routes.
+
+    def _methodology_store(self):
+        store = getattr(self.domain, "methodology", None)
+        if store is None:
+            raise ApiError(503, "methodology store is not connected")
+        return store
+
+    def _methodology_status(self, ctx: _Context):
+        return 200, self._research_methodology(), None
+
+    def _collector_append(self, ctx: _Context):
+        body = ctx.body
+        raw = body.get("raw")
+        if not isinstance(raw, str) or not raw:
+            raise ApiError(400, "raw telemetry text is required")
+        record = self._mutate(
+            ctx, "collector_append", str(body.get("source") or ""),
+            lambda: self._methodology_store().collector.append(
+                raw, source=str(body.get("source") or ""),
+                received_at=body.get("received_at"),
+                record_id=body.get("record_id")))
+        return 201, {
+            "record_id": record.record_id,
+            "sequence": record.sequence,
+            "source": record.source,
+            "received_at": record.received_at,
+            "content_hash": record.content_hash,
+            "entry_hash": record.entry_hash,
+        }, None
+
+    def _collector_list(self, ctx: _Context):
+        collector = self._methodology_store().collector
+        records = [{
+            "record_id": r.record_id, "sequence": r.sequence,
+            "source": r.source, "received_at": r.received_at,
+            "content_hash": r.content_hash,
+            "entry_hash": r.entry_hash,
+        } for r in collector.list_records()]
+        return 200, {"records": records,
+                     "status": self._methodology_store()
+                     .collector_status()}, None
+
+    def _collector_verify(self, ctx: _Context):
+        return 200, self._methodology_store().collector_status(), None
+
+    def _protocol_create(self, ctx: _Context):
+        body = ctx.body
+        result = self._mutate(
+            ctx, "protocol_create", str(body.get("protocol_id") or ""),
+            lambda: self._methodology_store().create_protocol(
+                body.get("protocol_id"), body.get("title"),
+                body.get("content") or {}, created_by=ctx.actor))
+        return 201, result, None
+
+    def _protocol_list(self, ctx: _Context):
+        return 200, {"protocols":
+                     self._methodology_store().list_protocols()}, None
+
+    def _protocol_get(self, ctx: _Context):
+        protocol = self._methodology_store().require_protocol(
+            ctx.params["id"])
+        return 200, protocol.to_dict(), None
+
+    def _protocol_mutate(self, ctx: _Context, action, operation):
+        result = self._mutate(
+            ctx, action, ctx.params["id"],
+            lambda: self._methodology_store().mutate_protocol(
+                ctx.params["id"], operation))
+        return 200, result, None
+
+    def _protocol_freeze(self, ctx: _Context):
+        return self._protocol_mutate(
+            ctx, "protocol_freeze",
+            lambda p: p.freeze(approver=ctx.actor))
+
+    def _protocol_amend(self, ctx: _Context):
+        body = ctx.body
+        return self._protocol_mutate(
+            ctx, "protocol_amend",
+            lambda p: p.amend(body.get("changes") or {},
+                              changed_by=ctx.actor,
+                              reason=body.get("reason") or ""))
+
+    def _protocol_approve(self, ctx: _Context):
+        return self._protocol_mutate(
+            ctx, "protocol_approve",
+            lambda p: p.approve(approver=ctx.actor))
+
+    def _blinded_create(self, ctx: _Context):
+        body = ctx.body
+        status, result, _ = self._protocol_mutate(
+            ctx, "blinded_evaluation_create",
+            lambda p: p.create_blinded_evaluation(
+                body.get("evaluation_id"),
+                body.get("config_ids") or [],
+                created_by=ctx.actor, seed=body.get("seed")))
+        return 201, result, None
+
+    def _blinded_get(self, ctx: _Context):
+        protocol = self._methodology_store().require_protocol(
+            ctx.params["id"])
+        return 200, protocol.get_blinded_evaluation(
+            ctx.params["eid"]), None
+
+    def _blinded_score(self, ctx: _Context):
+        body = ctx.body
+        status, result, _ = self._protocol_mutate(
+            ctx, "blinded_score",
+            lambda p: p.record_score(
+                ctx.params["eid"], body.get("blinded_label"),
+                analyst_id=body.get("analyst_id") or ctx.actor,
+                score=body.get("score")))
+        return 201, result, None
+
+    def _blinded_lock(self, ctx: _Context):
+        return self._protocol_mutate(
+            ctx, "blinded_lock",
+            lambda p: p.lock_scores(ctx.params["eid"],
+                                    locked_by=ctx.actor))
+
+    def _blinded_unblind(self, ctx: _Context):
+        return self._protocol_mutate(
+            ctx, "blinded_unblind",
+            lambda p: p.unblind(ctx.params["eid"],
+                                requested_by=ctx.actor))
+
+    def _protocol_record(self, ctx: _Context, action, operation):
+        status, result, _ = self._protocol_mutate(
+            ctx, action, operation)
+        return 201, result, None
+
+    def _analyst_experience(self, ctx: _Context):
+        b = ctx.body
+        return self._protocol_record(
+            ctx, "analyst_experience",
+            lambda p: p.record_analyst_experience(
+                b.get("analyst_id"),
+                years_experience=b.get("years_experience"),
+                role=b.get("role") or "",
+                prior_systems=b.get("prior_systems"),
+                training=b.get("training"), recorded_by=ctx.actor))
+
+    def _institutional_approval(self, ctx: _Context):
+        b = ctx.body
+        return self._protocol_record(
+            ctx, "institutional_approval",
+            lambda p: p.record_institutional_approval(
+                b.get("approval_id"), institution=b.get("institution"),
+                approved_by=ctx.actor, scope=b.get("scope"),
+                valid_until=b.get("valid_until")))
+
+    def _participant_consent(self, ctx: _Context):
+        b = ctx.body
+        return self._protocol_record(
+            ctx, "participant_consent",
+            lambda p: p.record_participant_consent(
+                b.get("participant_id"),
+                consent_given=b.get("consent_given"),
+                method=b.get("method") or "",
+                approval_id=b.get("approval_id")))
+
+    def _outcome_record(self, ctx: _Context):
+        b = ctx.body
+        return self._protocol_record(
+            ctx, "outcome_record",
+            lambda p: p.record_outcome(
+                b.get("id") or b.get("record_id"),
+                b.get("record_type"),
+                experiment_ref=b.get("experiment_ref"),
+                description=b.get("description"),
+                data_origin=b.get("data_origin") or "development",
+                recorded_by=ctx.actor))
+
+    def _methodology_record_create(self, ctx: _Context, kind):
+        record = dict(ctx.body)
+        record.setdefault("recorded_by", ctx.actor)
+        result = self._mutate(
+            ctx, f"{kind}_create", str(record.get("id") or ""),
+            lambda: self._methodology_store().add_record(kind, record))
+        return 201, result, None
+
+    def _methodology_record_list(self, ctx: _Context, kind):
+        return 200, {"records":
+                     self._methodology_store().list_records(kind)}, None
 
     def _research_workspace(self, ctx: _Context):
         from .comparative import configuration_definitions
@@ -2964,16 +3134,13 @@ class SOCApplication:
         return 200, {
             "experiments": experiments,
             "configurations": configuration_definitions(),
-            "comparisons": [{
-                "left_configuration": "A",
-                "right_configuration": "B",
-                "metric": "paired trial measurements",
-                "fairness_status": "unavailable",
-                "sample_size": 0,
-                "note": "No paired A/B trials recorded yet. "
-                        "Fairness is checked when trials exist; "
-                        "it is never assumed.",
-            }],
+            # No placeholder comparison row: the count must be
+            # real (QA defect D2). Fairness is checked when
+            # paired trials exist; it is never assumed.
+            "comparisons": [],
+            "comparisons_note": (
+                "No paired A/B trials recorded yet. Fairness is "
+                "checked when trials exist; it is never assumed."),
             "statistics": {
                 name: {
                     "value": None,
@@ -3667,6 +3834,83 @@ class SOCApplication:
             self._ground_truth_list, allowed=("faculty", "admin"))
         add("POST", r"/api/research/ground-truth/compare", None,
             self._ground_truth_compare, allowed=("faculty", "admin"))
+        # Methodology records: writes faculty/admin only; sealed
+        # blinded mappings are never served.
+        add("GET", r"/api/research/methodology", "viewer",
+            self._methodology_status)
+        add("POST", r"/api/research/collector/records", None,
+            self._collector_append, allowed=("faculty", "admin"))
+        add("GET", r"/api/research/collector/records", None,
+            self._collector_list, allowed=("faculty", "admin"))
+        add("GET", r"/api/research/collector/verify", None,
+            self._collector_verify, allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol", None,
+            self._protocol_create, allowed=("faculty", "admin"))
+        add("GET", r"/api/research/protocol", None,
+            self._protocol_list, allowed=("faculty", "admin"))
+        add("GET", r"/api/research/protocol/(?P<id>[^/]+)", None,
+            self._protocol_get, allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol/(?P<id>[^/]+)/freeze",
+            None, self._protocol_freeze,
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol/(?P<id>[^/]+)/amend",
+            None, self._protocol_amend,
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol/(?P<id>[^/]+)/approve",
+            None, self._protocol_approve,
+            allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)/blinded-evaluations",
+            None, self._blinded_create,
+            allowed=("faculty", "admin"))
+        add("GET",
+            r"/api/research/protocol/(?P<id>[^/]+)"
+            r"/blinded-evaluations/(?P<eid>[^/]+)",
+            None, self._blinded_get, allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)"
+            r"/blinded-evaluations/(?P<eid>[^/]+)/scores",
+            None, self._blinded_score, allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)"
+            r"/blinded-evaluations/(?P<eid>[^/]+)/lock",
+            None, self._blinded_lock, allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)"
+            r"/blinded-evaluations/(?P<eid>[^/]+)/unblind",
+            None, self._blinded_unblind,
+            allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)/analyst-experience",
+            None, self._analyst_experience,
+            allowed=("faculty", "admin"))
+        add("POST",
+            r"/api/research/protocol/(?P<id>[^/]+)"
+            r"/institutional-approvals",
+            None, self._institutional_approval,
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol/(?P<id>[^/]+)/consents",
+            None, self._participant_consent,
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/protocol/(?P<id>[^/]+)/outcomes",
+            None, self._outcome_record,
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/legitimate-activity", None,
+            lambda ctx: self._methodology_record_create(
+                ctx, "legitimate_activity"),
+            allowed=("faculty", "admin"))
+        add("GET", r"/api/research/legitimate-activity", None,
+            lambda ctx: self._methodology_record_list(
+                ctx, "legitimate_activity"),
+            allowed=("faculty", "admin"))
+        add("POST", r"/api/research/availability-probes", None,
+            lambda ctx: self._methodology_record_create(
+                ctx, "availability_probe"),
+            allowed=("faculty", "admin"))
+        add("GET", r"/api/research/availability-probes", None,
+            lambda ctx: self._methodology_record_list(
+                ctx, "availability_probe"),
+            allowed=("faculty", "admin"))
         add("GET", r"/api/exercise-runs", "viewer",
             self._exercise_runs_list)
         add("POST", r"/api/exercise-runs", "analyst",

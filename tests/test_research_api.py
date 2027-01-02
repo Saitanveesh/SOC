@@ -52,9 +52,9 @@ class ResearchApiTests(unittest.TestCase):
             "analyst", "GET", "/api/research/workspace")
         self.assertEqual(status, 200, body)
         self.assertEqual(body["data_origin"], "development_fixture")
-        self.assertEqual(
-            body["comparisons"][0]["fairness_status"], "unavailable")
-        self.assertEqual(len(body["definitions"]), 18)
+        self.assertEqual(body["comparisons"], [])
+        self.assertIn("never assumed", body["comparisons_note"])
+        self.assertEqual(len(body["definitions"]), 19)
         self.assertEqual(len(body["readiness_workflows"]), 10)
         self.assertIsNone(body["measurements"]["precision"]["value"])
         methodology = body["methodology"]
@@ -62,9 +62,9 @@ class ResearchApiTests(unittest.TestCase):
                       methodology["objective"])
         self.assertEqual(
             methodology["evidence_collector"]["status"],
-            "not_connected")
-        self.assertIsNone(
-            methodology["evidence_collector"]["records"]["value"])
+            "no_records_yet")
+        self.assertEqual(
+            methodology["evidence_collector"]["records"], 0)
         self.assertEqual(
             methodology["component_configurations"]
             ["configuration_ids"],
@@ -73,7 +73,7 @@ class ResearchApiTests(unittest.TestCase):
              "complete_framework"])
         self.assertEqual(methodology["ablation_rows"], 14)
         self.assertEqual(
-            methodology["protocol"]["freeze_status"], "not_frozen")
+            methodology["protocol"]["freeze_status"], "none_recorded")
         self.assertEqual(
             methodology["protocol"]["data_origins"],
             ["development", "pilot", "final"])

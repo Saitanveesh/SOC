@@ -13,11 +13,21 @@ Standard library only. Nothing is downloaded.
 
 Usage:
     python3 verify-offline-package.py MANIFEST [--root DIR] [--dev]
+        [--package]
 
 ``--root`` is the folder the manifest paths are relative to: the
 repository folder, or an unpacked package folder. It defaults to
-the current folder. Exit code 0 means pass, 1 means fail, 2 means
-the manifest could not be read.
+the current folder. An unpacked package folder is recognised by
+``--package``, by ``manifest.json``/``slots/`` inside the root, or
+by the manifest living in the root -- never by manifest location
+alone, so storing the manifest elsewhere cannot skip the
+present-slot presence and extra-file checks. In a package folder,
+any file the manifest does not list is a failure. Structural
+problems (unknown ``format_version``, duplicate slot ids,
+``complete``/``missing_configure`` disagreeing with the slots,
+wrong ``size_bytes``) always fail, including with ``--dev``.
+Exit code 0 means pass, 1 means fail, 2 means the manifest could
+not be read.
 """
 
 from __future__ import annotations
@@ -59,6 +69,17 @@ def verify_manifest(manifest: dict, root: str | Path,
     slots = manifest.get("slots", [])
     if not isinstance(repo_files, list) or not isinstance(slots, list):
         return ["Manifest repo_files/slots must be lists"], [], 0
+    if manifest.get("format_version") != 1:
+        failures.append(
+            "Manifest format_version "
+            f"{manifest.get('format_version')!r} is not supported "
+            "(expected 1); rebuild the package.")
+    if not repo_files:
+        failures.append("Manifest lists no repository files.")
+    # Package-folder detection must not depend on where the caller
+    # stored the manifest copy.
+    package_root = bool(package_root) or (root / "manifest.json").is_file() \
+        or (root / "slots").is_dir()
 
     seen: set[str] = set()
     for entry in repo_files:
@@ -82,9 +103,22 @@ def verify_manifest(manifest: dict, root: str | Path,
             failures.append(f"MISSING repository file: {relative}")
             continue
         checked += 1
+        size = entry.get("size_bytes")
+        if not isinstance(size, int) or isinstance(size, bool) \
+                or size < 0 or size != target.stat().st_size:
+            failures.append(
+                f"SIZE MISMATCH: {relative} (manifest size_bytes "
+                f"{size!r}, actual {target.stat().st_size})")
         if digest(target) != str(entry.get("sha256", "")).lower():
             failures.append(f"CHECKSUM MISMATCH: {relative}")
 
+    known_statuses = {
+        "present", "missing_configure", "missing_checksum",
+        "checksum_mismatch", "missing_source", "missing_file",
+    }
+    seen_slots: set[str] = set()
+    expected_missing: list[str] = []
+    allowed_package_paths: set[str] = set(seen)
     for slot in slots:
         if not isinstance(slot, dict):
             failures.append("Manifest slot entry is not an object")
@@ -92,6 +126,25 @@ def verify_manifest(manifest: dict, root: str | Path,
         slot_id = slot.get("slot_id", "unnamed-slot")
         required = bool(slot.get("required", True))
         status = slot.get("status", "missing_configure")
+        if not isinstance(slot_id, str) or not slot_id:
+            failures.append("Manifest slot has no slot_id")
+            continue
+        if slot_id in seen_slots:
+            failures.append(f"Duplicate slot_id in manifest: {slot_id}")
+            continue
+        seen_slots.add(slot_id)
+        if status not in known_statuses:
+            failures.append(
+                f"Slot {slot_id} has unknown status {status!r}; "
+                "rebuild the package.")
+            if required:
+                expected_missing.append(slot_id)
+            continue
+        if required and status != "present":
+            expected_missing.append(slot_id)
+        if status == "present" and isinstance(
+                slot.get("package_path"), str):
+            allowed_package_paths.add(slot["package_path"])
         problem = None
         if status != "present":
             problem = (
@@ -107,7 +160,11 @@ def verify_manifest(manifest: dict, root: str | Path,
                     f"Slot {slot_id} is present but has no official "
                     "SHA-256 checksum recorded; rebuild with the "
                     "checksum from the official source.")
-            elif package_path:
+            elif not package_path:
+                problem = (
+                    f"Slot {slot_id} is present but has no "
+                    "package_path; rebuild the package.")
+            else:
                 target = None
                 if not isinstance(package_path, str) \
                         or Path(package_path).is_absolute() \
@@ -138,6 +195,40 @@ def verify_manifest(manifest: dict, root: str | Path,
             else:
                 warnings.append(problem)
 
+    missing = manifest.get("missing_configure")
+    if not isinstance(missing, list) or not all(
+            isinstance(item, str) for item in missing) \
+            or sorted(missing) != sorted(expected_missing) \
+            or len(missing) != len(set(missing)):
+        failures.append(
+            "Manifest missing_configure "
+            f"{missing!r} does not match the required slots that "
+            f"are not present ({expected_missing!r}); rebuild.")
+    if manifest.get("complete") is not (not expected_missing):
+        failures.append(
+            "Manifest complete "
+            f"{manifest.get('complete')!r} disagrees with the slot "
+            "states; rebuild the package.")
+
+    if package_root and root.is_dir():
+        allowed = allowed_package_paths | {"manifest.json"}
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root)
+            if "__pycache__" in relative.parts:
+                continue
+            if path.is_symlink():
+                failures.append(
+                    "EXTRA symlink in package (not in manifest): "
+                    f"{relative.as_posix()}")
+                continue
+            if not path.is_file() or path.suffix.lower() in (
+                    ".pyc", ".pyo"):
+                continue
+            if relative.as_posix() not in allowed:
+                failures.append(
+                    "EXTRA file in package (not in manifest): "
+                    f"{relative.as_posix()}")
+
     return failures, warnings, checked
 
 
@@ -149,6 +240,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="repository or unpacked package folder")
     parser.add_argument("--dev", action="store_true",
                         help="missing CONFIGURE slots warn, not fail")
+    parser.add_argument("--package", action="store_true",
+                        help="root is an unpacked package folder: "
+                             "present slots must exist under it and "
+                             "unlisted files fail")
     args = parser.parse_args(argv)
 
     manifest_path = Path(args.manifest)
@@ -167,7 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root).resolve()
     failures, warnings, checked = verify_manifest(
         manifest, root, dev=args.dev,
-        package_root=manifest_path.resolve().parent == root)
+        package_root=args.package
+        or manifest_path.resolve().parent == root)
     for warning in warnings:
         print(f"WARN  {warning}")
     for failure in failures:

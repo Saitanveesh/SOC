@@ -29,6 +29,16 @@ Three rules are enforced, not merely documented:
 Traceability queries report what is actually connected. A stage
 with no node, or with nodes unreachable from the experiment, is
 listed as missing/unreachable -- the gap is named, never filled in.
+
+Relevance verification (:meth:`EvidenceGraph.relevance_report`) is
+strict: an evidence node counts as relevant only when it is linked
+from the experiment through an asset and its timestamp falls inside
+the experiment time window. Anything else -- orphaned, unanchored,
+linked to the wrong experiment/asset, outside the window, with an
+unverifiable window or a failed original hash -- is flagged
+irrelevant with the reason named. Unverifiable is never counted as
+relevant, and a hash that cannot be checked is never counted as
+verified.
 """
 
 from __future__ import annotations
@@ -269,6 +279,20 @@ def verify_original(node: dict) -> dict:
         raise ValueError("node must be a dict")
     text = node.get("original_text")
     digest = node.get("original_sha256") or node.get("sha256")
+    if text is not None and not isinstance(text, str):
+        return {
+            "node_id": node.get("id"),
+            "verified": False,
+            "detail": "original_text is not text; treat this "
+                      "record as altered",
+        }
+    if digest is not None and not isinstance(digest, str):
+        return {
+            "node_id": node.get("id"),
+            "verified": False,
+            "detail": "stored hash is not text; treat this record "
+                      "as altered",
+        }
     if text is None:
         return {
             "node_id": node.get("id"),
@@ -367,8 +391,20 @@ class EvidenceGraph:
                     f"{field} cannot be changed once recorded; "
                     "add a new node and link it instead")
         if "description" in fields:
-            fields.setdefault("human_description",
-                              fields.pop("description"))
+            description = fields.pop("description")
+            if "human_description" in fields and \
+                    fields["human_description"] != description:
+                raise ValueError(
+                    "human_description and description disagree; "
+                    "supply one human description")
+            fields.setdefault("human_description", description)
+        for field in ("source", "title", "human_description"):
+            if field in fields and fields[field] is not None \
+                    and not isinstance(fields[field], str):
+                raise ValueError(f"{field} must be text")
+        if fields.get("source") is not None \
+                and not fields["source"].strip():
+            raise ValueError("source must be non-empty text")
         allowed = {"timestamp", "source", "title", "human_description"}
         unknown = set(fields) - allowed - set(_IMMUTABLE_FIELDS) \
             - {"id", "type"}
@@ -623,6 +659,278 @@ class EvidenceGraph:
                    "see chain.missing_stages for the break point.")),
         }
 
+    # -- relevance verification ------------------------------------------
+
+    def _ancestors(self, node_id: str) -> set[str]:
+        """Node ids that can reach ``node_id`` following links."""
+        seen: set[str] = set()
+        queue = deque([node_id])
+        while queue:
+            current = queue.popleft()
+            for rel_id in self._in[current]:
+                source = self._relationships[rel_id]["source_id"]
+                if source not in seen:
+                    seen.add(source)
+                    queue.append(source)
+        return seen
+
+    def relevance_report(self, experiment_id: str | None = None, *,
+                         asset_ids: Iterable[str] | None = None,
+                         window_start: Any = None,
+                         window_end: Any = None) -> dict:
+        """Strict per-evidence relevance verification.
+
+        An evidence node is ``relevant`` only when all of these
+        hold; otherwise it is flagged irrelevant with named flags:
+
+        - linked from the experiment (reachable by directed links);
+        - linked through an asset on that path
+          (experiment -> ... -> asset -> ... -> evidence), and,
+          when ``asset_ids`` is given, through one of those assets;
+        - its timestamp lies inside the experiment time window
+          (``window_start``/``window_end``, or the experiment
+          node's ``window_start``/``start_time`` and
+          ``window_end``/``end_time`` attributes; bounds inclusive);
+        - any ``experiment_id``/``asset_id`` claimed in its
+          attributes agrees with the anchor and the linked assets
+          (a claim without a graph link is a mismatch, not proof);
+        - its original hash does not fail verification.
+
+        Orphan evidence (no relationships at all, or none reaching
+        it from the experiment) and mismatched evidence (wrong
+        experiment/asset claim, outside the window) are listed
+        separately. A missing window or missing timestamp makes
+        relevance unverifiable, which is flagged irrelevant, never
+        assumed relevant. ``verified_relevant`` additionally
+        requires the original hash to check out; a hash-only or
+        hash-less original is integrity-unverifiable, not verified.
+        """
+        allowed_assets: set[str] | None = None
+        if asset_ids is not None:
+            if isinstance(asset_ids, (str, bytes)):
+                raise ValueError(
+                    "asset_ids must be a list of asset ids, not text")
+            allowed_assets = set()
+            for asset_id in asset_ids:
+                allowed_assets.add(_text(asset_id, "asset_id"))
+            if not allowed_assets:
+                raise ValueError("asset_ids must not be empty")
+        start = self._experiment_id(experiment_id)
+        experiment = self._nodes[start] if start else None
+        exp_attrs = experiment["attributes"] if experiment else {}
+
+        def window_bound(value, attr_names, field):
+            if value is None:
+                for name in attr_names:
+                    if exp_attrs.get(name) is not None:
+                        value = exp_attrs[name]
+                        break
+            if value is None:
+                return None
+            parsed = parse_time(value)
+            if parsed is None:
+                raise ValueError(
+                    f"{field} must be an ISO 8601 timestamp")
+            return parsed
+
+        win_start = window_bound(
+            window_start, ("window_start", "start_time", "started_at"),
+            "window_start")
+        win_end = window_bound(
+            window_end, ("window_end", "end_time", "ended_at"),
+            "window_end")
+        if win_start is not None and win_end is not None \
+                and win_end < win_start:
+            raise ValueError(
+                "window_end is before window_start; the experiment "
+                "time window is invalid")
+        window_known = win_start is not None and win_end is not None
+
+        reachable_ids = self.reachable(start) if start else set()
+        evidence_nodes = [n for n in self._nodes.values()
+                          if n["type"] == "evidence"]
+        entries = []
+        for node in evidence_nodes:
+            node_id = node["id"]
+            flags: list[str] = []
+            reasons: list[str] = []
+            degree = len(self._in[node_id]) + len(self._out[node_id])
+            orphan = degree == 0
+            if orphan:
+                flags.append("orphan")
+                reasons.append("evidence has no relationships")
+            ancestors = self._ancestors(node_id)
+            linked_from_experiment = bool(
+                start and node_id in reachable_ids)
+            if start is None:
+                flags.append("no_experiment_anchor")
+                reasons.append(
+                    "no single experiment anchors this evidence")
+            elif not linked_from_experiment:
+                flags.append("not_linked_to_experiment")
+                reasons.append(
+                    f"no directed link path from experiment "
+                    f"{start!r} to this evidence")
+                if not orphan:
+                    flags.append("orphan_from_experiment")
+            linked_assets = sorted(
+                aid for aid in ancestors
+                if self._nodes[aid]["type"] == "asset"
+                and start is not None
+                and (aid in reachable_ids))
+            if start is not None and linked_from_experiment \
+                    and not linked_assets:
+                flags.append("missing_asset_link")
+                reasons.append(
+                    "no asset lies on a link path from the "
+                    "experiment to this evidence")
+            if allowed_assets is not None and linked_assets \
+                    and not allowed_assets.intersection(linked_assets):
+                flags.append("mismatched_asset")
+                reasons.append(
+                    "evidence is linked through asset(s) "
+                    + ", ".join(linked_assets)
+                    + ", none of which is an expected asset")
+            attrs = node["attributes"]
+            claimed_experiment = attrs.get("experiment_id") or \
+                attrs.get("experiment_ref")
+            if claimed_experiment is not None and start is not None \
+                    and str(claimed_experiment) != start:
+                flags.append("mismatched_experiment")
+                reasons.append(
+                    f"evidence claims experiment "
+                    f"{claimed_experiment!r}, not {start!r}")
+            claimed_asset = attrs.get("asset_id") or \
+                attrs.get("asset_ref")
+            if claimed_asset is not None \
+                    and str(claimed_asset) not in linked_assets:
+                flags.append("mismatched_asset")
+                reasons.append(
+                    f"evidence claims asset {claimed_asset!r} but "
+                    "no link path from the experiment through that "
+                    "asset reaches it")
+            timestamp = parse_time(node.get("timestamp"))
+            if timestamp is None:
+                flags.append("missing_timestamp")
+                reasons.append(
+                    "evidence has no timestamp, so it cannot be "
+                    "placed in the experiment time window")
+                time_status = "unverifiable"
+            elif not window_known:
+                flags.append("time_window_unverifiable")
+                reasons.append(
+                    "the experiment time window is not fully known, "
+                    "so relevance in time cannot be verified")
+                time_status = "unverifiable"
+                if (win_start is not None and timestamp < win_start) \
+                        or (win_end is not None
+                            and timestamp > win_end):
+                    flags.append("outside_time_window")
+                    reasons.append(
+                        "evidence timestamp is outside the known "
+                        "bound of the experiment time window")
+                    time_status = "outside_window"
+            elif win_start <= timestamp <= win_end:
+                time_status = "inside_window"
+            else:
+                flags.append("outside_time_window")
+                reasons.append(
+                    "evidence timestamp is outside the experiment "
+                    "time window")
+                time_status = "outside_window"
+            integrity = verify_original(node)
+            if integrity["verified"] is False:
+                flags.append("integrity_failed")
+                reasons.append(integrity["detail"])
+                integrity_status = "failed"
+            elif integrity["verified"] is True:
+                integrity_status = "verified"
+            else:
+                flags.append("integrity_unverifiable")
+                reasons.append(integrity["detail"])
+                integrity_status = "unverifiable"
+            # Integrity-unverifiable alone does not make evidence
+            # irrelevant, but it can never count as verified.
+            flags = list(dict.fromkeys(flags))
+            blocking = [f for f in flags
+                        if f != "integrity_unverifiable"]
+            relevant = not blocking
+            entries.append({
+                "evidence_id": node_id,
+                "relevant": relevant,
+                "verified_relevant": bool(
+                    relevant and integrity_status == "verified"),
+                "status": "relevant" if relevant else "irrelevant",
+                "flags": flags,
+                "reasons": reasons,
+                "orphan": orphan,
+                "linked_from_experiment": linked_from_experiment,
+                "linked_asset_ids": linked_assets,
+                "claimed_experiment_id": (
+                    str(claimed_experiment)
+                    if claimed_experiment is not None else None),
+                "claimed_asset_id": (
+                    str(claimed_asset)
+                    if claimed_asset is not None else None),
+                "timestamp": node.get("timestamp"),
+                "time_status": time_status,
+                "integrity_status": integrity_status,
+            })
+
+        def ids_where(predicate):
+            return [e["evidence_id"] for e in entries if predicate(e)]
+
+        orphan_nodes = [n["id"] for n in self._nodes.values()
+                        if n["type"] != "experiment"
+                        and not self._in[n["id"]]
+                        and not self._out[n["id"]]]
+        unreachable_nodes = [
+            n["id"] for n in self._nodes.values()
+            if start is not None and n["id"] not in reachable_ids]
+        relevant_ids = ids_where(lambda e: e["relevant"])
+        return {
+            "experiment_id": start,
+            "window": {
+                "start": win_start.isoformat() if win_start else None,
+                "end": win_end.isoformat() if win_end else None,
+                "status": "known" if window_known else "unavailable",
+                "reason": (None if window_known else
+                           "experiment time window start and/or end "
+                           "not supplied or recorded on the "
+                           "experiment node"),
+            },
+            "expected_asset_ids": (
+                sorted(allowed_assets)
+                if allowed_assets is not None else None),
+            "evidence": entries,
+            "evidence_count": len(entries),
+            "relevant_count": len(relevant_ids),
+            "irrelevant_count": len(entries) - len(relevant_ids),
+            "verified_relevant_count": len(
+                ids_where(lambda e: e["verified_relevant"])),
+            "relevant_ids": relevant_ids,
+            "irrelevant_ids": ids_where(lambda e: not e["relevant"]),
+            "orphan_evidence_ids": ids_where(lambda e: e["orphan"]),
+            "mismatched_evidence_ids": ids_where(
+                lambda e: any(f.startswith("mismatched")
+                              or f == "outside_time_window"
+                              for f in e["flags"])),
+            "integrity_failed_ids": ids_where(
+                lambda e: e["integrity_status"] == "failed"),
+            "integrity_unverifiable_ids": ids_where(
+                lambda e: e["integrity_status"] == "unverifiable"),
+            "orphan_node_ids": orphan_nodes,
+            "unreachable_node_ids": unreachable_nodes,
+            "detail": (
+                "no evidence nodes in this graph; relevance is "
+                "unavailable, not zero-relevant by measurement"
+                if not entries else
+                f"{len(relevant_ids)} of {len(entries)} evidence "
+                "node(s) are linked to the experiment through an "
+                "asset inside the time window; the rest are "
+                "flagged irrelevant with reasons"),
+        }
+
     # -- serialization ---------------------------------------------------
 
     def to_dict(self) -> dict:
@@ -633,8 +941,14 @@ class EvidenceGraph:
     def from_dict(cls, data: dict) -> "EvidenceGraph":
         if not isinstance(data, dict):
             raise ValueError("graph data must be a dict")
-        return cls(data.get("nodes") or [],
-                   data.get("relationships") or [])
+        nodes = data.get("nodes")
+        relationships = data.get("relationships")
+        for field, value in (("nodes", nodes),
+                             ("relationships", relationships)):
+            if value is not None and not isinstance(
+                    value, (list, tuple)):
+                raise ValueError(f"{field} must be a list")
+        return cls(nodes or [], relationships or [])
 
 
 def build_graph(nodes: Iterable[dict] | None = None,
@@ -663,3 +977,12 @@ def trace_chain(graph: Any,
                 experiment_id: str | None = None) -> dict:
     """Ordered experiment->retest chain for a graph or plain dict."""
     return _as_graph(graph).trace_chain(experiment_id)
+
+
+def relevance_report(graph: Any, experiment_id: str | None = None,
+                     **kwargs: Any) -> dict:
+    """Strict evidence relevance report for a graph or plain dict.
+
+    See :meth:`EvidenceGraph.relevance_report` for the rules.
+    """
+    return _as_graph(graph).relevance_report(experiment_id, **kwargs)

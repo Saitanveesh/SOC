@@ -133,11 +133,37 @@ METRIC_DEFINITIONS: dict[str, dict] = {
         "sync_latency_seconds"),
     "twin_state_accuracy": _definition(
         "F1 of twin roles vs ground-truth roles (edge F1 reported "
-        "alongside when edges are supplied)",
+        "alongside when edges are supplied); when entity states "
+        "are supplied, per-level precision/recall/F1 at asset, "
+        "service, configuration and relationship levels are "
+        "reported separately under levels",
         "roles present in twin state vs ground truth at the same "
-        "snapshot; staleness is twin_sync_latency, not this metric",
+        "snapshot; per-level scores compare twin claims with the "
+        "independent reference at the same snapshot, a level the "
+        "reference does not assert (or both sides leave empty) "
+        "is unavailable, never 0 or 1; staleness is "
+        "twin_sync_latency, not this metric",
         "ratio", "higher_is_better",
         "twin_state + twin_truth"),
+    "time_to_correct_verified_resolution": _definition(
+        "mean(verified_at - incident start) over incidents whose "
+        "resolution conclusion was correct and independently "
+        "verified; verified_at is the verification time when "
+        "recorded, else the correct conclusion time",
+        "clock starts at the recorded incident start "
+        "(incident_started_at/started_at/detected_at/"
+        "incident_at) and stops only at a conclusion that is "
+        "correct against the independent reference (or judged "
+        "correct and independently verified by someone other "
+        "than its author); an incorrect, unjudged or unverified "
+        "conclusion never stops the clock, and an incident with "
+        "no correct verified conclusion is unresolved and "
+        "excluded from the mean, never counted as zero or as "
+        "resolved at its first attempt",
+        "seconds", "lower_is_better",
+        "resolution_records with incident start + "
+        "resolution_attempts (concluded_at, conclusion/correct, "
+        "verification) and a reference conclusion"),
     "defensive_effectiveness": _definition(
         "effective control tests / total control tests",
         "only controls actually tested; an untested control is "
@@ -175,7 +201,8 @@ METRIC_DEFINITIONS: dict[str, dict] = {
 }
 
 TIME_METRICS = ("mttd", "mean_time_to_investigate", "mttr",
-                "recovery_time", "twin_sync_latency")
+                "recovery_time", "twin_sync_latency",
+                "time_to_correct_verified_resolution")
 
 
 # -- shared helpers -----------------------------------------------------------
@@ -490,21 +517,33 @@ def reconstruction_accuracy(found_edges: Any, truth_edges: Any, *,
 def twin_state_accuracy(twin_state: Any, ground_truth: Any, *,
                         data_kind: str) -> dict:
     kind = require_data_kind(data_kind)
+    from .twin_analytics import twin_accuracy_by_level
+    levels = twin_accuracy_by_level(twin_state, ground_truth)
     if twin_state is None or ground_truth is None:
         return _metric(
             "twin_state_accuracy", data_kind=kind, value=None,
             undefined_reason="twin state and ground truth are both "
                              "required",
-            sample_count=0)
+            sample_count=0, levels=levels)
     raw = _rm.twin_sync_accuracy(twin_state, ground_truth, data_kind=kind)
     edges = raw["edges"]
     edge_value = (edges["accuracy"]["value"]
                   if isinstance(edges, dict) and "accuracy" in edges
                   else None)
+    value = raw["accuracy"]["value"]
+    reason = raw["accuracy"]["undefined_reason"]
+    if value is None and levels["available"]:
+        # Entity states with no role sets: the headline role F1
+        # stays unavailable rather than borrowing one level's
+        # score; the per-level scores under levels stand.
+        reason = ("no twin/ground-truth role sets supplied, so "
+                  "the headline role F1 is unavailable; per-level "
+                  "asset/service/configuration/relationship "
+                  "accuracy is reported under levels")
     return _metric(
         "twin_state_accuracy", data_kind=kind,
-        value=raw["accuracy"]["value"],
-        undefined_reason=raw["accuracy"]["undefined_reason"],
+        value=value,
+        undefined_reason=reason,
         numerator=len(raw["matched"]),
         sample_count=len(raw["matched"]) + len(raw["missing"]),
         precision=raw["precision"]["value"],
@@ -513,7 +552,274 @@ def twin_state_accuracy(twin_state: Any, ground_truth: Any, *,
         extra_roles=raw["extra"],
         edge_accuracy=edge_value,
         edge_undefined_reason=(edges.get("undefined_reason")
-                               if edge_value is None else None))
+                               if edge_value is None else None),
+        levels=levels)
+
+
+def _conclusion_key(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return " ".join(value.strip().casefold().split())
+    if isinstance(value, bool):
+        return str(value).lower()
+    return None
+
+
+def time_to_correct_verified_resolution(
+        records: Any, *, data_kind: str,
+        clock_uncertainty_seconds: float | None = None) -> dict:
+    """Mean time from incident start to a correct, verified end.
+
+    Each record is one incident: a start
+    (``incident_started_at`` / ``started_at`` / ``detected_at`` /
+    ``incident_at``), an independent reference conclusion
+    (``reference_conclusion`` / ``ground_truth_conclusion`` /
+    ``correct_conclusion``), and ``resolution_attempts`` (also
+    ``conclusions``): ``{concluded_at, conclusion, correct?,
+    concluded_by?, independently_verified?, verified_by?,
+    verified_at?, verification?}``. A flat record with
+    ``resolved_at`` + ``conclusion``/``correct`` is one attempt.
+
+    The clock stops at the earliest attempt that is both correct
+    and independently verified: correct means matching the
+    reference conclusion (a recorded ``correct`` flag that
+    contradicts the reference is a conflict and never stops the
+    clock), and verification means that reference match itself,
+    an ``independently_verified`` flag, or a ``verified_by``
+    other than the conclusion's author. The stop time is
+    ``verified_at`` when recorded, else ``concluded_at``.
+    Incorrect, unjudged and unverified attempts are counted and
+    the clock keeps running past them. An incident with no
+    stopping attempt is unresolved: excluded from the mean and
+    listed, never zero and never resolved at its first attempt.
+    No precomputed duration is accepted, so the verification
+    semantics cannot be bypassed. Clock uncertainty follows the
+    other time metrics.
+    """
+    kind = require_data_kind(data_kind)
+    if clock_uncertainty_seconds is not None and \
+            _finite_nonnegative(clock_uncertainty_seconds) is None:
+        raise ValueError("clock_uncertainty_seconds must be a number >= 0")
+    rows = _records(records, "resolution_records")
+    for index, row in enumerate(rows):
+        labelled = row.get("data_kind")
+        if labelled is not None and labelled != kind:
+            raise ValueError(
+                f"resolution_records[{index}] is labelled "
+                f"{labelled!r}, but data_kind={kind!r} was "
+                "declared; refusing to pool or restamp it")
+    durations: list[float] = []
+    uncertainties: list[float | None] = []
+    refs: list[str] = []
+    per_incident: list[dict] = []
+    totals = {"incorrect_attempts": 0, "unjudged_attempts": 0,
+              "unverified_correct_attempts": 0,
+              "conflicting_attempts": 0, "invalid_attempts": 0}
+    for index, record in enumerate(rows):
+        ref = _ref(record, index)
+        start = None
+        start_invalid = False
+        for field in ("incident_started_at", "started_at",
+                      "detected_at", "incident_at"):
+            if record.get(field) is not None:
+                start = _parse_time(record[field])
+                start_invalid = start is None
+                break
+        reference = next(
+            (_conclusion_key(record[field]) for field in
+             ("reference_conclusion", "ground_truth_conclusion",
+              "correct_conclusion")
+             if _conclusion_key(record.get(field)) is not None),
+            None)
+        attempts = next(
+            (record[field] for field in
+             ("resolution_attempts", "conclusions",
+              "resolution_conclusions")
+             if record.get(field) is not None), None)
+        if attempts is None and any(
+                record.get(field) is not None for field in
+                ("resolved_at", "concluded_at", "conclusion",
+                 "correct")):
+            attempts = [record]
+        if attempts is not None and not isinstance(
+                attempts, (list, tuple)):
+            raise ValueError(
+                f"resolution_records[{index}] attempts must be a list")
+        counts = dict.fromkeys(totals, 0)
+        stopping = None  # (stop_time, concluded_at)
+        for attempt in attempts or []:
+            if not isinstance(attempt, dict):
+                counts["invalid_attempts"] += 1
+                continue
+            concluded = next(
+                (_parse_time(attempt[field]) for field in
+                 ("concluded_at", "resolved_at", "attempted_at",
+                  "timestamp")
+                 if _parse_time(attempt.get(field)) is not None),
+                None)
+            verification = attempt.get("verification") \
+                if isinstance(attempt.get("verification"), dict) \
+                else {}
+            verified_at = next(
+                (_parse_time(source[field]) for source in
+                 (attempt, verification) for field in
+                 ("verified_at", "verification_at")
+                 if _parse_time(source.get(field)) is not None),
+                None)
+            if start is None or concluded is None \
+                    or concluded < start \
+                    or (verified_at is not None
+                        and verified_at < concluded):
+                counts["invalid_attempts"] += 1
+                continue
+            attempt_reference = _conclusion_key(
+                attempt.get("reference_conclusion")) or reference
+            conclusion = _conclusion_key(attempt.get("conclusion"))
+            reference_match = None
+            if conclusion is not None and attempt_reference is not None:
+                reference_match = conclusion == attempt_reference
+            flag = attempt.get("correct")
+            if not isinstance(flag, bool):
+                flag = None
+            if flag is not None and reference_match is not None \
+                    and flag != reference_match:
+                counts["conflicting_attempts"] += 1
+                continue
+            correct = reference_match if reference_match is not None \
+                else flag
+            if correct is None:
+                counts["unjudged_attempts"] += 1
+                continue
+            if not correct:
+                counts["incorrect_attempts"] += 1
+                continue
+            author = attempt.get("concluded_by") \
+                or attempt.get("analyst_id") or attempt.get("author")
+            verifier = attempt.get("verified_by") \
+                or verification.get("verified_by") \
+                or verification.get("verifier")
+            independently_verified = bool(
+                reference_match
+                or attempt.get("independently_verified") is True
+                or verification.get("independent") is True
+                or (verifier and author
+                    and str(verifier).strip().casefold()
+                    != str(author).strip().casefold()))
+            if not independently_verified:
+                counts["unverified_correct_attempts"] += 1
+                continue
+            stop = verified_at or concluded
+            if stopping is None or stop < stopping[0]:
+                stopping = (stop, concluded)
+        for key in totals:
+            totals[key] += counts[key]
+        if start is None:
+            per_incident.append({
+                "incident": ref, "status": "unavailable",
+                "duration_seconds": None,
+                "undefined_reason": (
+                    "incident start is recorded but unparseable"
+                    if start_invalid else
+                    "no incident start recorded"),
+                **counts})
+            continue
+        if stopping is None:
+            per_incident.append({
+                "incident": ref, "status": "unresolved",
+                "duration_seconds": None,
+                "undefined_reason": "no correct, independently "
+                                    "verified conclusion recorded; "
+                                    "the clock has not stopped",
+                **counts})
+            continue
+        duration = (stopping[0] - start).total_seconds()
+        durations.append(duration)
+        refs.append(ref)
+        u_start = _finite_nonnegative(
+            record.get("start_clock_uncertainty_seconds"))
+        u_end = _finite_nonnegative(
+            record.get("end_clock_uncertainty_seconds"))
+        u_record = _finite_nonnegative(
+            record.get("clock_uncertainty_seconds"))
+        if u_start is not None and u_end is not None:
+            uncertainties.append(math.hypot(u_start, u_end))
+        elif u_record is not None:
+            uncertainties.append(u_record)
+        elif clock_uncertainty_seconds is not None:
+            uncertainties.append(float(clock_uncertainty_seconds))
+        else:
+            uncertainties.append(None)
+        per_incident.append({
+            "incident": ref, "status": "resolved",
+            "duration_seconds": duration,
+            "concluded_at": stopping[1].isoformat(),
+            "verified_at": stopping[0].isoformat(),
+            **counts})
+    unresolved = sum(1 for item in per_incident
+                     if item["status"] != "resolved")
+    extra = {"per_incident": per_incident,
+             "resolved_count": len(durations),
+             "unresolved_count": unresolved, **totals}
+    if not durations:
+        return _metric(
+            "time_to_correct_verified_resolution", data_kind=kind,
+            value=None,
+            undefined_reason="no incident has a correct, "
+                             "independently verified conclusion "
+                             "in the supplied records, so the "
+                             "metric is unavailable (not zero); "
+                             "incorrect or unverified conclusions "
+                             "do not stop the clock",
+            sample_count=0, excluded_count=unresolved,
+            clock_uncertainty={"status": "unknown",
+                               "mean_uncertainty_seconds": None,
+                               "reason": "no resolved incidents"},
+            **extra)
+    summary = describe(durations)
+    known = [u for u in uncertainties if u is not None]
+    warnings: list[str] = []
+    if len(known) == len(uncertainties):
+        mean_uncertainty = math.sqrt(
+            math.fsum(u * u for u in known)) / len(known)
+        clock = {
+            "status": "recorded",
+            "per_record_seconds": uncertainties,
+            "mean_uncertainty_seconds": mean_uncertainty,
+            "mean_uncertainty_worst_case_seconds":
+                math.fsum(known) / len(known),
+            "propagation": "sqrt(sum(u_i^2))/n assuming independent "
+                           "record clock errors; worst case mean(u_i) "
+                           "if fully correlated",
+            "value_interval_seconds": [
+                summary["mean"] - mean_uncertainty,
+                summary["mean"] + mean_uncertainty],
+        }
+    else:
+        clock = {
+            "status": "unknown" if not known else "partial",
+            "per_record_seconds": uncertainties,
+            "mean_uncertainty_seconds": None,
+            "reason": "clock uncertainty was not recorded for "
+                      f"{len(uncertainties) - len(known)} of "
+                      f"{len(uncertainties)} resolved records; "
+                      "unknown is reported, not treated as a "
+                      "perfect clock",
+        }
+        warnings.append(clock["reason"])
+    if unresolved:
+        warnings.append(
+            f"{unresolved} incident(s) had no correct verified "
+            "conclusion and are excluded from the mean, not "
+            "counted as zero")
+    return _metric(
+        "time_to_correct_verified_resolution", data_kind=kind,
+        value=summary["mean"], sample_count=len(durations),
+        excluded_count=unresolved, evidence_refs=refs,
+        warnings=warnings, median=summary["median"],
+        p95=summary["percentiles"]["95"], min=summary["min"],
+        max=summary["max"], sample_sd=summary["sample_sd"],
+        mean_ci=summary["mean_ci"],
+        outliers=summary["outliers"]["outliers"],
+        clock_uncertainty=clock, **extra)
 
 
 def evidence_traceability(records: Any, *, data_kind: str,
@@ -720,6 +1026,7 @@ def measure_all(bundle: Any, *, data_kind: str,
     ``incident_records`` (time metrics; falls back to
     detection_records), ``reconstruction`` + ``reconstruction_truth``,
     ``evidence_records`` (+ ``known_evidence_ids``), ``twin_records``,
+    ``resolution_records`` (falls back to incident records),
     ``twin_state`` + ``twin_truth``, ``control_records``,
     ``resource_samples``, ``throughput_runs``, ``storage_records``.
     """
@@ -737,6 +1044,11 @@ def measure_all(bundle: Any, *, data_kind: str,
                        ("recovery_time", recovery_time)):
         metrics[name] = func(
             incidents, data_kind=kind,
+            clock_uncertainty_seconds=clock_uncertainty_seconds)
+    metrics["time_to_correct_verified_resolution"] = \
+        time_to_correct_verified_resolution(
+            bundle.get("resolution_records", incidents),
+            data_kind=kind,
             clock_uncertainty_seconds=clock_uncertainty_seconds)
     metrics["reconstruction_accuracy"] = reconstruction_accuracy(
         bundle.get("reconstruction"), bundle.get("reconstruction_truth"),
@@ -776,7 +1088,8 @@ def measure_all(bundle: Any, *, data_kind: str,
 __all__ = [
     "METRIC_DEFINITIONS", "TIME_METRICS",
     "detection_quality", "mttd", "mean_time_to_investigate", "mttr",
-    "recovery_time", "twin_sync_latency", "reconstruction_accuracy",
+    "recovery_time", "twin_sync_latency",
+    "time_to_correct_verified_resolution", "reconstruction_accuracy",
     "twin_state_accuracy", "evidence_traceability",
     "defensive_effectiveness", "cpu_use", "memory_use", "throughput",
     "storage_use", "measure_all",

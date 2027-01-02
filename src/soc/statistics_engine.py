@@ -24,6 +24,7 @@ a synthetic number cannot be quoted as a lab measurement downstream.
 from __future__ import annotations
 
 import math
+import statistics
 from typing import Any, Iterable, Sequence
 
 from .research_metrics import require_data_kind
@@ -42,6 +43,18 @@ def _stamp(result: dict, data_kind: str | None) -> dict:
     if data_kind is not None:
         result["data_kind"] = require_data_kind(data_kind)
     return result
+
+
+def _probability(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value) or not 0.0 < value < 1.0:
+        raise ValueError(f"{field} must be a number in (0, 1)")
+    return float(value)
+
+
+def normal_ppf(p: float) -> float:
+    """Inverse standard-normal CDF (z value for probability ``p``)."""
+    return statistics.NormalDist().inv_cdf(_probability(p, "p"))
 
 
 def _clean(values: Any, field: str) -> tuple[list[float], list[dict]]:
@@ -125,8 +138,12 @@ def _regularised_beta(x: float, a: float, b: float) -> float:
 
 def t_cdf(t: float, df: float) -> float:
     """CDF of Student's t distribution with ``df`` degrees of freedom."""
-    if df <= 0:
-        raise ValueError("df must be positive")
+    if isinstance(df, bool) or not isinstance(df, (int, float)) \
+            or not math.isfinite(df) or df <= 0:
+        raise ValueError("df must be a positive finite number")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) \
+            or math.isnan(t):
+        raise ValueError("t must be a number (not NaN)")
     x = df / (df + t * t)
     ib = _regularised_beta(x, df / 2.0, 0.5)
     return 1.0 - 0.5 * ib if t >= 0 else 0.5 * ib
@@ -134,20 +151,29 @@ def t_cdf(t: float, df: float) -> float:
 
 def t_ppf(p: float, df: float) -> float:
     """Inverse t CDF by bisection on :func:`t_cdf`."""
-    if not 0.0 < p < 1.0:
-        raise ValueError("p must be in (0, 1)")
-    if df <= 0:
-        raise ValueError("df must be positive")
+    p = _probability(p, "p")
+    if isinstance(df, bool) or not isinstance(df, (int, float)) \
+            or not math.isfinite(df) or df <= 0:
+        raise ValueError("df must be a positive finite number")
     if p == 0.5:
         return 0.0
-    lo, hi = (-1000.0, 0.0) if p < 0.5 else (0.0, 1000.0)
+    # Expand the bracket until it straddles p: heavy-tailed cases
+    # (df=1, p=0.9999 -> t=3183.1) lie far beyond any fixed bound,
+    # and returning the bound would silently cap the quantile.
+    lo, hi = (-1.0, 0.0) if p < 0.5 else (0.0, 1.0)
+    for _ in range(200):
+        if t_cdf(lo, df) <= p <= t_cdf(hi, df):
+            break
+        lo, hi = (2.0 * lo, hi) if p < 0.5 else (lo, 2.0 * hi)
+    else:  # pragma: no cover - p in (0, 1) always brackets
+        raise ValueError("could not bracket the t quantile")
     for _ in range(200):
         mid = 0.5 * (lo + hi)
         if t_cdf(mid, df) < p:
             lo = mid
         else:
             hi = mid
-        if hi - lo < 1e-12:
+        if hi - lo < 1e-12 * max(1.0, abs(lo), abs(hi)):
             break
     return 0.5 * (lo + hi)
 
@@ -165,9 +191,19 @@ def percentile(values: Sequence[float], p: float) -> float:
     ``values`` must already be usable numbers; use :func:`describe`
     for missing-data handling.
     """
-    if not 0.0 <= p <= 100.0:
+    if isinstance(p, bool) or not isinstance(p, (int, float)) \
+            or not math.isfinite(p) or not 0.0 <= p <= 100.0:
         raise ValueError("p must be in [0, 100]")
-    ordered = sorted(float(v) for v in values)
+    cleaned = []
+    for value in values:
+        if isinstance(value, bool) \
+                or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            raise ValueError(
+                "percentile values must be finite numbers; use "
+                "describe() for missing-data handling")
+        cleaned.append(float(value))
+    ordered = sorted(cleaned)
     if not ordered:
         raise ValueError("percentile of an empty series is undefined")
     if len(ordered) == 1:
@@ -188,8 +224,7 @@ def mean_ci(values: Any, *, confidence: float = 0.95,
     Undefined (``low``/``high`` None + reason) for n < 2: with one
     observation there is no sample variance to base an interval on.
     """
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("confidence must be in (0, 1)")
+    confidence = _probability(confidence, "confidence")
     usable, excluded = _clean(values, "values")
     n = len(usable)
     result: dict[str, Any] = {
@@ -286,7 +321,8 @@ def describe(values: Any, *, confidence: float = 0.95,
     Sample SD uses n-1 (None at n < 2); population SD is also given.
     Empty input yields None fields + ``undefined_reason``, never zeros.
     """
-    usable, excluded = _clean(values, "values")
+    supplied = _as_list(values, "values")
+    usable, excluded = _clean(supplied, "values")
     n = len(usable)
     result: dict[str, Any] = {
         "n": n,
@@ -323,7 +359,7 @@ def describe(values: Any, *, confidence: float = 0.95,
         percentiles={str(p): percentile(usable, float(p))
                      for p in percentiles},
         mean_ci=mean_ci(usable, confidence=confidence),
-        outliers=outlier_report(list(values)),
+        outliers=outlier_report(supplied),
         undefined_reason=None,
     )
     if n == 1:
@@ -417,8 +453,7 @@ def paired_t_test(baseline: Any, treatment: Any, *,
                   confidence: float = 0.95, alpha: float = 0.05,
                   data_kind: str | None = None) -> dict:
     """Paired (dependent-samples) t-test on treatment - baseline."""
-    if not 0.0 < alpha < 1.0:
-        raise ValueError("alpha must be in (0, 1)")
+    alpha = _probability(alpha, "alpha")
     paired = paired_differences(baseline, treatment)
     diffs = paired["differences"]
     n = len(diffs)
@@ -459,7 +494,11 @@ def paired_t_test(baseline: Any, treatment: Any, *,
             "itself rather than a p-value")
         return _stamp(result, data_kind)
     t_stat = mean / (sd / math.sqrt(n))
-    p_value = 2.0 * (1.0 - t_cdf(abs(t_stat), n - 1))
+    # Two-sided p directly as the regularised incomplete beta.
+    # 2*(1 - t_cdf(|t|)) cancels catastrophically for large |t|
+    # and reports p=0.0 where the true p is merely very small.
+    p_value = _regularised_beta(
+        (n - 1) / ((n - 1) + t_stat * t_stat), (n - 1) / 2.0, 0.5)
     result.update(t_statistic=t_stat, p_value=min(1.0, max(0.0, p_value)),
                   p_value_method="exact from the t distribution",
                   significant_at_alpha=p_value < alpha,
@@ -497,8 +536,7 @@ def wilcoxon_signed_rank(baseline: Any = None, treatment: Any = None, *,
     otherwise a tie-corrected normal approximation with continuity
     correction, labelled as such.
     """
-    if not 0.0 < alpha < 1.0:
-        raise ValueError("alpha must be in (0, 1)")
+    alpha = _probability(alpha, "alpha")
     if differences is not None:
         if baseline is not None or treatment is not None:
             raise ValueError("pass baseline+treatment or differences, "
@@ -538,8 +576,15 @@ def wilcoxon_signed_rank(baseline: Any = None, treatment: Any = None, *,
     w_plus = math.fsum(r for r, d in zip(ranks, nonzero) if d > 0)
     w_minus = math.fsum(r for r, d in zip(ranks, nonzero) if d < 0)
     statistic = min(w_plus, w_minus)
-    result.update(w_plus=w_plus, w_minus=w_minus, statistic=statistic,
-                  median_difference=percentile(usable, 50))
+    result.update(
+        w_plus=w_plus, w_minus=w_minus, statistic=statistic,
+        median_difference=percentile(usable, 50),
+        # Matched-pairs rank-biserial correlation: +1 when every
+        # ranked difference is positive, -1 when every one is
+        # negative, 0 when the rank sums balance.
+        rank_biserial_correlation=(
+            (w_plus - w_minus) / (w_plus + w_minus)
+            if (w_plus + w_minus) > 0 else None))
     if n <= WILCOXON_EXACT_MAX_N:
         # Ranks are multiples of 0.5; scale by 2 for integer DP.
         scaled = [int(round(2 * r)) for r in ranks]
@@ -571,8 +616,9 @@ def wilcoxon_signed_rank(baseline: Any = None, treatment: Any = None, *,
             result.update(p_value=None,
                           undefined_reason="rank variance is zero")
             return _stamp(result, data_kind)
-        z = (abs(w_plus - mean_w) - 0.5) / math.sqrt(var_w)
-        p_value = min(1.0, 2.0 * (1.0 - _normal_cdf(max(0.0, z))))
+        z = max(0.0, (abs(w_plus - mean_w) - 0.5)
+                / math.sqrt(var_w))
+        p_value = min(1.0, 2.0 * (1.0 - _normal_cdf(z)))
         method = ("normal approximation, tie-corrected, with "
                   "continuity correction")
         result["z_statistic"] = z
@@ -591,8 +637,7 @@ def sign_test(baseline: Any = None, treatment: Any = None, *,
               differences: Any = None, alpha: float = 0.05,
               data_kind: str | None = None) -> dict:
     """Exact two-sided sign test (doubled smaller binomial tail)."""
-    if not 0.0 < alpha < 1.0:
-        raise ValueError("alpha must be in (0, 1)")
+    alpha = _probability(alpha, "alpha")
     if differences is not None:
         if baseline is not None or treatment is not None:
             raise ValueError("pass baseline+treatment or differences, "
@@ -692,6 +737,17 @@ def ablation_comparison(baseline: dict, variants: dict, *,
     if not isinstance(variants, dict) or not variants:
         raise ValueError("variants must be a non-empty "
                          "{name: {metric: values}} object")
+    # Materialise every series once: a generator baseline would
+    # otherwise be exhausted by the first variant and silently
+    # compare later variants against nothing.
+    baseline = {metric: _as_list(values, f"baseline[{metric!r}]")
+                for metric, values in baseline.items()}
+    variants = {
+        name: ({metric: _as_list(values, f"variants[{name!r}]"
+                                          f"[{metric!r}]")
+                for metric, values in metrics.items()}
+               if isinstance(metrics, dict) else metrics)
+        for name, metrics in variants.items()}
     comparisons: dict[str, dict] = {}
     test_count = 0
     for name, metrics in variants.items():
@@ -752,10 +808,288 @@ def ablation_comparison(baseline: dict, variants: dict, *,
     return _stamp(result, data_kind)
 
 
+# -- inter-rater agreement -----------------------------------------------------
+
+
+def cohen_kappa(ratings_a: Any, ratings_b: Any, *,
+                data_kind: str | None = None) -> dict:
+    """Cohen's kappa for two raters labelling the same cases.
+
+    ``ratings_a`` / ``ratings_b`` are paired category labels (text
+    or numbers). A pair with a missing (``None``) label on either
+    side is excluded pairwise and counted, never treated as a
+    category. kappa = (po - pe) / (1 - pe), where ``po`` is the
+    observed agreement rate and ``pe`` the chance agreement from
+    the two raters' marginal category rates. Kappa is undefined
+    (``value`` None + reason, agreement rate still reported) when
+    pe = 1, which happens when both raters always use one and the
+    same category. No strength label ("substantial", ...) is
+    attached: those bands are conventions, not measurements.
+    """
+    a_items = _as_list(ratings_a, "ratings_a")
+    b_items = _as_list(ratings_b, "ratings_b")
+    if len(a_items) != len(b_items):
+        raise ValueError(
+            f"paired ratings must have equal length, got "
+            f"{len(a_items)} vs {len(b_items)}")
+    pairs: list[tuple[Any, Any]] = []
+    excluded = []
+    for index, (a, b) in enumerate(zip(a_items, b_items)):
+        bad = [name for name, v in (("ratings_a", a), ("ratings_b", b))
+               if v is None or isinstance(v, bool)
+               or not isinstance(v, (str, int, float))
+               or (isinstance(v, float) and not math.isfinite(v))
+               or (isinstance(v, str) and not v.strip())]
+        if bad:
+            excluded.append({
+                "index": index,
+                "reason": "unusable " + " and ".join(bad)
+                          + " label (pairwise exclusion)"})
+        else:
+            pairs.append((a.strip() if isinstance(a, str) else a,
+                          b.strip() if isinstance(b, str) else b))
+    n = len(pairs)
+    result: dict[str, Any] = {
+        "statistic": "Cohen kappa (two raters)",
+        "n": n,
+        "n_supplied": len(a_items),
+        "excluded_count": len(excluded),
+        "excluded": excluded,
+        "assumptions": [
+            "both raters labelled the same cases independently",
+            "categories are nominal; kappa gives no partial credit "
+            "for near-miss categories",
+            "chance agreement pe is computed from the raters' own "
+            "marginal category rates, so kappa depends on category "
+            "prevalence and is not comparable across very different "
+            "prevalences without care",
+        ],
+        "warnings": _small_n_warnings(n, "paired ratings"),
+    }
+    if n == 0:
+        result.update(value=None, agreement_rate=None,
+                      chance_agreement=None, categories=[],
+                      undefined_reason="no case has both raters' "
+                                       "labels recorded")
+        return _stamp(result, data_kind)
+    categories = sorted({label for pair in pairs for label in pair},
+                        key=lambda v: (str(type(v)), str(v)))
+    agreements = sum(1 for a, b in pairs if a == b)
+    po = agreements / n
+    marginals: dict[str, dict[str, float]] = {}
+    pe = 0.0
+    for side, index in (("ratings_a", 0), ("ratings_b", 1)):
+        marginals[side] = {
+            str(category): sum(1 for pair in pairs
+                               if pair[index] == category) / n
+            for category in categories}
+    for category in categories:
+        pe += (marginals["ratings_a"][str(category)]
+               * marginals["ratings_b"][str(category)])
+    result.update(agreement_count=agreements, agreement_rate=po,
+                  chance_agreement=pe,
+                  categories=[str(c) for c in categories],
+                  marginals=marginals)
+    if pe >= 1.0:
+        result.update(
+            value=None,
+            undefined_reason="chance agreement is 1 (both raters "
+                             "always used one and the same "
+                             "category), so kappa is undefined; "
+                             "the agreement rate still stands")
+    else:
+        result.update(value=(po - pe) / (1.0 - pe),
+                      undefined_reason=None)
+    return _stamp(result, data_kind)
+
+
+# -- sample-size planning --------------------------------------------------------
+
+
+def sample_size_estimate(pilot_differences: Any = None, *,
+                         pilot_sd: float | None = None,
+                         pilot_variance: float | None = None,
+                         effect_size: float | None = None,
+                         standardized_effect: float | None = None,
+                         alpha: float = 0.05, power: float = 0.80,
+                         design: str = "paired",
+                         two_sided: bool = True,
+                         data_kind: str | None = None) -> dict:
+    """Pilot-based sample-size estimate (normal approximation).
+
+    Paired design: ``n_pairs = ((z_alpha + z_power) * pilot_sd /
+    effect)^2`` where ``pilot_sd`` is the SD of pilot paired
+    differences. Two-sample design (equal groups): the same
+    quantity times 2, per group. Supply exactly one pilot basis
+    (``pilot_differences``, ``pilot_sd`` or ``pilot_variance``)
+    plus ``effect_size``, or a ``standardized_effect``
+    (effect / SD) instead. Conflicting inputs raise rather than
+    silently overriding each other. With no pilot basis and no
+    standardized effect the result is unavailable, never guessed.
+
+    This is a planning estimate: the normal approximation ignores
+    t critical values, so at small n the exact t-based size is
+    larger (standardized effect 0.5, alpha 0.05 two-sided, power
+    0.80: normal approximation 32 pairs / 63 per group; exact
+    t-based 34 pairs / 64 per group). Record the assumptions with
+    the protocol before freezing it.
+    """
+    if design not in ("paired", "two_sample"):
+        raise ValueError("design must be 'paired' or 'two_sample'")
+    alpha = _probability(alpha, "alpha")
+    power = _probability(power, "power")
+    if not isinstance(two_sided, bool):
+        raise ValueError("two_sided must be true or false")
+    bases = [name for name, value in (
+        ("pilot_differences", pilot_differences),
+        ("pilot_sd", pilot_sd),
+        ("pilot_variance", pilot_variance)) if value is not None]
+    if len(bases) > 1:
+        raise ValueError(
+            "supply exactly one pilot basis, not "
+            + " and ".join(bases)
+            + "; conflicting pilot inputs are not merged silently")
+    if effect_size is not None and standardized_effect is not None:
+        raise ValueError(
+            "supply effect_size or standardized_effect, not both")
+    for name, value in (("effect_size", effect_size),
+                        ("standardized_effect", standardized_effect)):
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, (int, float))
+                                  or not math.isfinite(value)
+                                  or value == 0):
+            raise ValueError(f"{name} must be a non-zero finite number")
+    assumptions = [
+        "normal approximation for the mean difference (z critical "
+        "values, not t); exact t-based sizing needs slightly more "
+        "observations at small n",
+        "pilot variance carries over to the main study and the "
+        "true effect is at least the target effect; a smaller true "
+        "effect or larger variance raises the required size",
+        ("paired differences are independent"
+         if design == "paired" else
+         "two independent groups of equal size with a common SD"),
+        "alpha, power, design and sidedness as recorded in this "
+        "estimate; changing any of them changes the size",
+    ]
+    result: dict[str, Any] = {
+        "statistic": "sample-size estimate from pilot variance",
+        "estimate": True,
+        "estimate_label": "Estimate only (normal approximation "
+                          "from pilot variance)",
+        "design": design, "alpha": alpha, "power": power,
+        "two_sided": two_sided,
+        "assumptions": assumptions,
+        "warnings": [],
+    }
+
+    def unavailable(reason: str) -> dict:
+        result.update(value=None, required_n=None, available=False,
+                      undefined_reason=reason)
+        return _stamp(result, data_kind)
+
+    pilot_n = None
+    sd = None
+    if pilot_differences is not None:
+        usable, excluded = _clean(pilot_differences,
+                                  "pilot_differences")
+        if excluded:
+            raise ValueError(
+                "pilot_differences contains missing/non-numeric/"
+                "non-finite values; remove or explain unusable "
+                "pilot observations before sizing from them")
+        pilot_n = len(usable)
+        if pilot_n >= 2:
+            mean = math.fsum(usable) / pilot_n
+            sd = math.sqrt(
+                math.fsum((v - mean) ** 2 for v in usable)
+                / (pilot_n - 1))
+    elif pilot_sd is not None:
+        if isinstance(pilot_sd, bool) \
+                or not isinstance(pilot_sd, (int, float)) \
+                or not math.isfinite(pilot_sd) or pilot_sd < 0:
+            raise ValueError("pilot_sd must be a finite number >= 0")
+        sd = float(pilot_sd)
+    elif pilot_variance is not None:
+        if isinstance(pilot_variance, bool) \
+                or not isinstance(pilot_variance, (int, float)) \
+                or not math.isfinite(pilot_variance) \
+                or pilot_variance < 0:
+            raise ValueError(
+                "pilot_variance must be a finite number >= 0")
+        sd = math.sqrt(float(pilot_variance))
+
+    if effect_size is None and standardized_effect is None:
+        return unavailable(
+            "no target effect supplied (effect_size or "
+            "standardized_effect), so no sample size can be "
+            "estimated")
+    if standardized_effect is not None:
+        ratio = abs(float(standardized_effect))
+    else:
+        if sd is None:
+            return unavailable(
+                "no pilot variance available (supply at least two "
+                "pilot differences, pilot_sd, or pilot_variance), "
+                "so no sample size can be estimated")
+        if sd == 0.0:
+            return unavailable(
+                "pilot SD is zero, so the formula would claim any "
+                "sample size suffices; collect pilot data with "
+                "real variation first")
+        ratio = abs(float(effect_size)) / sd
+
+    z_alpha = normal_ppf(1.0 - alpha / 2.0) if two_sided \
+        else normal_ppf(1.0 - alpha)
+    z_power = normal_ppf(power)
+    unrounded = ((z_alpha + z_power) / ratio) ** 2
+    if design == "two_sample":
+        unrounded *= 2.0
+    required = max(2, math.ceil(unrounded))
+    warnings = [
+        "estimate only: pilot variance is uncertain and the true "
+        "effect may be smaller than the target, either of which "
+        "raises the required size",
+        "normal approximation; exact t-based sizing at small n "
+        "needs slightly more observations",
+    ]
+    if pilot_n is not None and pilot_n < SMALL_N:
+        warnings.append(
+            f"pilot sample is small (n={pilot_n}); its variance "
+            "estimate is fragile")
+    if power <= alpha:
+        warnings.append(
+            "target power is not above alpha; check the design "
+            "inputs")
+    result.update(
+        value=required, required_n=required, available=True,
+        undefined_reason=None,
+        unit=("pairs" if design == "paired"
+              else "observations per group"),
+        required_pairs=required if design == "paired" else None,
+        required_per_group=(required if design == "two_sample"
+                            else None),
+        required_total=(required if design == "paired"
+                        else 2 * required),
+        unrounded_n=unrounded,
+        z_alpha=z_alpha, z_power=z_power,
+        effect_size=(float(effect_size)
+                     if effect_size is not None else None),
+        standardized_effect=ratio,
+        pilot_sd=sd,
+        pilot_variance=(sd ** 2 if sd is not None else None),
+        pilot_n=pilot_n,
+        warnings=warnings,
+    )
+    return _stamp(result, data_kind)
+
+
+
 __all__ = [
     "SMALL_N", "VERY_SMALL_N", "WILCOXON_EXACT_MAX_N",
     "t_cdf", "t_ppf", "percentile", "describe", "mean_ci",
     "outlier_report", "paired_differences", "cohen_dz",
     "paired_t_test", "wilcoxon_signed_rank", "sign_test",
-    "paired_analysis", "ablation_comparison",
+    "paired_analysis", "ablation_comparison", "cohen_kappa",
+    "sample_size_estimate", "normal_ppf",
 ]

@@ -149,10 +149,19 @@ uncertainty; the uncertainty is propagated into the result.
 - Required records: throughput_runs with records_processed + duration_seconds
 - Missing policy: unavailable (value None + reason), never zero
 
+## time_to_correct_verified_resolution
+
+- Formula: mean(verified_at - incident start) over incidents whose resolution conclusion was correct and independently verified; verified_at is the verification time when recorded, else the correct conclusion time. Median, p95 and clock uncertainty are reported as for the other time metrics
+- Boundary: the clock starts at the recorded incident start (incident_started_at / started_at / detected_at / incident_at) and stops only at a conclusion that is correct against the independent reference conclusion, or judged correct and independently verified by someone other than its author. An incorrect conclusion does not stop the clock, and neither does an unjudged or unverified one; time spent acting on a wrong conclusion is inside the boundary. A recorded correct flag that contradicts the reference is a conflict and never stops the clock. An incident with no correct, independently verified conclusion is unresolved: excluded from the mean and listed, never counted as zero and never as resolved at its first attempt. No precomputed duration is accepted, so the verification semantics cannot be bypassed. This is distinct from mttr (first response) and recovery_time (restored/resolved timestamp, right or wrong)
+- Unit: seconds
+- Direction: lower_is_better
+- Required records: resolution_records with incident start, reference_conclusion, and resolution_attempts (concluded_at, conclusion and/or correct, verification fields)
+- Missing policy: unavailable (value None + reason), never zero
+
 ## twin_state_accuracy
 
-- Formula: F1 of twin roles vs ground-truth roles (edge F1 reported alongside when edges are supplied)
-- Boundary: roles present in twin state vs ground truth at the same snapshot; staleness is twin_sync_latency, not this metric
+- Formula: F1 of twin roles vs ground-truth roles (edge F1 reported alongside when edges are supplied). When entity states are supplied, precision/recall/F1 are also reported separately per level under `levels`: asset (non-service entity ids), service ((owning asset, service name) pairs), configuration ((entity, field, value) attribute claims) and relationship ((source, type, target) triples), each against the independent reference
+- Boundary: roles present in twin state vs ground truth at the same snapshot; per-level scores compare twin claims with the independent reference at the same snapshot and are never folded into one number. A level the reference does not assert (for example relationships when the reference is an entity/field mapping), or where both sides claim nothing, is unavailable with precision/recall None, never 0 or 1; where exactly one side is empty, the defined rate is a measured 0 and the undefined rate stays None with its reason. Extra twin configuration claims count against configuration precision. Staleness is twin_sync_latency, not this metric
 - Unit: ratio
 - Direction: higher_is_better
 - Required records: twin_state + twin_truth
@@ -177,6 +186,12 @@ decision consistency (agreement rate and Cohen's kappa),
 response effectiveness, resource overhead, and defensive
 response impact on legitimate service availability
 (before/during/after probes, degradation, observed downtime).
+Decision labels match case-insensitively; a repeated case
+counts once and a conflicting repeat is refused rather than
+overwritten. Downtime is unavailable when excluded probes
+could hide or bound an outage; all probes succeeding is a
+measured zero downtime. Degradation is during minus before
+availability, so higher (closer to zero) is better.
 Missing input is unavailable with a reason, never zero; a
 measured zero stays available. Sample size from pilot variance
 is a labelled estimate with stated assumptions. Collector

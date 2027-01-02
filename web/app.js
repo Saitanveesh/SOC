@@ -3817,7 +3817,15 @@ async function pageResearch() {
   const methRows = methodology ? [
     { item: "Objective", detail: methodology.objective || "Unavailable" },
     { item: "Independent evidence collector",
-      detail: researchVal(methodology.evidence_collector) },
+      detail: isObj(methodology.evidence_collector)
+        ? label(methodology.evidence_collector.status || "unknown") +
+          "; records: " +
+          researchVal(methodology.evidence_collector.records) +
+          "; chain: " + (isObj(methodology.evidence_collector.chain) &&
+            methodology.evidence_collector.chain.valid
+            ? "verified" : "not verified") +
+          ". " + (methodology.evidence_collector.note || "")
+        : "Unavailable" },
     { item: "Component configurations",
       detail: methodology.component_configurations
         ? (methodology.component_configurations.configuration_ids || [])
@@ -3825,13 +3833,31 @@ async function pageResearch() {
             researchVal(methodology.ablation_rows) + ")"
         : "Unavailable" },
     { item: "Protocol freeze",
-      detail: researchVal(methodology.protocol) },
+      detail: isObj(methodology.protocol)
+        ? label(methodology.protocol.freeze_status || "unknown") +
+          "; protocols recorded: " +
+          researchVal(methodology.protocol.protocols) + ". " +
+          (methodology.protocol.note || "")
+        : "Unavailable" },
     { item: "Blinded evaluation",
       detail: researchVal(methodology.blinded_evaluation) },
     { item: "Approval, consent, analyst experience",
-      detail: researchVal(methodology.human_subjects) },
+      detail: isObj(methodology.human_subjects) &&
+          methodology.human_subjects.institutional_approvals !== undefined
+        ? "Approvals: " +
+          methodology.human_subjects.institutional_approvals +
+          "; consents: " +
+          methodology.human_subjects.participant_consents +
+          "; analysts recorded: " +
+          methodology.human_subjects.analysts_recorded + ". " +
+          (methodology.human_subjects.note || "")
+        : researchVal(methodology.human_subjects) },
     { item: "Negative and failed results",
-      detail: researchVal(methodology.negative_results) },
+      detail: isObj(methodology.negative_results)
+        ? "Records retained: " +
+          researchVal(methodology.negative_results.count) + ". " +
+          (methodology.negative_results.note || "")
+        : "Unavailable" },
     { item: "Legitimate activity and false alerts",
       detail: researchVal(methodology.legitimate_activity) },
     { item: "Service availability impact",
