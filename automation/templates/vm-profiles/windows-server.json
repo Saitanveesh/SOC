@@ -2,6 +2,9 @@
   "profile_id": "windows-server-training",
   "display_name": "Windows Server training machine",
   "os": "Windows Server (version CONFIGURE)",
+  "environment_type": "windows_server",
+  "edition": "Standard or Datacenter (exact edition and version CONFIGURE)",
+  "purpose": "General Windows Server training machine, separate from the directory, web, DNS and file roles.",
   "role": "victim",
   "cpu": 4,
   "cpu_cores": 4,
@@ -9,6 +12,22 @@
   "disk_gb": 80,
   "firmware": "uefi",
   "network_segment": "exercise",
+  "network_assignment": {
+    "segment": "exercise",
+    "purpose": "Training server reachable only inside the exercise segment",
+    "allowed_peers": [
+      "active-directory-lab",
+      "internal-dns-server",
+      "employee-workstation",
+      "monitor"
+    ],
+    "denied": [
+      "internet",
+      "campus",
+      "management",
+      "soc"
+    ]
+  },
   "official_media": {
     "source": "CONFIGURE",
     "filename": "CONFIGURE",
@@ -19,15 +38,66 @@
     "sysmon",
     "wazuh-agent"
   ],
+  "endpoint_agents": [
+    {
+      "name": "sysmon",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm Sysmon events reach the monitor through the Wazuh agent."
+    },
+    {
+      "name": "wazuh-agent",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm a known harmless event from this machine reaches the monitor role."
+    },
+    {
+      "name": "qemu-guest-agent",
+      "required": true,
+      "source": "CONFIGURE: official media or offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm the hypervisor reports the guest agent responding; absence is reported, never assumed healthy."
+    }
+  ],
   "snapshot_plan": [
     "clean-install",
     "training-baseline"
   ],
+  "recovery": {
+    "baseline_snapshot": "training-baseline",
+    "steps": [
+      "Stop the virtual machine or confirm it is stopped.",
+      "Roll back to the training-baseline snapshot through the approval-gated Proxmox operation.",
+      "Start the machine and confirm it reaches the expected logon or service state."
+    ],
+    "verify": [
+      "Endpoint agents report to the monitor role.",
+      "Isolation check passes: exercise segment only, no host sharing, no external network.",
+      "Configured training role answers only inside the exercise segment."
+    ]
+  },
   "isolation": {
     "host_sharing": false,
     "external_network": false,
     "clipboard_sharing": false
   },
+  "dependencies": [
+    "active-directory-lab",
+    "internal-dns-server"
+  ],
+  "services": [
+    {
+      "name": "training-server-role",
+      "purpose": "Instructor-approved Windows Server role, configured locally after approval",
+      "planned_ports": [],
+      "external_access": false
+    }
+  ],
   "applications": [
     {
       "name": "CONFIGURE: approved training web application",

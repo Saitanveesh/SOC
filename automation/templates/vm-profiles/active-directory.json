@@ -1,0 +1,164 @@
+{
+  "profile_id": "active-directory-lab",
+  "display_name": "Active Directory lab domain controller",
+  "os": "Windows Server (version CONFIGURE)",
+  "environment_type": "active_directory",
+  "edition": "Standard or Datacenter (exact edition and version CONFIGURE)",
+  "purpose": "Fictional training domain: invented users, groups and policies for identity exercises.",
+  "role": "victim",
+  "cpu": 4,
+  "cpu_cores": 4,
+  "memory_mb": 8192,
+  "disk_gb": 80,
+  "firmware": "uefi",
+  "network_segment": "exercise",
+  "network_assignment": {
+    "segment": "exercise",
+    "purpose": "Domain controller for fictional accounts, exercise segment only",
+    "allowed_peers": [
+      "employee-workstation",
+      "windows11-victim",
+      "file-server",
+      "monitor"
+    ],
+    "denied": [
+      "internet",
+      "campus",
+      "management",
+      "soc"
+    ]
+  },
+  "official_media": {
+    "source": "CONFIGURE",
+    "filename": "CONFIGURE",
+    "sha256": "CONFIGURE"
+  },
+  "licence_note": "Use only official licensed media. The administrator records the licence type and offline activation method in the private local inventory and activates the machine locally. No product key is stored in this repository.",
+  "guest_agents": [
+    "sysmon",
+    "wazuh-agent"
+  ],
+  "endpoint_agents": [
+    {
+      "name": "sysmon",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm Sysmon events reach the monitor through the Wazuh agent."
+    },
+    {
+      "name": "wazuh-agent",
+      "required": true,
+      "source": "CONFIGURE: offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm a known harmless event from this machine reaches the monitor role."
+    },
+    {
+      "name": "qemu-guest-agent",
+      "required": true,
+      "source": "CONFIGURE: official media or offline package",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "verify": "Confirm the hypervisor reports the guest agent responding; absence is reported, never assumed healthy."
+    }
+  ],
+  "snapshot_plan": [
+    "clean-install",
+    "training-baseline"
+  ],
+  "recovery": {
+    "baseline_snapshot": "training-baseline",
+    "steps": [
+      "Stop the virtual machine or confirm it is stopped.",
+      "Roll back to the training-baseline snapshot through the approval-gated Proxmox operation.",
+      "Start the machine and confirm it reaches the expected logon or service state."
+    ],
+    "verify": [
+      "Endpoint agents report to the monitor role.",
+      "Isolation check passes: exercise segment only, no host sharing, no external network.",
+      "Fictional domain users can sign in from a victim workstation."
+    ]
+  },
+  "isolation": {
+    "host_sharing": false,
+    "external_network": false,
+    "clipboard_sharing": false
+  },
+  "dependencies": [
+    "internal-dns-server"
+  ],
+  "services": [
+    {
+      "name": "active-directory-domain-services",
+      "purpose": "Fictional training domain logon and directory",
+      "planned_ports": [
+        53,
+        88,
+        389,
+        445
+      ],
+      "external_access": false
+    },
+    {
+      "name": "group-policy",
+      "purpose": "Training policies for fictional workstation accounts",
+      "planned_ports": [],
+      "external_access": false
+    }
+  ],
+  "fictional_users": [
+    {
+      "username": "aisha.example",
+      "display_name": "Aisha Example",
+      "role": "Finance assistant",
+      "department": "Finance",
+      "email": "aisha@example.example",
+      "fictional": true
+    },
+    {
+      "username": "rohan.example",
+      "display_name": "Rohan Example",
+      "role": "Support technician",
+      "department": "IT Support",
+      "email": "rohan@example.example",
+      "fictional": true
+    },
+    {
+      "username": "meera.example",
+      "display_name": "Meera Example",
+      "role": "Team lead",
+      "department": "Operations",
+      "email": "meera@example.example",
+      "fictional": true
+    },
+    {
+      "username": "training.admin.example",
+      "display_name": "Training Admin Example",
+      "role": "Fictional domain administrator (training only)",
+      "department": "IT Support",
+      "email": "training.admin@example.example",
+      "fictional": true
+    }
+  ],
+  "fictional_groups": [
+    "Training-Finance-Example",
+    "Training-Operations-Example",
+    "Training-ITSupport-Example"
+  ],
+  "applications": [
+    {
+      "name": "CONFIGURE: approved directory administration tools",
+      "installer_filename": "CONFIGURE",
+      "sha256": "CONFIGURE",
+      "purpose": "Manage fictional training accounts only"
+    }
+  ],
+  "notes": [
+    "Planning template only. Build after the hardware survey, lead approval and faculty approval.",
+    "Verify the official media checksum before installation (see README.md in this folder).",
+    "Fictional accounts and synthetic documents only. No real personal data.",
+    "Take the clean-install snapshot after installation and agents, then training-baseline after setup. Test restore before any exercise."
+  ]
+}

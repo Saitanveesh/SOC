@@ -22,6 +22,7 @@ is never counted as confirmed.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -91,9 +92,28 @@ def _component(name: str, score: float | None, confidence: float,
                provenance: str = "unknown") -> dict:
     if provenance not in _PROVENANCE_RANK:
         provenance = "unknown"
+    # A non-finite or out-of-range rate is undefined, never clamped
+    # into a perfect (or any) score: NaN/inf previously became 100.
+    if score is not None and (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score) or not 0.0 <= score <= 100.0):
+        score = None
+        unknown_reason = unknown_reason or (
+            "the supplied rate was not a finite number from 0 to 100, "
+            "so this component is undefined")
+    if (isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not math.isfinite(confidence)):
+        confidence = 0.0
     return {
         "weight": WEIGHTS[name],
-        "score": _round(max(0.0, min(100.0, score))) if score is not None else None,
+        "score": _round(score) if score is not None else None,
+        # Explicit undefined-rate marker: consumers must not have to
+        # infer "unknown" from a missing/None score alone.
+        "rate_defined": score is not None,
+        "undefined_reason": None if score is not None else (
+            unknown_reason or "no evidence, so this rate is undefined"),
         "confidence": _round(max(0.0, min(100.0, confidence))),
         "evidence": evidence,
         "unknown_reason": unknown_reason,
@@ -107,8 +127,17 @@ def _aggregate(components: dict[str, dict]) -> dict:
     known = {n: c for n, c in components.items() if c["score"] is not None}
     known_weight = sum(c["weight"] for c in known.values())
     missing_weight = 100 - known_weight
+    defined = sorted(known)
+    undefined = sorted(set(components) - set(known))
     if not known:
-        return {"score": None, "confidence_percent": 0.0,
+        return {"score": None, "rate_defined": False,
+                "undefined_reason": (
+                    "no component has evidence, so the posture rate "
+                    "is undefined"),
+                "defined_components": defined,
+                "undefined_components": undefined,
+                "known_weight": 0, "missing_weight": 100,
+                "confidence_percent": 0.0,
                 "score_range": [0.0, 100.0]}
     points = sum(c["score"] * c["weight"] / 100.0 for c in known.values())
     score = points / known_weight * 100.0
@@ -121,6 +150,12 @@ def _aggregate(components: dict[str, dict]) -> dict:
     high = min(100.0, points + missing_weight + uncertainty)
     return {
         "score": _round(score),
+        "rate_defined": True,
+        "undefined_reason": None,
+        "defined_components": defined,
+        "undefined_components": undefined,
+        "known_weight": known_weight,
+        "missing_weight": missing_weight,
         "confidence_percent": _round(confidence),
         "score_range": [_round(low), _round(high)],
     }
@@ -132,8 +167,26 @@ def _score_from_value(value: Any) -> float | None:
         return 100.0 if value else 0.0
     if isinstance(value, (int, float)):
         number = float(value)
+        if not math.isfinite(number) or number < 0 or number > 100:
+            return None
         return number * 100.0 if 0 <= number <= 1 else number
     if isinstance(value, dict):
+        # Explicit passed/total rate: a zero denominator is an
+        # undefined rate (None), never 0% or 100%.
+        if "total" in value and (
+                "passed" in value or "ok_count" in value
+                or "numerator" in value):
+            total = value.get("total")
+            passed = value.get(
+                "passed", value.get("ok_count", value.get("numerator")))
+            if (isinstance(total, bool) or isinstance(passed, bool)
+                    or not isinstance(total, (int, float))
+                    or not isinstance(passed, (int, float))
+                    or not math.isfinite(total)
+                    or not math.isfinite(passed)
+                    or total <= 0 or passed < 0 or passed > total):
+                return None
+            return 100.0 * passed / total
         for key in ("score", "percent", "percentage", "coverage_percent",
                     "coverage", "value", "ratio"):
             if key in value:
@@ -189,7 +242,11 @@ def _checks_component(name: str, value: Any, label: str) -> dict:
             return _component(name, None, 0, [],
                               f"the {label} information has no readable score")
         confidence = value.get("confidence", value.get("confidence_percent", 80))
-        if isinstance(confidence, (int, float)) and confidence <= 1:
+        if (isinstance(confidence, bool)
+                or not isinstance(confidence, (int, float))
+                or not math.isfinite(confidence)):
+            confidence = 0.0
+        elif confidence <= 1:
             confidence = confidence * 100
         if not evidence:
             evidence = [f"{label} score supplied by the caller: {score:.0f}/100"]
@@ -219,12 +276,19 @@ def _incidents_component(incidents: Any, role: str | None = None,
                               ["incident score supplied by the caller"],
                               provenance="configured")
         open_count = incidents.get("open", incidents.get("open_count"))
-        if isinstance(open_count, (int, float)):
+        if (isinstance(open_count, (int, float))
+                and not isinstance(open_count, bool)
+                and math.isfinite(open_count) and open_count >= 0):
             penalty = min(80.0, float(open_count) * 15.0)
             return _component(
                 "incidents", 100.0 - penalty, 70,
                 [f"{int(open_count)} open incident(s) reported"],
                 provenance="configured")
+        if open_count is not None:
+            return _component(
+                "incidents", None, 0, [],
+                "the reported open-incident count is not a finite "
+                "non-negative number, so the incident rate is undefined")
         incidents = incidents.get("incidents") or incidents.get("items") or []
     if not isinstance(incidents, (list, tuple)):
         return _component("incidents", None, 0, [],
@@ -285,7 +349,8 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
             evidence.append(f"health status is {health}")
         else:
             evidence.append("health is unknown")
-        services = node.get("services") or []
+        services = [s for s in (node.get("services") or [])
+                    if isinstance(s, dict)]
         if services:
             parts.append(sum(
                 _STATUS_POINTS.get(str(s.get("status", "")).lower(), 0.0)
@@ -342,7 +407,9 @@ def _monitoring_component(twin: dict, node: dict | None = None) -> dict:
 
 def _controls_component(twin: dict, node: dict | None = None) -> dict:
     if node is not None:
-        controls = node.get("controls") or node.get("agents") or []
+        controls = [c for c in (node.get("controls")
+                                or node.get("agents") or [])
+                    if isinstance(c, dict)]
         if not controls:
             return _component(
                 "controls", None, 0, [],
@@ -382,6 +449,10 @@ def _controls_component(twin: dict, node: dict | None = None) -> dict:
 def _freshness_component(twin: dict, now: datetime,
                          node: dict | None = None) -> dict:
     stale_after = twin.get("stale_after_seconds") or 900
+    if (isinstance(stale_after, bool)
+            or not isinstance(stale_after, (int, float))
+            or not math.isfinite(stale_after) or stale_after <= 0):
+        stale_after = 900
     nodes = [node] if node is not None else _nodes(twin)
     scores, evidence = [], []
     source_labels: list[str] = []
@@ -455,11 +526,30 @@ def _coverage_component(twin: dict, coverage: Any,
             # partly, telemetry-missing weakly, blind not at all.
             summary = coverage["summary"]
             total = summary.get("total")
-            if isinstance(total, (int, float)) and total > 0:
+            counts = {
+                key: summary.get(key, 0)
+                for key in ("validated", "configured",
+                            "telemetry_missing", "blind")
+            }
+            if (isinstance(total, (int, float))
+                    and not isinstance(total, bool)
+                    and math.isfinite(total) and total == 0):
+                return _component(
+                    "coverage", None, 0, [],
+                    "coverage rate is undefined: the summary covers "
+                    "0 techniques, so there is no denominator")
+            if (isinstance(total, (int, float))
+                    and not isinstance(total, bool)
+                    and math.isfinite(total) and total > 0
+                    and all(isinstance(v, (int, float))
+                            and not isinstance(v, bool)
+                            and math.isfinite(v) and v >= 0
+                            for v in counts.values())
+                    and sum(counts.values()) <= total):
                 points = (
-                    100.0 * summary.get("validated", 0)
-                    + 50.0 * summary.get("configured", 0)
-                    + 20.0 * summary.get("telemetry_missing", 0))
+                    100.0 * counts["validated"]
+                    + 50.0 * counts["configured"]
+                    + 20.0 * counts["telemetry_missing"])
                 return _component(
                     "coverage", points / total, 70,
                     [f"{summary.get('validated', 0)} validated, "
@@ -567,7 +657,8 @@ def assess_posture(
 
     segments = []
     asset_by_id = {a["id"]: a for a in assets}
-    segment_defs = twin.get("segments") or []
+    segment_defs = [s for s in (twin.get("segments") or [])
+                    if isinstance(s, dict)]
     if not segment_defs:
         grouped: dict[str, list[str]] = {}
         for asset in assets:

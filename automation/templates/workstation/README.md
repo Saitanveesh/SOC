@@ -15,7 +15,10 @@ college data onto a training workstation.
 ## Fictional people and applications
 
 `employee-template.json` lists three invented employees with roles
-and departments and `.example` addresses that can never be real.
+and departments and `.example` addresses that can never be real,
+plus fictional groups, labelled document templates, and the
+catalogue environments it applies to (`employee-workstation`,
+`windows11-victim`, `ubuntu-victim`).
 Approved applications carry `CONFIGURE` slots for the offline
 installer file name and SHA-256 checksum; the administrator fills
 them in a private local copy after choosing versions, and installs

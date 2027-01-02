@@ -5,7 +5,10 @@ college Cyber Range. The software is prepared before entering the
 lab. In the lab we only configure real infrastructure and test it.
 
 Read this whole guide before touching lab machines. Faculty
-approval is required before live exercises.
+approval is required before live exercises. For the first day,
+[monday-deployment.md](monday-deployment.md) puts these phases into
+one gated sequence with the exact physical, licence and credential
+dependencies and the T01–T28 acceptance checklist.
 
 Words used in this guide:
 
@@ -281,8 +284,11 @@ never fabricate events to pass.
 
 ## Phase 12 — Acceptance and backup
 
-Do: run acceptance checks T01–T19 from `tests/acceptance.md` in
-the real lab and record evidence privately. Back up the platform
+Do: run acceptance checks T01–T19 from `tests/acceptance.md` and
+the proposed Monday checks T20–T28 from `docs/monday-deployment.md`
+(red/blue workspaces, training run, research run, startup/health,
+backup/recovery, credential/licence audit, offline package,
+failure/stop) in the real lab and record evidence privately. Back up the platform
 database and configuration. Repeat the full exercise three times
 before claiming the pilot works.
 
@@ -305,7 +311,7 @@ Expected: signed acceptance record and a tested restore.
 - [ ] Agents active, ingestion sources ok, dedupe verified
 - [ ] Console shows LABORATORY MODE, no mock/demo labels
 - [ ] First exercise pack approved by instructor
-- [ ] Acceptance T01–T19 recorded with private evidence
+- [ ] Acceptance T01–T19 and Monday T20–T28 recorded with private evidence
 - [ ] Database backup taken and restore tested
 - [ ] Digital twin checked against the real range: every node/edge
       label (observed/configured/inferred/stale/unknown) matches

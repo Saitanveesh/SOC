@@ -21,6 +21,7 @@ note saying which path was taken. Model output is untrusted input.
 from __future__ import annotations
 
 import http.client
+import math
 import ipaddress
 import ssl
 import json
@@ -117,7 +118,11 @@ _LOOPBACK_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
 _PRIVATE_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_REQUEST_BYTES = 1024 * 1024
 MAX_TIMEOUT_SECONDS = 60.0
+MAX_ANALYSE_EVENTS = 5000
+MAX_EVAL_CASES = 10_000
+MAX_EVAL_EVENTS_PER_CASE = 1000
 
 
 def _check_local_host(host: str) -> tuple[str, bool]:
@@ -201,7 +206,14 @@ class LocalHTTPModelClient:
         self.endpoint = endpoint.strip()
 
     def analyse(self, request: dict) -> dict:
+        if not isinstance(request, dict):
+            raise RuntimeError("local model request must be an object")
         body = json.dumps(request).encode("utf-8")
+        if len(body) > MAX_REQUEST_BYTES:
+            raise RuntimeError(
+                "local model request exceeded the "
+                f"{MAX_REQUEST_BYTES}-byte request cap; refusing to "
+                "send an unbounded event dump to the model")
         if self.scheme == "https":
             connection = http.client.HTTPSConnection(
                 self.host, self.port, timeout=self.timeout,
@@ -222,18 +234,33 @@ class LocalHTTPModelClient:
                 },
             )
             response = connection.getresponse()
+            status = response.status
+            getheader = getattr(response, "getheader", None)
+            content_type = (getheader("Content-Type") or ""
+                            if callable(getheader) else "")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise RuntimeError(
                     "local model reply exceeded the "
                     f"{MAX_RESPONSE_BYTES}-byte response cap")
-        except OSError as exc:
+        except RuntimeError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            # Includes TLS failures and malformed HTTP replies
+            # (BadStatusLine etc. are not OSError subclasses).
             raise RuntimeError(f"local model request failed: {exc}") from None
         finally:
             connection.close()
-        if response.status != 200:
+        if status != 200:
+            # Redirects are refused, never followed: a redirect
+            # could point lab data at a non-allowlisted host.
             raise RuntimeError(
-                f"local model returned HTTP {response.status}, not 200"
+                f"local model returned HTTP {status}, not 200"
+            )
+        if content_type and "json" not in content_type.lower():
+            raise RuntimeError(
+                "local model reply Content-Type "
+                f"{content_type!r} is not JSON; refusing to parse it"
             )
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -272,6 +299,11 @@ def analyse_events(
     validation) is discarded and the rule-based result is used, with
     the reason recorded in ``notes``/``model_errors``.
     """
+    if (isinstance(limit, bool) or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_ANALYSE_EVENTS):
+        raise ValueError(
+            f"limit must be a whole number from 1 to "
+            f"{MAX_ANALYSE_EVENTS}")
     events = store.query(
         instance_id=instance_id, exercise_id=exercise_id, limit=limit
     )
@@ -301,10 +333,13 @@ def analyse_events(
     # Defence in depth: every cited evidence ID must exist in the
     # store, not merely in the slice of events handed to the model.
     cited = result["analysis"].get("evidence_event_ids", [])
+    if not isinstance(cited, list):
+        cited = [cited]
     unknown = [
         event_id
         for event_id in cited
-        if isinstance(event_id, str) and store.get_event(event_id) is None
+        if not isinstance(event_id, str)
+        or store.get_event(event_id) is None
     ]
     if unknown:
         result = {
@@ -328,7 +363,15 @@ def analyse_events(
         "analysis": result["analysis"],
         "model_errors": result["model_errors"],
         "notes": notes,
-        "synthetic_only": True,
+        # Honest labelling: only claim synthetic when every event
+        # analysed is marked synthetic. Lab records must never be
+        # reported as synthetic (or vice versa) by default.
+        "synthetic_only": bool(events) and all(
+            isinstance(e, dict) and e.get("synthetic") is True
+            for e in events),
+        "synthetic_event_count": sum(
+            1 for e in events
+            if isinstance(e, dict) and e.get("synthetic") is True),
     }
 
 
@@ -358,11 +401,13 @@ def _rule_classification(alert: dict) -> dict:
         if any(keyword in text for keyword in keywords):
             category = name
             break
-    severity = alert.get("severity", "info")
+    severity = str(alert.get("severity") or "info").lower()
+    if severity not in _SEVERITY_PRIORITY:
+        severity = "info"
     return {
         "category": category,
         "severity": severity,
-        "priority": _SEVERITY_PRIORITY.get(severity, "P5"),
+        "priority": _SEVERITY_PRIORITY[severity],
         "source": "rule_based",
     }
 
@@ -389,6 +434,7 @@ def classify_and_recommend(alert: dict) -> dict:
     classification: Any = None
     recommendations: Any = None
     source = "rule_based"
+    automation_error: str | None = None
     try:
         from . import automation  # part A module; may not exist yet
     except ImportError:
@@ -398,19 +444,30 @@ def classify_and_recommend(alert: dict) -> dict:
             classification = automation.classify_alert(alert)
             recommendations = automation.recommendations_for(alert)
             source = "automation"
-        except Exception:
+        except Exception as exc:
+            # Never silent: the caller sees that automation failed
+            # and rule-based output was substituted.
+            automation_error = f"{type(exc).__name__}: {exc}"
             classification = None
             recommendations = None
     if not isinstance(classification, dict):
         classification = _rule_classification(alert)
         source = "rule_based"
     if isinstance(recommendations, list):
-        recommendations = [
-            item if isinstance(item, str) else str(
-                item.get("title") or item.get("recommendation")
-                or item.get("action") or item.get("detail") or item)
-            if isinstance(item, dict) else str(item)
-            for item in recommendations]
+        cleaned = []
+        for item in recommendations[:50]:
+            if isinstance(item, str):
+                text = item.strip()
+            elif isinstance(item, dict):
+                text = str(
+                    item.get("title") or item.get("recommendation")
+                    or item.get("action") or item.get("detail") or ""
+                ).strip()
+            else:
+                continue
+            if text:
+                cleaned.append(text[:500])
+        recommendations = cleaned
     if not isinstance(recommendations, list) or not recommendations:
         recommendations = _rule_recommendations(alert, classification)
         if source == "automation":
@@ -420,6 +477,7 @@ def classify_and_recommend(alert: dict) -> dict:
         "classification": classification,
         "recommendations": recommendations,
         "source": source,
+        "automation_error": automation_error,
     }
 
 
@@ -429,13 +487,40 @@ def evaluate(cases_path: str | Path | None = None) -> dict:
     cases: list[dict] = _BUILTIN_CASES
     source = "built_in_synthetic"
     if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # A present-but-malformed cases file is an error, never a
+        # silent fall-back to the built-in cases (which would
+        # report metrics for data the operator did not supply).
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"labelled cases file {path} is unreadable: {exc}"
+            ) from None
         loaded = data.get("cases") if isinstance(data, dict) else data
-        if isinstance(loaded, list) and loaded:
-            cases = loaded
-            source = str(path)
+        if not isinstance(loaded, list) or not loaded:
+            raise ValueError(
+                f"labelled cases file {path} contains no cases list")
+        if len(loaded) > MAX_EVAL_CASES:
+            raise ValueError(
+                f"labelled cases file has more than {MAX_EVAL_CASES} "
+                "cases")
+        cases = loaded
+        source = str(path)
     elif cases_path:
         raise ValueError(f"labelled cases file not found: {path}")
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f"cases[{index}] must be an object")
+        if case.get("label") not in ("alert", "no_alert"):
+            raise ValueError(
+                f"cases[{index}].label must be 'alert' or 'no_alert'")
+        event_types = case.get("event_types", [])
+        if (not isinstance(event_types, list)
+                or len(event_types) > MAX_EVAL_EVENTS_PER_CASE
+                or not all(isinstance(t, str) for t in event_types)):
+            raise ValueError(
+                f"cases[{index}].event_types must be a list of at "
+                f"most {MAX_EVAL_EVENTS_PER_CASE} event-type texts")
     analyser = RuleBasedAnalyser()
     scored = []
     for case in cases:
@@ -462,6 +547,27 @@ def evaluate(cases_path: str | Path | None = None) -> dict:
             }
         )
     metrics = evaluate_predictions(scored)
+    # Undefined rates are explicit: precision has no denominator
+    # when nothing was predicted as an alert, recall none when no
+    # case is labelled alert. None alone is too easy to render
+    # as 0% or 100% downstream.
+    predicted_alerts = metrics["true_positives"] + metrics["false_alerts"]
+    actual_alerts = metrics["true_positives"] + metrics["missed_alerts"]
+    metrics = {
+        **metrics,
+        "precision_defined": predicted_alerts > 0,
+        "precision_undefined_reason": (
+            None if predicted_alerts else
+            "precision is undefined: no case was predicted as an "
+            "alert, so there is no denominator"),
+        "recall_defined": actual_alerts > 0,
+        "recall_undefined_reason": (
+            None if actual_alerts else
+            "recall is undefined: no case is labelled alert, so "
+            "there is no denominator"),
+        "predicted_alerts": predicted_alerts,
+        "actual_alerts": actual_alerts,
+    }
     return {
         **metrics,
         "source": source,
@@ -497,7 +603,7 @@ def twin_context_pack(entity_id: str, graph, evidence_ids=()) -> dict:
     return {
         "entity_id": entity_id,
         "neighbourhood": neighbourhood,
-        "evidence_ids": [str(e) for e in evidence_ids],
+        "evidence_ids": [str(e) for e in list(evidence_ids)[:200]],
         "provenance": "recorded twin state; inferred relationships "
                       "remain labelled inferred",
         "execution": "none: analysis only, human authorization "
@@ -514,7 +620,7 @@ def rank_recommendations(recommendations) -> list[dict]:
     """
     weights = {"critical": 4, "high": 3, "medium": 2, "low": 1}
     ranked = []
-    for rec in recommendations or []:
+    for rec in list(recommendations or [])[:1000]:
         if not isinstance(rec, dict):
             continue
         severity = str(rec.get("severity") or "medium").lower()
@@ -523,10 +629,15 @@ def rank_recommendations(recommendations) -> list[dict]:
             confidence = float(confidence)
         except (TypeError, ValueError):
             confidence = 0.5
+        if isinstance(rec.get("confidence"), bool) \
+                or not math.isfinite(confidence):
+            # NaN previously clamped to 1.0 (full confidence).
+            confidence = 0.5
         confidence = max(0.0, min(1.0, confidence))
         score = weights.get(severity, 2) * confidence
         ranked.append({
             **rec,
+            "confidence": confidence,
             "rank_score": round(score, 4),
             "explanation": (
                 f"severity {severity} x confidence {confidence:.2f}"),

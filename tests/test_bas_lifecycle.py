@@ -10,6 +10,7 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -182,7 +183,8 @@ class SimulationRunTests(unittest.TestCase):
             live_exercise=True,
             instructor_approval={
                 "approved_by": "instructor",
-                "approved_at": "2026-01-01T09:00:00+00:00",
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+                "simulation_ids": [simulation_id],
             },
         )
         self.assertEqual(result["status"], "pass")

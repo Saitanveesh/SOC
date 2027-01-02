@@ -18,7 +18,14 @@ Hard boundaries, stated plainly:
   on real lab traffic, and it must never be reported as such.
 - A simulation linked to a live exercise needs instructor approval
   (``live_exercise=True`` plus an ``instructor_approval`` dict with
-  ``approved_by`` and ``approved_at``). The approval gate does not
+  ``approved_by``, ``approved_at`` and a binding to this simulation
+  -- ``simulation_id``/``simulation_ids`` or
+  ``technique``/``techniques``). Approvals expire: ``expires_at``
+  when given (at most seven days after approval), otherwise 24
+  hours after ``approved_at``; future-dated approvals (beyond a
+  five-minute clock-skew allowance) and expired approvals are
+  refused, so one approval cannot be replayed for another
+  simulation or indefinitely. The approval gate does not
   turn the simulation into a live action; it only records that an
   instructor agreed to link this synthetic check to that exercise.
   The real exercise packs in ``scenarios/packs/`` remain human-run,
@@ -42,7 +49,7 @@ import json
 import tempfile
 import time
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +61,17 @@ from .storage import EventStore
 EXECUTION_NOTE = (
     "none — labelled synthetic records in an isolated store only"
 )
+
+MAX_RULES = 500
+MAX_REPLAY_RECORDS = 10_000
+APPROVAL_DEFAULT_LIFETIME = timedelta(hours=24)
+APPROVAL_MAX_LIFETIME = timedelta(days=7)
+APPROVAL_CLOCK_SKEW = timedelta(minutes=5)
+_APPROVAL_KEYS = {
+    "approved_by", "approved_at", "expires_at", "simulation_id",
+    "simulation_ids", "technique", "techniques", "exercise_id",
+    "exercise_pack_id",
+}
 
 NOTE = (
     "Synthetic labelled records were evaluated in an isolated "
@@ -213,53 +231,179 @@ def _get_simulation(simulation_id: Any) -> dict:
     )
 
 
+def _approval_time(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"instructor_approval.{field} must be an ISO 8601 "
+            "timestamp text"
+        )
+    try:
+        parsed = datetime.fromisoformat(
+            value.strip().replace("Z", "+00:00")
+        )
+    except ValueError:
+        raise ValueError(
+            f"instructor_approval.{field} must be an ISO 8601 "
+            "timestamp text"
+        ) from None
+    if parsed.tzinfo is None:
+        raise ValueError(
+            f"instructor_approval.{field} must include a time "
+            "zone offset"
+        )
+    return parsed
+
+
+def _bound_values(approval: dict, singular: str, plural: str) -> set[str]:
+    values: set[str] = set()
+    one = approval.get(singular)
+    if one is not None:
+        if not isinstance(one, str) or not one.strip():
+            raise ValueError(
+                f"instructor_approval.{singular} must be non-empty text"
+            )
+        values.add(one.strip())
+    many = approval.get(plural)
+    if many is not None:
+        if not isinstance(many, (list, tuple)) or not many or not all(
+            isinstance(item, str) and item.strip() for item in many
+        ):
+            raise ValueError(
+                f"instructor_approval.{plural} must be a non-empty "
+                "list of non-empty texts"
+            )
+        values.update(item.strip() for item in many)
+    return values
+
+
 def _check_approval(
-    instructor_approval: Any, live_exercise: bool
+    instructor_approval: Any,
+    live_exercise: bool,
+    *,
+    simulation: dict | None = None,
+    exercise_id: str | None = None,
+    now: datetime | None = None,
 ) -> dict | None:
-    """Validate the instructor approval gate; return it cleaned."""
+    """Validate binding and expiry of the instructor approval gate.
+
+    A live-exercise approval must name the simulation(s) or
+    technique(s) it covers and must still be in date; an approval
+    supplied for a non-live run is checked the same way so a stale
+    or mis-bound approval is never recorded as if it applied.
+    """
     if instructor_approval is None:
         if live_exercise:
             raise ValueError(
                 "a simulation linked to a live exercise needs "
                 "instructor approval: pass instructor_approval with "
-                "approved_by and approved_at"
+                "approved_by, approved_at and simulation_id (or "
+                "simulation_ids/technique) binding it to this run"
             )
         return None
     if not isinstance(instructor_approval, dict):
         raise ValueError(
-            "instructor_approval must be an object with approved_by "
-            "and approved_at"
+            "instructor_approval must be an object with approved_by, "
+            "approved_at and a simulation binding"
+        )
+    unknown = sorted(set(instructor_approval) - _APPROVAL_KEYS)
+    if unknown:
+        raise ValueError(
+            "instructor_approval has unknown field(s): "
+            + ", ".join(str(key) for key in unknown)
         )
     approved_by = instructor_approval.get("approved_by")
-    approved_at = instructor_approval.get("approved_at")
     if not isinstance(approved_by, str) or not approved_by.strip():
         raise ValueError(
             "instructor_approval.approved_by must name the instructor "
             "who approved linking this simulation to a live exercise"
         )
-    if not isinstance(approved_at, str) or not approved_at.strip():
+    approved_at = _approval_time(
+        instructor_approval.get("approved_at"), "approved_at")
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        raise ValueError("now must include a time zone offset")
+    if approved_at > moment + APPROVAL_CLOCK_SKEW:
         raise ValueError(
-            "instructor_approval.approved_at must be an ISO 8601 "
-            "timestamp text"
+            "instructor_approval.approved_at is in the future; a "
+            "future-dated approval does not authorise this run"
         )
-    try:
-        parsed = datetime.fromisoformat(
-            approved_at.strip().replace("Z", "+00:00")
-        )
-    except ValueError:
+    if instructor_approval.get("expires_at") is not None:
+        expires_at = _approval_time(
+            instructor_approval.get("expires_at"), "expires_at")
+    else:
+        expires_at = approved_at + APPROVAL_DEFAULT_LIFETIME
+    if expires_at <= approved_at:
         raise ValueError(
-            "instructor_approval.approved_at must be an ISO 8601 "
-            "timestamp text"
-        ) from None
-    if parsed.tzinfo is None:
-        raise ValueError(
-            "instructor_approval.approved_at must include a time "
-            "zone offset"
+            "instructor_approval.expires_at must be after approved_at"
         )
-    return {
+    if expires_at - approved_at > APPROVAL_MAX_LIFETIME:
+        raise ValueError(
+            "instructor_approval expires more than seven days after "
+            "approval; approvals must be short-lived"
+        )
+    if expires_at <= moment:
+        raise ValueError(
+            "instructor approval has expired (expires_at "
+            f"{expires_at.isoformat()}); obtain a fresh approval "
+            "for this run"
+        )
+    simulation_ids = _bound_values(
+        instructor_approval, "simulation_id", "simulation_ids")
+    techniques = _bound_values(
+        instructor_approval, "technique", "techniques")
+    if live_exercise and not simulation_ids and not techniques:
+        raise ValueError(
+            "instructor approval is not bound to this simulation: "
+            "include simulation_id, simulation_ids, technique or "
+            "techniques naming what was approved"
+        )
+    if simulation is not None:
+        if simulation_ids and simulation["simulation_id"] not in simulation_ids:
+            raise ValueError(
+                "instructor approval is bound to simulation(s) "
+                + ", ".join(sorted(simulation_ids))
+                + f", not {simulation['simulation_id']!r}; an approval "
+                "for one simulation does not cover another"
+            )
+        if techniques and simulation["technique"] not in techniques:
+            raise ValueError(
+                "instructor approval is bound to technique(s) "
+                + ", ".join(sorted(techniques))
+                + f", not {simulation['technique']!r}"
+            )
+        pack = instructor_approval.get("exercise_pack_id")
+        if pack is not None and pack not in (
+                simulation.get("exercise_pack_ids") or []):
+            raise ValueError(
+                "instructor approval is bound to exercise pack "
+                f"{pack!r}, which is not linked to this simulation"
+            )
+    bound_exercise = instructor_approval.get("exercise_id")
+    if bound_exercise is not None:
+        if not isinstance(bound_exercise, str) or not bound_exercise.strip():
+            raise ValueError(
+                "instructor_approval.exercise_id must be non-empty text"
+            )
+        if exercise_id is None or bound_exercise.strip() != exercise_id:
+            raise ValueError(
+                "instructor approval is bound to exercise "
+                f"{bound_exercise.strip()!r}, not the exercise of "
+                "this run"
+            )
+    cleaned = {
         "approved_by": approved_by.strip(),
-        "approved_at": approved_at.strip(),
+        "approved_at": instructor_approval["approved_at"].strip(),
+        "expires_at": expires_at.isoformat(),
     }
+    if simulation_ids:
+        cleaned["simulation_ids"] = sorted(simulation_ids)
+    if techniques:
+        cleaned["techniques"] = sorted(techniques)
+    if bound_exercise is not None:
+        cleaned["exercise_id"] = bound_exercise.strip()
+    if instructor_approval.get("exercise_pack_id") is not None:
+        cleaned["exercise_pack_id"] = instructor_approval["exercise_pack_id"]
+    return cleaned
 
 
 def _check_rules(rules: Any) -> list[dict]:
@@ -273,6 +417,10 @@ def _check_rules(rules: Any) -> list[dict]:
         return []
     if not isinstance(rules, list):
         raise ValueError("rules must be a list of rule objects")
+    if len(rules) > MAX_RULES:
+        raise ValueError(
+            f"at most {MAX_RULES} rules may be evaluated in one "
+            "isolated simulation")
     seen: set[str] = set()
     for rule in rules:
         errors = validate_rule(rule)
@@ -388,6 +536,8 @@ def run_simulation(
     seed: int = 42,
     instructor_approval: dict | None = None,
     live_exercise: bool = False,
+    exercise_id: str | None = None,
+    now: datetime | None = None,
 ) -> dict:
     """Run one benign simulation against the supplied rules.
 
@@ -401,11 +551,15 @@ def run_simulation(
 
     With ``live_exercise=True`` the run is linked to a live
     exercise and ``instructor_approval`` (a dict with
-    ``approved_by`` and ``approved_at``) is required; without it a
-    plain ``ValueError`` is raised before anything runs.
+    ``approved_by``, ``approved_at`` and a ``simulation_id`` /
+    ``simulation_ids`` / ``technique`` binding, still within its
+    expiry) is required; without it a plain ``ValueError`` is
+    raised before anything runs. ``now`` exists for tests/replay.
     """
     simulation = _get_simulation(simulation_id)
-    approval = _check_approval(instructor_approval, bool(live_exercise))
+    approval = _check_approval(
+        instructor_approval, bool(live_exercise),
+        simulation=simulation, exercise_id=exercise_id, now=now)
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError("seed must be a whole number")
     checked_rules = _check_rules(rules)
@@ -468,6 +622,10 @@ def run_replay_evaluation(
     """
     if not isinstance(records, list) or not records:
         raise ValueError("records must be a non-empty list of records")
+    if len(records) > MAX_REPLAY_RECORDS:
+        raise ValueError(
+            f"at most {MAX_REPLAY_RECORDS} records may be replayed "
+            "in one isolated evaluation")
     if not isinstance(expected_rule_ids, list) or not all(
         isinstance(item, str) and item.strip()
         for item in expected_rule_ids

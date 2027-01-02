@@ -33,7 +33,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -179,6 +179,12 @@ class IsolationConfig:
             problems.append(
                 f"isolation.verified_at {self.verified_at!r} is not an "
                 "ISO date or date-time"
+            )
+        elif _iso_moment(self.verified_at) > (
+                datetime.now(timezone.utc) + timedelta(minutes=5)):
+            problems.append(
+                "isolation.verified_at is in the future; an "
+                "attestation cannot pre-date the check it records"
             )
         for check in REQUIRED_ISOLATION_CHECKS:
             if self.checks.get(check) is not True:
@@ -393,6 +399,15 @@ def _is_iso_time(value: Any) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _iso_moment(value: Any) -> datetime:
+    """Parse ISO date/datetime to an aware moment (UTC if naive)."""
+    parsed = datetime.fromisoformat(
+        str(value).strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _is_secret_value_key(key: str) -> bool:
@@ -788,6 +803,72 @@ def assert_lab_allows_synthetic(mode: Any) -> None:
         )
 
 
+# Markers that make a record training/demo material rather than
+# operational lab evidence. A genuine exercise record is NOT
+# training contamination merely for belonging to an exercise;
+# synthetic/demo/mock provenance is.
+_TRAINING_SOURCES = {"synthetic", "demo", "mock", "training"}
+_TRAINING_FLAGS = ("synthetic", "demo", "mock", "training_data",
+                   "is_training", "demo_data")
+
+
+def is_training_record(record: Any) -> bool:
+    """True when a record is synthetic/demo/mock training material."""
+    if not isinstance(record, dict):
+        return False
+    if any(record.get(flag) is True for flag in _TRAINING_FLAGS):
+        return True
+    for field in ("source", "provenance", "data_class", "origin"):
+        value = record.get(field)
+        if isinstance(value, str) and value.strip().lower() in _TRAINING_SOURCES:
+            return True
+    return False
+
+
+def partition_training_records(
+    records: Any,
+) -> tuple[list, list]:
+    """Split records into (operational, training) preserving order.
+
+    Non-dict entries are treated as operational here so callers'
+    own validation reports them; they are never silently dropped.
+    """
+    operational, training = [], []
+    for record in records or []:
+        (training if is_training_record(record) else operational).append(record)
+    return operational, training
+
+
+def operational_records(records: Any, mode: Any) -> list:
+    """Records usable by an operational query in ``mode``.
+
+    In laboratory mode training/synthetic/demo records are
+    *rejected* (ValueError naming their IDs) rather than silently
+    filtered, so contamination of a lab query is visible and the
+    caller must fix the query/source. In development mode records
+    pass through unchanged. Server/query code should route lab
+    operational results through this helper.
+    """
+    items = list(records or [])
+    value = getattr(mode, "mode", mode)
+    if value != LABORATORY:
+        return items
+    _operational, training = partition_training_records(items)
+    if training:
+        ids = [
+            str(r.get("event_id") or r.get("alert_id")
+                or r.get("incident_id") or r.get("id") or "?")
+            for r in training[:20]
+        ]
+        raise ValueError(
+            f"laboratory operational query rejected "
+            f"{len(training)} training/synthetic/demo record(s) "
+            f"({', '.join(ids)}); training material must not "
+            "contaminate laboratory operational results"
+        )
+    return items
+
+
 def _demo_credential_errors(
     platform: Any,
     usernames: set[str],
@@ -931,7 +1012,24 @@ def lab_start_errors(
                 f"bind host {bind_host!r} is not loopback, so remote "
                 "management needs a complete isolation attestation first"
             )
+        if config.allow_remote_management and not (
+                config.security.tls_cert_path
+                and config.security.tls_key_path
+                and config.security.require_tls):
+            errors.append(
+                "remote management in laboratory mode needs TLS: "
+                "set security.tls_cert_path, security.tls_key_path "
+                "and security.require_tls=true, so passwords and "
+                "session cookies are not sent in clear text"
+            )
 
+    if config.security.require_tls and not (
+            config.security.tls_cert_path
+            and config.security.tls_key_path):
+        errors.append(
+            "security.require_tls is true but no TLS certificate/key "
+            "is configured"
+        )
     if not config.proxmox.verify_tls:
         errors.append(
             "proxmox.verify_tls is false; TLS verification must stay "

@@ -48,10 +48,66 @@ from .topology import CONFIGURED_PATHS, segment_for_role
 PROVENANCE_LABELS = ("observed", "configured", "inferred", "stale", "unknown")
 
 ENTITY_TYPES = (
-    "host", "hypervisor", "vm", "endpoint", "service", "agent",
-    "identity", "segment", "switch", "firewall", "control",
-    "application",
+    "host", "physical_host", "hypervisor", "vm", "endpoint",
+    "operating_system", "service", "application", "agent",
+    "identity", "network", "segment", "switch", "firewall",
+    "control", "incident", "alert", "evidence",
 )
+
+# Relationship vocabulary. Unknown types are still stored (collectors
+# may name a link this list has not caught up with) but are reported
+# as unregistered by representation_summary, never silently blessed.
+RELATIONSHIP_TYPES = (
+    "hosted_on", "runs_on", "runs_os", "member_of", "allowed_path",
+    "connected_to", "depends_on", "requires", "uses", "monitors",
+    "monitored_by", "has_control", "protected_by", "has_permission",
+    "member_of_group", "authenticates_to", "provides", "exposes",
+    "affects", "involves", "evidence_for", "alert_for",
+    "incident_for", "caused_by", "mitigated_by",
+)
+
+# Display labels distinguish the five honesty states the workspace
+# shows. Canonical stored labels stay observed/configured/inferred/
+# stale/unknown; "registered" is configured, "inferred-unconfirmed"
+# is inferred, "outdated" is stale, and "unavailable" is an unknown
+# entity whose recorded status says the source is unreachable --
+# which is different from merely having no record at all.
+PROVENANCE_ALIASES = {
+    "registered": "configured",
+    "inferred-unconfirmed": "inferred",
+    "inferred_unconfirmed": "inferred",
+    "unavailable": "unknown",
+}
+PROVENANCE_DISPLAY = {
+    "observed": "observed",
+    "configured": "registered",
+    "inferred": "inferred-unconfirmed",
+    "stale": "outdated",
+    "unknown": "unknown",
+}
+UNAVAILABLE_STATUSES = (
+    "disconnected", "down", "unavailable", "offline",
+    "never_connected", "not_connected",
+)
+# A claim dated further than this into the future is clock skew, not
+# evidence about the present.
+DEFAULT_MAX_CLOCK_SKEW_SECONDS = 300
+
+# What the twin can represent, by operational category. A category
+# with no records is "unavailable" (we have no evidence), never
+# implicitly healthy/empty-by-design.
+REPRESENTATION_CATEGORIES = {
+    "physical": ("physical_host", "host", "switch", "firewall"),
+    "virtual_machines": ("vm", "hypervisor"),
+    "operating_systems": ("operating_system",),
+    "network": ("network", "segment", "switch", "firewall"),
+    "services": ("service", "application"),
+    "identities": ("identity",),
+    "agents": ("agent",),
+    "controls": ("control",),
+    "incidents": ("incident", "alert", "evidence"),
+    "endpoints": ("endpoint",),
+}
 
 # Strength of a claim about a field. ``stale`` is derived on read from
 # an observed claim, so it is not accepted as an input provenance.
@@ -59,7 +115,8 @@ _PROVENANCE_RANK = {"unknown": 0, "inferred": 1, "configured": 2,
                     "observed": 3}
 
 # Natural-key attribute names, in priority order, per identification.
-NATURAL_KEY_FIELDS = ("vmid", "agent_id", "mac", "hostname", "name")
+NATURAL_KEY_FIELDS = ("vmid", "agent_id", "incident_id", "alert_id",
+                      "evidence_id", "mac", "hostname", "name")
 
 _CONFIDENCE_WORDS = {"high": 0.9, "medium": 0.6, "low": 0.3,
                      "unknown": 0.0}
@@ -175,14 +232,23 @@ def _check_provenance(value: Any) -> str:
     if isinstance(value, str) and value in _PROVENANCE_RANK:
         return value
     label = str(value or "unknown").strip().lower()
-    if label == "stale":
+    label = PROVENANCE_ALIASES.get(label, label)
+    if label in ("stale", "outdated"):
         raise ValueError(
-            "stale is derived from an old observed claim; "
+            "stale/outdated is derived from an old observed claim; "
             "record the claim as observed with its timestamp")
     if label not in _PROVENANCE_RANK:
         raise ValueError(
-            f"provenance must be one of {', '.join(PROVENANCE_LABELS)}")
+            f"provenance must be one of {', '.join(PROVENANCE_LABELS)}"
+            " (aliases: registered, inferred-unconfirmed, unavailable)")
     return label
+
+
+def _is_future(moment: datetime | None, now: Any = None,
+               max_skew_seconds: float =
+               DEFAULT_MAX_CLOCK_SKEW_SECONDS) -> bool:
+    return moment is not None and (
+        moment - _now(now)).total_seconds() > max_skew_seconds
 
 
 def normalise_mac(value: Any) -> str:
@@ -264,21 +330,68 @@ def effective_provenance(entity: dict, now: Any = None,
     """
     if entity.get("deleted"):
         return "unknown"
+    moment = _now(now)
+    field_prov = entity.get("field_provenance") or {}
     labels = {str(p.get("provenance") or "unknown")
-              for p in (entity.get("field_provenance") or {}).values()}
+              for p in field_prov.values()}
     if not labels and entity.get("provenance"):
         labels = {str(entity["provenance"])}
     if "observed" in labels:
+        # A future-dated observation is clock skew, not proof of the
+        # present: if every observed stamp (and last_seen) is in the
+        # future, the entity is unknown, never observed/confirmed.
+        stamps = [parse_time(p.get("timestamp"))
+                  for p in field_prov.values()
+                  if p.get("provenance") == "observed"]
+        stamps = [s for s in stamps if s is not None]
         last = parse_time(entity.get("last_seen"))
-        moment = _now(now)
-        if last is not None and \
-                (moment - last).total_seconds() > stale_after_seconds:
-            return "stale"
-        return "observed"
+        if last is not None:
+            stamps.append(last)
+        if stamps and all(_is_future(s, moment) for s in stamps):
+            labels.discard("observed")
+        else:
+            if last is not None and not _is_future(last, moment) and \
+                    (moment - last).total_seconds() \
+                    > stale_after_seconds:
+                return "stale"
+            return "observed"
     for label in ("configured", "inferred"):
         if label in labels:
             return label
     return "unknown"
+
+
+def provenance_display(entity: Any, now: Any = None,
+                       stale_after_seconds: float = 900) -> str:
+    """Workspace label: observed / registered / inferred-unconfirmed
+    / outdated / unavailable / unknown.
+
+    ``unavailable`` means a record exists but says its source is
+    unreachable; plain ``unknown`` means we have no usable claim.
+    Accepts an entity/relationship dict or a canonical label.
+    """
+    if isinstance(entity, str):
+        return PROVENANCE_DISPLAY.get(
+            PROVENANCE_ALIASES.get(entity, entity), "unknown")
+    if not isinstance(entity, dict) or entity.get("deleted"):
+        return "unknown"
+    if "field_provenance" in entity or "attributes" in entity:
+        label = effective_provenance(entity, now, stale_after_seconds)
+        status = str((entity.get("attributes") or {}).get("status")
+                     or entity.get("status") or "").lower()
+    else:  # relationship-shaped
+        label = str(entity.get("provenance") or "unknown")
+        stamp = parse_time(entity.get("timestamp"))
+        if label == "observed" and _is_future(stamp, now):
+            label = "unknown"
+        elif label == "observed" and stamp is not None and (
+                _now(now) - stamp).total_seconds() \
+                > stale_after_seconds:
+            label = "stale"
+        status = ""
+    if label == "unknown" and status in UNAVAILABLE_STATUSES:
+        return "unavailable"
+    return PROVENANCE_DISPLAY.get(label, "unknown")
 
 
 def is_stale(entity: dict, now: Any = None,
@@ -540,17 +653,23 @@ class EntityStore:
         conflict_window_seconds: float = 300,
         resurrect: bool = False,
         detail: bool = True,
+        now: Any = None,
+        max_clock_skew_seconds: float = DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     ) -> dict:
         """Insert or merge one entity; returns a result record.
 
         Result: ``{entity, created, changed, conflicts, rejected_fields,
-        tombstoned}``. Field merge rules: a claim is accepted when the
-        field is new, or its provenance rank is at least the stored
-        rank and its timestamp is not older than the stored one.
-        Equal-rank differing values from different sources within
-        ``conflict_window_seconds`` keep the stored value and emit a
-        conflict. Identical re-upserts change nothing and do not bump
-        the version (idempotent replay).
+        tombstoned, clock_skew}``. Field merge rules: a claim is
+        accepted when the field is new, or its provenance rank is at
+        least the stored rank and its timestamp is not older than the
+        stored one. Equal-rank differing values from different sources
+        within ``conflict_window_seconds`` keep the stored value and
+        emit a conflict. Identical re-upserts change nothing and do
+        not bump the version (idempotent replay). A claim dated more
+        than ``max_clock_skew_seconds`` after ``now`` is clock skew:
+        it is stored as ``unknown`` provenance with ``clock_skew``
+        set, never as observed/registered proof of the present, and
+        it cannot overwrite a stronger stored claim.
         """
         etype = str(entity_type or "").strip().lower()
         if etype not in ENTITY_TYPES:
@@ -564,10 +683,14 @@ class EntityStore:
         if timestamp is not None and moment is None:
             raise ValueError(f"unparseable timestamp: {timestamp!r}")
         stamp = time_text(moment) if moment else None
-        conf = _confidence(confidence) if confidence is not None else (
-            0.9 if label == "observed" else
-            0.6 if label == "configured" else
-            0.3 if label == "inferred" else 0.0)
+        clock_skew = _is_future(moment, now, max_clock_skew_seconds)
+        if clock_skew:
+            label = "unknown"
+        conf = 0.0 if clock_skew else (
+            _confidence(confidence) if confidence is not None else (
+                0.9 if label == "observed" else
+                0.6 if label == "configured" else
+                0.3 if label == "inferred" else 0.0))
         if entity_id:
             eid = str(entity_id)
             key = eid.split(":", 1)[1] if ":" in eid else eid
@@ -611,7 +734,7 @@ class EntityStore:
                 stored_prov = existing["field_provenance"].get(field)
                 if stored_prov is None:
                     self._accept_field(existing, field, value, source,
-                                       label, conf, stamp)
+                                       label, conf, stamp, clock_skew)
                     changed = True
                     continue
                 stored_value = existing["attributes"].get(field)
@@ -624,7 +747,8 @@ class EntityStore:
                             moment is None or stored_moment is None
                             or moment >= stored_moment):
                         self._accept_field(existing, field, value, source,
-                                           label, conf, stamp)
+                                           label, conf, stamp,
+                                           clock_skew)
                         changed = True
                     continue
                 if moment is not None and stored_moment is not None \
@@ -650,7 +774,7 @@ class EntityStore:
                     rejected.append(field)
                     continue
                 self._accept_field(existing, field, value, source,
-                                   label, conf, stamp)
+                                   label, conf, stamp, clock_skew)
                 changed = True
             if label == "observed" and moment is not None:
                 last = parse_time(existing.get("last_seen"))
@@ -676,14 +800,20 @@ class EntityStore:
                         "deleted": existing["deleted"]},
                     "created": created,
                     "changed": changed, "conflicts": conflicts,
-                    "rejected_fields": rejected, "tombstoned": False}
+                    "rejected_fields": rejected, "tombstoned": False,
+                    "clock_skew": clock_skew}
 
     def _accept_field(self, entity: dict, field: str, value: Any,
                       source: str, label: str, conf: float,
-                      stamp: str | None) -> None:
+                      stamp: str | None,
+                      clock_skew: bool = False) -> None:
         entity["attributes"][field] = value
         prov = {"source": str(source), "provenance": label,
                 "confidence": conf, "timestamp": stamp}
+        if clock_skew:
+            prov["clock_skew"] = True
+            prov["basis"] = ("future-dated claim; clock skew, not "
+                             "evidence about the present")
         entity["field_provenance"][field] = prov
         entity.setdefault("_field_digests", {})[field] = _field_digest(
             field, value, prov)
@@ -764,6 +894,12 @@ class EntityStore:
         }
         result["provenance"] = effective_provenance(
             result, now, stale_after_seconds)
+        result["provenance_display"] = provenance_display(
+            result, now, stale_after_seconds)
+        result["clock_skew"] = any(
+            p.get("clock_skew") or _is_future(
+                parse_time(p.get("timestamp")), now)
+            for p in result["field_provenance"].values())
         # Confirmed only ever means directly observed and fresh.
         result["confirmed"] = result["provenance"] == "observed"
         return result
@@ -811,6 +947,38 @@ class EntityStore:
                 result.append(public)
             return result[offset:offset + limit]
 
+    def list_entities_page(self, **kwargs: Any) -> dict:
+        """list_entities with explicit totals: truncation is never
+        silent. ``truncated`` is True when more rows exist beyond
+        the returned page."""
+        limit = kwargs.get("limit", 1000)
+        offset = kwargs.get("offset", 0)
+        # Validate limit/offset through list_entities semantics,
+        # then count without its page cap so totals are exact.
+        self.list_entities(limit=limit, offset=offset)
+        with self._lock:
+            rows = []
+            for entity_id in sorted(self._entities):
+                entity = self._entities[entity_id]
+                if entity["deleted"] and not kwargs.get(
+                        "include_deleted", False):
+                    continue
+                if kwargs.get("entity_type") and \
+                        entity["type"] != kwargs["entity_type"]:
+                    continue
+                public = self._public(
+                    entity, kwargs.get("now"),
+                    kwargs.get("stale_after_seconds", 900))
+                if kwargs.get("provenance") and \
+                        public["provenance"] != kwargs["provenance"]:
+                    continue
+                rows.append(public)
+        page = rows[offset:offset + limit]
+        return {"entities": page, "total": len(rows),
+                "returned": len(page), "limit": limit,
+                "offset": offset,
+                "truncated": offset + len(page) < len(rows)}
+
     def key_index(self) -> dict:
         """Cached {(field, value): [entity_id]} natural-key index.
 
@@ -846,15 +1014,25 @@ class EntityStore:
         confidence: Any = None,
         timestamp: Any = None,
         resurrect: bool = False,
+        now: Any = None,
+        max_clock_skew_seconds: float = DEFAULT_MAX_CLOCK_SKEW_SECONDS,
     ) -> dict:
         """Insert/merge a relationship. Endpoints need not exist yet
         (collectors may learn edges first), but an edge to a tombstoned
-        entity is refused so deleted entities never reappear."""
+        entity is refused so deleted entities never reappear. A
+        future-dated edge (beyond clock-skew allowance) is stored as
+        unknown/unconfirmed with ``clock_skew`` set, never as an
+        observed edge, and cannot overwrite a stronger stored edge.
+        A weaker or older claim changes nothing, attributes included.
+        """
         label = _check_provenance(provenance)
         moment = parse_time(timestamp)
         if timestamp is not None and moment is None:
             raise ValueError(f"unparseable timestamp: {timestamp!r}")
         stamp = time_text(moment) if moment else None
+        clock_skew = _is_future(moment, now, max_clock_skew_seconds)
+        if clock_skew:
+            label = "unknown"
         rel_id = relationship_id_for(str(source_id), rel_type,
                                      str(target_id))
         with self._lock:
@@ -892,10 +1070,13 @@ class EntityStore:
                 existing["provenance"]]
             older = (moment is not None and stored_moment is not None
                      and moment < stored_moment)
-            if not created and (weaker or older) \
-                    and merged == existing["attributes"]:
+            if not created and not existing["deleted"] and (
+                    weaker or older):
                 return {"relationship": dict(existing), "created": False,
-                        "changed": False, "tombstoned_endpoint": False}
+                        "changed": False, "tombstoned_endpoint": False,
+                        "rejected": True, "clock_skew": clock_skew,
+                        "reason": "weaker or older claim cannot "
+                                  "overwrite the stored edge"}
             if merged != existing["attributes"]:
                 existing["attributes"] = merged
                 changed = True
@@ -911,7 +1092,14 @@ class EntityStore:
                         if confidence is not None else existing["confidence"])
                     existing["timestamp"] = stamp or existing["timestamp"]
                     changed = True
-            existing["confirmed"] = existing["provenance"] == "observed"
+            if clock_skew:
+                existing["clock_skew"] = True
+            existing["confirmed"] = (
+                existing["provenance"] == "observed"
+                and not _is_future(
+                    parse_time(existing.get("timestamp")), now))
+            existing["provenance_display"] = provenance_display(
+                existing, now)
             if changed:
                 if created or resurrect or any(
                         f in ("agent_id", "vmid", "mac", "hostname",
@@ -922,7 +1110,8 @@ class EntityStore:
                 self._dirty_relationships.add(rel_id)
             self._maybe_flush()
             return {"relationship": dict(existing), "created": created,
-                    "changed": changed, "tombstoned_endpoint": False}
+                    "changed": changed, "tombstoned_endpoint": False,
+                    "clock_skew": clock_skew}
 
     def delete_relationship(self, source_id: str, rel_type: str,
                             target_id: str, *,
@@ -970,19 +1159,61 @@ class EntityStore:
                 result.append(copy)
             return result[offset:offset + limit]
 
+    def list_relationships_page(self, **kwargs: Any) -> dict:
+        """list_relationships with explicit totals (never silent)."""
+        limit = kwargs.get("limit", 10000)
+        offset = kwargs.get("offset", 0)
+        self.list_relationships(limit=limit, offset=offset)
+        rows = self.list_relationships(
+            **{k: v for k, v in kwargs.items()
+               if k not in ("limit", "offset")},
+            limit=100000, offset=0)
+        # Exact total even beyond the page cap above.
+        with self._lock:
+            total = sum(
+                1 for r in self._relationships.values()
+                if (kwargs.get("include_deleted") or not r["deleted"])
+                and (not kwargs.get("provenance")
+                     or r["provenance"] == kwargs["provenance"])
+                and (not kwargs.get("rel_type")
+                     or r["type"] == kwargs["rel_type"]))
+        page = rows[offset:offset + limit]
+        return {"relationships": page, "total": total,
+                "returned": len(page), "limit": limit,
+                "offset": offset,
+                "truncated": offset + len(page) < total}
+
     # -- whole-state views ------------------------------------------
     def state(self, *, now: Any = None,
               stale_after_seconds: float = 900) -> dict:
-        """JSON-able snapshot of live entities + relationships."""
+        """JSON-able snapshot of ALL live entities + relationships.
+
+        No page cap is applied here (a capped snapshot silently
+        losing entities was a known defect); totals and an explicit
+        ``truncated: False`` are reported so callers can verify.
+        """
         with self._lock:
-            entities = self.list_entities(
-                now=now, stale_after_seconds=stale_after_seconds,
-                limit=10000)
-            relationships = self.list_relationships()
+            entities = [self._public(self._entities[eid], now,
+                                     stale_after_seconds)
+                        for eid in sorted(self._entities)
+                        if not self._entities[eid]["deleted"]]
+            relationships = []
+            for rel_id in sorted(self._relationships):
+                rel = self._relationships[rel_id]
+                if rel["deleted"]:
+                    continue
+                copy = dict(rel)
+                copy["attributes"] = dict(rel["attributes"])
+                copy["provenance_display"] = provenance_display(
+                    copy, now, stale_after_seconds)
+                relationships.append(copy)
             tombstones = sorted(
                 eid for eid, e in self._entities.items() if e["deleted"])
             return {"entities": entities,
                     "relationships": relationships,
+                    "entity_total": len(entities),
+                    "relationship_total": len(relationships),
+                    "truncated": False,
                     "tombstone_ids": tombstones,
                     "conflicts": self.conflicts()}
 
@@ -1226,8 +1457,14 @@ def entities_from_assets(assets: Any,
         segment = str(asset.get("segment") or segment_for_role(role))
         if role == "firewall":
             etype = "firewall"
+        elif role in ("hypervisor", "proxmox") or \
+                asset.get("kind") == "hypervisor":
+            etype = "hypervisor"
         elif asset.get("vmid") is not None:
             etype = "vm"
+        elif asset.get("physical") is True or \
+                asset.get("kind") in ("physical", "physical_host"):
+            etype = "physical_host"
         else:
             etype = "endpoint"
         attrs: dict[str, Any] = {
@@ -1259,6 +1496,64 @@ def entities_from_assets(assets: Any,
             "target_id": segment_spec(segment),
             "attributes": {"role": role},
             "source": "asset-registry", "provenance": "configured"})
+        asset_eid = f"{etype}:{natural}"
+        # Explicit registry fields only: an operating system, agent
+        # or control named on the asset record becomes a registered
+        # entity + edge. Nothing is inferred from role alone.
+        os_name = asset.get("operating_system")
+        if os_name not in (None, "", "unknown"):
+            os_id = entity_id_for("operating_system",
+                                  f"name={str(os_name).lower()}")
+            if os_id not in {e["entity_type"] + ":" + e["natural_key"]
+                             for e in entities}:
+                entities.append({
+                    "entity_type": "operating_system",
+                    "natural_key": f"name={str(os_name).lower()}",
+                    "attributes": {"name": os_name},
+                    "source": "asset-registry",
+                    "provenance": "configured"})
+            relationships.append({
+                "source_id": asset_eid, "rel_type": "runs_os",
+                "target_id": os_id, "attributes": {},
+                "source": "asset-registry", "provenance": "configured"})
+        if asset.get("agent_id") not in (None, ""):
+            agent_id = entity_id_for(
+                "agent", f"agent_id={asset['agent_id']}")
+            if agent_id not in {e["entity_type"] + ":" + e["natural_key"]
+                                for e in entities}:
+                entities.append({
+                    "entity_type": "agent",
+                    "natural_key": f"agent_id={asset['agent_id']}",
+                    "attributes": {"agent_id": str(asset["agent_id"]),
+                                   "status": "unknown"},
+                    "source": "asset-registry",
+                    "provenance": "configured"})
+            relationships.append({
+                "source_id": agent_id, "rel_type": "monitors",
+                "target_id": asset_eid, "attributes": {},
+                "source": "asset-registry", "provenance": "configured"})
+        for control in asset.get("controls") or []:
+            control_name = str(control.get("name")
+                               if isinstance(control, dict)
+                               else control).strip()
+            if not control_name:
+                continue
+            control_id = entity_id_for(
+                "control", f"name={control_name.lower()}")
+            if control_id not in {
+                    e["entity_type"] + ":" + e["natural_key"]
+                    for e in entities}:
+                entities.append({
+                    "entity_type": "control",
+                    "natural_key": f"name={control_name.lower()}",
+                    "attributes": {"name": control_name,
+                                   "status": "unknown"},
+                    "source": "asset-registry",
+                    "provenance": "configured"})
+            relationships.append({
+                "source_id": asset_eid, "rel_type": "has_control",
+                "target_id": control_id, "attributes": {},
+                "source": "asset-registry", "provenance": "configured"})
 
     # Configured role paths collapse to segment pairs, once each.
     seen_pairs: set[tuple[str, str]] = set()
@@ -1311,3 +1606,216 @@ def load_entities_from_assets(store: EntityStore, assets: Any,
             "changed": changed,
             "relationships": len(specs["relationships"]),
             "relationships_created": rel_created}
+
+
+# ----------------------------------------------------------------------
+# Whole-state comparison and representation audit
+# ----------------------------------------------------------------------
+
+def state_parts(value: Any) -> tuple[list[dict], list[dict]]:
+    """(entities, relationships) from a store, state dict or list."""
+    if isinstance(value, EntityStore):
+        state = value.state()
+        return state["entities"], state["relationships"]
+    if isinstance(value, dict):
+        state = value.get("state") if isinstance(
+            value.get("state"), dict) else value
+        return (list(state.get("entities") or []),
+                list(state.get("relationships") or []))
+    if isinstance(value, (list, tuple)):
+        return [e for e in value if isinstance(e, dict)], []
+    return [], []
+
+
+def _rel_key(rel: dict) -> str:
+    return str(rel.get("id") or rel.get("relationship_id") or
+               f"{rel.get('source_id')}|{rel.get('type') or rel.get('rel_type')}"
+               f"|{rel.get('target_id')}")
+
+
+def compare_states(before: Any, after: Any, *, now: Any = None,
+                   stale_after_seconds: float = 900) -> dict:
+    """Before/after comparison of two twin states.
+
+    Entities and relationships added, removed and changed, with
+    per-field ``from``/``to`` values and the provenance of each side
+    (registered vs observed vs inferred-unconfirmed vs outdated vs
+    unavailable are kept distinct). A change whose only evidence is
+    inferred is listed but never counted as confirmed. Nothing is
+    invented: ids present on neither side do not appear.
+    """
+    before_entities, before_rels = state_parts(before)
+    after_entities, after_rels = state_parts(after)
+    old = {str(e["id"]): e for e in before_entities
+           if e.get("id") and not e.get("deleted")}
+    new = {str(e["id"]): e for e in after_entities
+           if e.get("id") and not e.get("deleted")}
+    changed_entities = []
+    confirmed_changes = 0
+    for eid in sorted(set(old) & set(new)):
+        old_attrs = old[eid].get("attributes") or {}
+        new_attrs = new[eid].get("attributes") or {}
+        fields = {}
+        for field in sorted(set(old_attrs) | set(new_attrs)):
+            if old_attrs.get(field) == new_attrs.get(field):
+                continue
+            old_prov = (old[eid].get("field_provenance") or {}).get(
+                field) or {}
+            new_prov = (new[eid].get("field_provenance") or {}).get(
+                field) or {}
+            fields[field] = {
+                "from": old_attrs.get(field),
+                "to": new_attrs.get(field),
+                "from_provenance": old_prov.get("provenance")
+                or old[eid].get("provenance") or "unknown",
+                "to_provenance": new_prov.get("provenance")
+                or new[eid].get("provenance") or "unknown",
+                "from_source": old_prov.get("source"),
+                "to_source": new_prov.get("source"),
+                "to_timestamp": new_prov.get("timestamp"),
+            }
+        old_label = effective_provenance(old[eid], now,
+                                         stale_after_seconds)
+        new_label = effective_provenance(new[eid], now,
+                                         stale_after_seconds)
+        if fields or old_label != new_label:
+            confirmed = new_label == "observed"
+            confirmed_changes += int(confirmed)
+            changed_entities.append({
+                "id": eid,
+                "type": new[eid].get("type") or old[eid].get("type"),
+                "changed_fields": fields,
+                "provenance_from": old_label,
+                "provenance_to": new_label,
+                "provenance_display_from": provenance_display(
+                    old[eid], now, stale_after_seconds),
+                "provenance_display_to": provenance_display(
+                    new[eid], now, stale_after_seconds),
+                "confirmed": confirmed,
+            })
+    old_rels = {_rel_key(r): r for r in before_rels if not r.get("deleted")}
+    new_rels = {_rel_key(r): r for r in after_rels if not r.get("deleted")}
+    changed_rels = []
+    for rid in sorted(set(old_rels) & set(new_rels)):
+        o, n = old_rels[rid], new_rels[rid]
+        if (o.get("attributes") or {}) != (n.get("attributes") or {}) \
+                or o.get("provenance") != n.get("provenance"):
+            changed_rels.append({
+                "id": rid,
+                "attributes_from": o.get("attributes") or {},
+                "attributes_to": n.get("attributes") or {},
+                "provenance_from": o.get("provenance") or "unknown",
+                "provenance_to": n.get("provenance") or "unknown",
+                "confirmed": n.get("provenance") == "observed"
+                and not _is_future(parse_time(n.get("timestamp")), now),
+            })
+    added_entities = sorted(set(new) - set(old))
+    removed_entities = sorted(set(old) - set(new))
+    added_rels = sorted(set(new_rels) - set(old_rels))
+    removed_rels = sorted(set(old_rels) - set(new_rels))
+    return {
+        "added_entities": added_entities,
+        "removed_entities": removed_entities,
+        "changed_entities": changed_entities,
+        "added_relationships": added_rels,
+        "removed_relationships": removed_rels,
+        "changed_relationships": changed_rels,
+        "identical": not (added_entities or removed_entities
+                          or changed_entities or added_rels
+                          or removed_rels or changed_rels),
+        "summary": {
+            "added_entities": len(added_entities),
+            "removed_entities": len(removed_entities),
+            "changed_entities": len(changed_entities),
+            "confirmed_changed_entities": confirmed_changes,
+            "added_relationships": len(added_rels),
+            "removed_relationships": len(removed_rels),
+            "changed_relationships": len(changed_rels),
+            "before_entities": len(old), "after_entities": len(new),
+            "before_relationships": len(old_rels),
+            "after_relationships": len(new_rels),
+        },
+        "basis": "direct comparison of the two supplied states; "
+                 "inferred-only changes are listed unconfirmed",
+    }
+
+
+def representation_summary(value: Any, *, now: Any = None,
+                           stale_after_seconds: float = 900) -> dict:
+    """What the twin currently represents, category by category.
+
+    Physical hosts, VMs, operating systems, network, services,
+    identities, agents, dependencies, incidents and controls.
+    A category with no records is ``unavailable`` -- absence of
+    evidence, not evidence of a healthy empty category. Dependency
+    representation comes from dependency relationships; no
+    relationship is invented to fill a category.
+    """
+    entities, relationships = state_parts(value)
+    live = [e for e in entities if not e.get("deleted")]
+    rels = [r for r in relationships if not r.get("deleted")]
+    categories: dict[str, dict] = {}
+    for category, types in REPRESENTATION_CATEGORIES.items():
+        members = [e for e in live
+                   if str(e.get("type") or e.get("entity_type"))
+                   in types]
+        if category == "operating_systems":
+            # OS also represented as an attribute on a machine; count
+            # those separately so attribute-only OS data is visible
+            # without pretending an OS entity exists.
+            attr_only = [e for e in live
+                         if str(e.get("type")) not in types
+                         and (e.get("attributes") or {}).get(
+                             "operating_system") not in (None, "", "unknown")]
+        else:
+            attr_only = []
+        displays: dict[str, int] = {}
+        for entity in members:
+            label = provenance_display(entity, now, stale_after_seconds)
+            displays[label] = displays.get(label, 0) + 1
+        categories[category] = {
+            "entity_types": list(types),
+            "count": len(members),
+            "attribute_only_count": len(attr_only),
+            "provenance_display_counts": displays,
+            "status": "represented" if members or attr_only
+            else "unavailable",
+            "basis": ("recorded entities" if members else
+                      "attribute values only; no dedicated entity"
+                      if attr_only else
+                      "no records supplied; state is unavailable, "
+                      "not confirmed empty"),
+        }
+    dependency_types = ("depends_on", "hosted_on", "runs_on",
+                        "member_of", "requires", "uses")
+    dep_edges = [r for r in rels
+                 if str(r.get("type") or r.get("rel_type"))
+                 in dependency_types]
+    dep_displays: dict[str, int] = {}
+    for rel in dep_edges:
+        label = provenance_display(rel, now, stale_after_seconds)
+        dep_displays[label] = dep_displays.get(label, 0) + 1
+    categories["dependencies"] = {
+        "entity_types": [],
+        "relationship_types": list(dependency_types),
+        "count": len(dep_edges),
+        "attribute_only_count": 0,
+        "provenance_display_counts": dep_displays,
+        "status": "represented" if dep_edges else "unavailable",
+        "basis": "dependency relationships only; none invented",
+    }
+    unknown_rel_types = sorted({
+        str(r.get("type") or r.get("rel_type"))
+        for r in rels
+        if str(r.get("type") or r.get("rel_type"))
+        not in RELATIONSHIP_TYPES})
+    return {
+        "categories": categories,
+        "entity_total": len(live),
+        "relationship_total": len(rels),
+        "unavailable_categories": sorted(
+            name for name, info in categories.items()
+            if info["status"] == "unavailable"),
+        "unregistered_relationship_types": unknown_rel_types,
+        "truncated": False,
+    }

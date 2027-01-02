@@ -336,6 +336,38 @@ def _validate_vm_config(config: Any) -> dict[str, Any]:
     return cleaned
 
 
+def _bytes_to_mb(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value // (1024 * 1024))
+
+
+def _bytes_to_gb(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(value / (1024 ** 3), 2)
+
+
+def _vm_resources(status: dict, vmid: int) -> dict:
+    state = str(status.get("status") or "unknown").lower()
+    if state not in ("running", "stopped", "paused", "suspended"):
+        state = "unknown"
+    maxmem = status.get("maxmem")
+    maxdisk = status.get("maxdisk")
+    return {
+        "vmid": vmid,
+        "name": status.get("name"),
+        "state": state,
+        "cpu_cores": status.get("cpus"),
+        "cpu_usage": status.get("cpu"),
+        "memory_mb": _bytes_to_mb(maxmem),
+        "memory_used_mb": _bytes_to_mb(status.get("mem")),
+        "disk_gb": _bytes_to_gb(maxdisk),
+        "uptime_seconds": status.get("uptime"),
+        "mock": False,
+    }
+
+
 class ProxmoxClient:
     """HTTPS client for one Proxmox VE host (API token auth)."""
 
@@ -572,6 +604,7 @@ class ProxmoxClient:
                 "detail": sanitize_secret_text(exc, (self._token,)),
                 "mock": False,
                 "connected": False,
+                "connection_state": "disconnected",
                 "base_url": self.base_url,
                 "node": self.node,
             }
@@ -588,6 +621,7 @@ class ProxmoxClient:
             ),
             "mock": False,
             "connected": True,
+            "connection_state": "connected",
             "version": release or None,
             "base_url": self.base_url,
             "node": self.node,
@@ -659,6 +693,145 @@ class ProxmoxClient:
             "POST", self._vm_path(node, vmid) + "/status/shutdown", params
         )
 
+    def reboot_vm(self, node: str | None, vmid: int) -> Any:
+        return self._request(
+            "POST", self._vm_path(node, vmid) + "/status/reboot"
+        )
+
+    def suspend_vm(self, node: str | None, vmid: int) -> Any:
+        return self._request(
+            "POST", self._vm_path(node, vmid) + "/status/suspend"
+        )
+
+    def resume_vm(self, node: str | None, vmid: int) -> Any:
+        return self._request(
+            "POST", self._vm_path(node, vmid) + "/status/resume"
+        )
+
+    def update_vm_config(
+        self, node: str | None, vmid: int, config: dict
+    ) -> Any:
+        """Change resources/flags of an existing VM.
+
+        Network keys are refused here on purpose: segment changes
+        are a reviewed lab change, not an API operation, so a
+        victim VM can never be moved off its segment this way.
+        """
+        cleaned = _validate_vm_config(config)
+        refused = [key for key in cleaned
+                   if key.startswith("net") or key.startswith("ipconfig")
+                   or key in {"ciuser", "sshkeys", "template"}]
+        if refused:
+            raise ProxmoxValidationError(
+                "VM config update refuses network/identity keys: "
+                + ", ".join(sorted(refused))
+            )
+        return self._request(
+            "PUT", self._vm_path(node, vmid) + "/config", cleaned
+        )
+
+    def vm_resources(self, node: str | None, vmid: int) -> dict:
+        """Normalised resource/state view of one VM (read-only)."""
+        status = self.vm_status(node, vmid)
+        if not isinstance(status, dict):
+            raise ProxmoxError("Proxmox VM status was not an object")
+        return _vm_resources(status, vmid)
+
+    def node_resources(self, node: str | None = None) -> dict:
+        """Normalised resource view of the node (read-only)."""
+        status = self.node_status(node)
+        if not isinstance(status, dict):
+            raise ProxmoxError("Proxmox node status was not an object")
+        memory = status.get("memory") or {}
+        rootfs = status.get("rootfs") or {}
+        return {
+            "node": self._node(node),
+            "cpu_cores": status.get("cpuinfo", {}).get("cpus")
+            if isinstance(status.get("cpuinfo"), dict) else None,
+            "cpu_usage": status.get("cpu"),
+            "memory_total_mb": _bytes_to_mb(memory.get("total")),
+            "memory_used_mb": _bytes_to_mb(memory.get("used")),
+            "disk_total_gb": _bytes_to_gb(rootfs.get("total")),
+            "disk_used_gb": _bytes_to_gb(rootfs.get("used")),
+            "disk_available_gb": _bytes_to_gb(rootfs.get("avail")),
+            "uptime_seconds": status.get("uptime"),
+            "mock": False,
+            "connected": True,
+            "connection_state": "connected",
+        }
+
+    def vm_health(self, node: str | None, vmid: int) -> dict:
+        """Per-VM health; never raises, disconnected is explicit."""
+        try:
+            resources = self.vm_resources(node, vmid)
+        except Exception as exc:
+            return {
+                "vmid": vmid,
+                "status": "unavailable",
+                "state": "unknown",
+                "mock": False,
+                "connected": False,
+                "connection_state": "disconnected",
+                "detail": sanitize_secret_text(exc, (self._token,)),
+            }
+        state = resources["state"]
+        return {
+            "vmid": vmid,
+            "status": "healthy" if state == "running" else state,
+            "state": state,
+            "mock": False,
+            "connected": True,
+            "connection_state": "connected",
+            "resources": resources,
+            "detail": f"VM {vmid} is {state} on Proxmox.",
+        }
+
+    def recovery_plan(
+        self, node: str | None, vmid: int, snapname: str
+    ) -> dict:
+        """Read-only recovery check: does the snapshot exist?
+
+        Executes nothing. Rollback itself stays an approval-gated
+        operation; this only reports whether recovery is possible
+        and the steps a second person would approve.
+        """
+        snapname = _validate_snapshot_name(snapname)
+        snapshots = self.list_snapshots(node, vmid)
+        names = [
+            str(item.get("name"))
+            for item in snapshots or []
+            if isinstance(item, dict)
+        ]
+        try:
+            state = self.vm_resources(node, vmid)["state"]
+        except Exception:
+            state = "unknown"
+        available = snapname in names
+        return {
+            "vmid": vmid,
+            "snapshot": snapname,
+            "snapshot_available": available,
+            "snapshots": names,
+            "vm_state": state,
+            "mock": False,
+            "connected": True,
+            "connection_state": "connected",
+            "requires_approval": True,
+            "steps": [
+                "Request rollback_snapshot for this VM and snapshot.",
+                "A second person approves; the requester cannot.",
+                "After rollback, verify endpoint agents report to "
+                "the monitor and the isolation check passes.",
+            ],
+            "detail": (
+                f"Snapshot {snapname!r} exists; recovery can be "
+                "requested."
+                if available else
+                f"Snapshot {snapname!r} does not exist on VM "
+                f"{vmid}; recovery to it is not possible."
+            ),
+        }
+
     def create_snapshot(
         self,
         node: str | None,
@@ -715,6 +888,10 @@ _OPERATION_PARAMS: dict[str, tuple[set[str], set[str]]] = {
     "start_vm": ({"vmid"}, {"node"}),
     "stop_vm": ({"vmid"}, {"node"}),
     "shutdown_vm": ({"vmid"}, {"node", "timeout"}),
+    "reboot_vm": ({"vmid"}, {"node"}),
+    "suspend_vm": ({"vmid"}, {"node"}),
+    "resume_vm": ({"vmid"}, {"node"}),
+    "update_vm_config": ({"vmid", "config"}, {"node"}),
     "delete_vm": ({"vmid"}, {"node"}),
     "create_snapshot": ({"vmid", "snapname"}, {"node", "description"}),
     "rollback_snapshot": ({"vmid", "snapname"}, {"node"}),
@@ -799,8 +976,18 @@ def _validate_operation_params(action: str, params: Any) -> dict:
             )
         if "full" in cleaned and not isinstance(cleaned["full"], bool):
             raise ProxmoxValidationError("full must be true or false")
-    if action == "create_vm":
+    if action in ("create_vm", "update_vm_config"):
         cleaned["config"] = _validate_vm_config(cleaned["config"])
+    if action == "update_vm_config":
+        refused = [key for key in cleaned["config"]
+                   if key.startswith("net")
+                   or key.startswith("ipconfig")
+                   or key in {"ciuser", "sshkeys", "template"}]
+        if refused:
+            raise ProxmoxValidationError(
+                "VM config update refuses network/identity keys: "
+                + ", ".join(sorted(refused))
+            )
     if "timeout" in cleaned and cleaned["timeout"] is not None:
         timeout = cleaned["timeout"]
         if (
@@ -938,17 +1125,29 @@ class ProxmoxOperations:
         requester = str(requester or "").strip()
         if not requester:
             raise ProxmoxValidationError("requester must not be empty")
-        request_id = f"PX-{uuid.uuid4().hex[:8].upper()}"
-        with self._db:
-            self._db.execute(
-                "INSERT INTO proxmox_operations (request_id, action, "
-                "params_json, requester, status, created) "
-                "VALUES (?, ?, ?, ?, 'pending', ?)",
-                (
-                    request_id, action,
-                    json.dumps(cleaned, sort_keys=True),
-                    requester, _now_text(),
-                ),
+        # 12 hex characters plus a retry: a primary-key clash must
+        # never lose an operation request.
+        request_id = ""
+        for _attempt in range(5):
+            request_id = f"PX-{uuid.uuid4().hex[:12].upper()}"
+            try:
+                with self._db:
+                    self._db.execute(
+                        "INSERT INTO proxmox_operations (request_id, "
+                        "action, params_json, requester, status, "
+                        "created) VALUES (?, ?, ?, ?, 'pending', ?)",
+                        (
+                            request_id, action,
+                            json.dumps(cleaned, sort_keys=True),
+                            requester, _now_text(),
+                        ),
+                    )
+                break
+            except sqlite3.IntegrityError:
+                continue
+        else:  # pragma: no cover - five clashes in a row
+            raise ProxmoxUnavailable(
+                "could not allocate a unique operation request id"
             )
         self._audit(requester, "proxmox_requested", request_id,
                     "success", action)
@@ -1013,6 +1212,16 @@ class ProxmoxOperations:
         if action == "shutdown_vm":
             return self.client.shutdown_vm(
                 node, params["vmid"], timeout=params.get("timeout")
+            )
+        if action == "reboot_vm":
+            return self.client.reboot_vm(node, params["vmid"])
+        if action == "suspend_vm":
+            return self.client.suspend_vm(node, params["vmid"])
+        if action == "resume_vm":
+            return self.client.resume_vm(node, params["vmid"])
+        if action == "update_vm_config":
+            return self.client.update_vm_config(
+                node, params["vmid"], params["config"]
             )
         if action == "create_snapshot":
             return self.client.create_snapshot(
@@ -1083,10 +1292,409 @@ class ProxmoxOperations:
                 "detail": "Proxmox is not configured.",
                 "mock": False,
                 "connected": False,
+                "connection_state": "disconnected",
+                "configured": False,
             }
-        return self.client.health()
+        entry = self.client.health()
+        entry.setdefault(
+            "connection_state",
+            "connected" if entry.get("connected") else "disconnected",
+        )
+        entry["configured"] = True
+        return entry
 
     def list_vms(self, node: str | None = None) -> Any:
         if self.client is None:
             raise ProxmoxUnavailable("Proxmox is not configured.")
         return self.client.list_vms(node)
+
+    def vm_health(self, node: str | None, vmid: int) -> dict:
+        """Per-VM health; disconnected is explicit, never healthy."""
+        if self.client is None:
+            return {
+                "vmid": vmid,
+                "status": "unavailable",
+                "state": "unknown",
+                "mock": False,
+                "connected": False,
+                "connection_state": "disconnected",
+                "configured": False,
+                "detail": "Proxmox is not configured.",
+            }
+        return self.client.vm_health(node, vmid)
+
+    def vm_resources(self, node: str | None, vmid: int) -> dict:
+        if self.client is None:
+            raise ProxmoxUnavailable("Proxmox is not configured.")
+        return self.client.vm_resources(node, vmid)
+
+    def recovery_plan(
+        self, node: str | None, vmid: int, snapname: str
+    ) -> dict:
+        if self.client is None:
+            return {
+                "vmid": vmid,
+                "snapshot": snapname,
+                "snapshot_available": False,
+                "snapshots": [],
+                "vm_state": "unknown",
+                "mock": False,
+                "connected": False,
+                "connection_state": "disconnected",
+                "configured": False,
+                "requires_approval": True,
+                "steps": [],
+                "detail": (
+                    "Proxmox is not configured, so snapshot "
+                    "availability cannot be checked."
+                ),
+            }
+        return self.client.recovery_plan(node, vmid, snapname)
+
+
+# ---------------------------------------------------------------------
+# Labelled mock client (development/tests; no hypervisor)
+# ---------------------------------------------------------------------
+
+
+class MockProxmoxClient:
+    """In-memory stand-in with the real client's interface.
+
+    Clearly labelled: ``mock`` is true and health always reports
+    ``connection_state: disconnected`` because no hypervisor is
+    connected. Lifecycle and snapshot rules mirror the real client
+    so callers can be tested honestly: duplicate VMIDs/names and
+    duplicate snapshot names on one VM are refused, and every
+    snapshot gets a unique id (the same snapshot name on two VMs,
+    or re-created after deletion, never collides).
+    """
+
+    name = "proxmox"
+    mock = True
+
+    def __init__(self, node: str = "mock-node") -> None:
+        self.node = _validate_node(node)
+        self._vms: dict[int, dict] = {}
+        self._snapshot_counter = 0
+        self._lock = threading.RLock()
+
+    def __repr__(self) -> str:
+        return f"MockProxmoxClient(node={self.node!r}, mock=True)"
+
+    def health(self) -> dict:
+        return {
+            "name": self.name,
+            "status": "not_connected",
+            "detail": (
+                "Mock Proxmox: no hypervisor is connected. VM "
+                "records are in-memory planning data only."
+            ),
+            "mock": True,
+            "connected": False,
+            "connection_state": "disconnected",
+            "configured": False,
+            "node": self.node,
+        }
+
+    status = health
+
+    def version(self) -> dict:
+        return {"release": "mock", "version": "mock"}
+
+    def nodes(self) -> list[dict]:
+        return [{"node": self.node, "status": "mock", "mock": True}]
+
+    def node_status(self, node: str | None = None) -> dict:
+        self._check_node(node)
+        return {"node": self.node, "mock": True, "uptime": 0}
+
+    def node_resources(self, node: str | None = None) -> dict:
+        self._check_node(node)
+        return {
+            "node": self.node,
+            "cpu_cores": None,
+            "memory_total_mb": None,
+            "memory_used_mb": None,
+            "disk_total_gb": None,
+            "disk_used_gb": None,
+            "mock": True,
+            "connected": False,
+            "connection_state": "disconnected",
+        }
+
+    def _check_node(self, node: str | None) -> None:
+        if node is not None and _validate_node(node) != self.node:
+            raise ProxmoxNotFound(
+                f"mock node {node!r} does not exist", status=404)
+
+    def _require(self, node: str | None, vmid: Any) -> dict:
+        self._check_node(node)
+        vmid = _validate_vmid(vmid)
+        vm = self._vms.get(vmid)
+        if vm is None:
+            raise ProxmoxNotFound(
+                f"mock VM {vmid} does not exist", status=404)
+        return vm
+
+    @staticmethod
+    def _public(vm: dict) -> dict:
+        return {
+            "vmid": vm["vmid"],
+            "name": vm["name"],
+            "status": vm["state"],
+            "state": vm["state"],
+            "cpus": vm["config"].get("cores"),
+            "maxmem": (vm["config"].get("memory") or 0) * 1024 * 1024,
+            "mem": 0,
+            "maxdisk": int((vm["config"].get("disk_gb") or 0)
+                           * 1024 ** 3),
+            "uptime": 0,
+            "mock": True,
+        }
+
+    def list_vms(self, node: str | None = None) -> list[dict]:
+        self._check_node(node)
+        with self._lock:
+            return [self._public(self._vms[vmid])
+                    for vmid in sorted(self._vms)]
+
+    def vm_status(self, node: str | None, vmid: int) -> dict:
+        with self._lock:
+            return self._public(self._require(node, vmid))
+
+    def vm_config(self, node: str | None, vmid: int) -> dict:
+        with self._lock:
+            return dict(self._require(node, vmid)["config"])
+
+    def vm_resources(self, node: str | None, vmid: int) -> dict:
+        with self._lock:
+            vm = self._require(node, vmid)
+            resources = _vm_resources(self._public(vm), vm["vmid"])
+            resources["mock"] = True
+            resources["connected"] = False
+            resources["connection_state"] = "disconnected"
+            return resources
+
+    def vm_health(self, node: str | None, vmid: int) -> dict:
+        try:
+            resources = self.vm_resources(node, vmid)
+        except Exception as exc:
+            return {
+                "vmid": vmid, "status": "unavailable",
+                "state": "unknown", "mock": True, "connected": False,
+                "connection_state": "disconnected",
+                "detail": sanitize_secret_text(exc),
+            }
+        return {
+            "vmid": vmid,
+            "status": "not_connected",
+            "state": resources["state"],
+            "mock": True,
+            "connected": False,
+            "connection_state": "disconnected",
+            "resources": resources,
+            "detail": "Mock VM record only; no hypervisor connected.",
+        }
+
+    def create_vm(self, node: str | None, vmid: int,
+                  config: dict) -> dict:
+        self._check_node(node)
+        vmid = _validate_vmid(vmid)
+        cleaned = _validate_vm_config(config)
+        with self._lock:
+            if vmid in self._vms:
+                raise ProxmoxValidationError(
+                    f"VMID {vmid} already exists")
+            name = cleaned.get("name") or f"mock-vm-{vmid}"
+            if any(vm["name"] == name for vm in self._vms.values()):
+                raise ProxmoxValidationError(
+                    f"a VM named {name!r} already exists")
+            self._vms[vmid] = {
+                "vmid": vmid, "name": name, "state": "stopped",
+                "config": {**cleaned, "name": name},
+                "snapshots": {},
+            }
+            return self._public(self._vms[vmid])
+
+    def clone_vm(self, node: str | None, template_vmid: int,
+                 newid: int, name: str, full: bool = True) -> dict:
+        with self._lock:
+            template = self._require(node, template_vmid)
+            config = dict(template["config"])
+            config["name"] = name
+            return self.create_vm(node, newid, config)
+
+    def _transition(self, node, vmid, allowed, new_state, verb):
+        with self._lock:
+            vm = self._require(node, vmid)
+            if vm["state"] not in allowed:
+                raise ProxmoxError(
+                    f"VM {vm['name']!r} is {vm['state']}; it cannot "
+                    f"be {verb}")
+            vm["state"] = new_state
+            return self._public(vm)
+
+    def start_vm(self, node: str | None, vmid: int) -> dict:
+        return self._transition(
+            node, vmid, ("stopped", "suspended"), "running", "started")
+
+    def stop_vm(self, node: str | None, vmid: int) -> dict:
+        return self._transition(
+            node, vmid, ("running", "paused", "suspended"),
+            "stopped", "stopped")
+
+    def shutdown_vm(self, node: str | None, vmid: int,
+                    timeout: int | None = None) -> dict:
+        return self._transition(
+            node, vmid, ("running",), "stopped", "shut down")
+
+    def reboot_vm(self, node: str | None, vmid: int) -> dict:
+        return self._transition(
+            node, vmid, ("running",), "running", "rebooted")
+
+    def suspend_vm(self, node: str | None, vmid: int) -> dict:
+        return self._transition(
+            node, vmid, ("running",), "suspended", "suspended")
+
+    def resume_vm(self, node: str | None, vmid: int) -> dict:
+        return self._transition(
+            node, vmid, ("suspended", "paused"), "running", "resumed")
+
+    def delete_vm(self, node: str | None, vmid: int) -> dict:
+        with self._lock:
+            vm = self._require(node, vmid)
+            if vm["state"] == "running":
+                raise ProxmoxError(
+                    f"VM {vm['name']!r} is running; stop it before "
+                    "deleting")
+            del self._vms[vm["vmid"]]
+            return {"vmid": vm["vmid"], "name": vm["name"],
+                    "deleted": True, "mock": True}
+
+    def update_vm_config(self, node: str | None, vmid: int,
+                         config: dict) -> dict:
+        cleaned = _validate_vm_config(config)
+        refused = [key for key in cleaned
+                   if key.startswith("net")
+                   or key.startswith("ipconfig")
+                   or key in {"ciuser", "sshkeys", "template"}]
+        if refused:
+            raise ProxmoxValidationError(
+                "VM config update refuses network/identity keys: "
+                + ", ".join(sorted(refused)))
+        with self._lock:
+            vm = self._require(node, vmid)
+            vm["config"].update(cleaned)
+            if "name" in cleaned:
+                vm["name"] = cleaned["name"]
+            return dict(vm["config"])
+
+    # -- snapshots ---------------------------------------------------
+
+    def list_snapshots(self, node: str | None, vmid: int) -> list[dict]:
+        with self._lock:
+            vm = self._require(node, vmid)
+            return [dict(item) for item in vm["snapshots"].values()]
+
+    snapshot_list = list_snapshots
+
+    def create_snapshot(self, node: str | None, vmid: int,
+                        snapname: str,
+                        description: str = "") -> dict:
+        snapname = _validate_snapshot_name(snapname)
+        with self._lock:
+            vm = self._require(node, vmid)
+            if snapname in vm["snapshots"]:
+                raise ProxmoxValidationError(
+                    f"VM {vm['name']!r} already has a snapshot "
+                    f"named {snapname!r}")
+            self._snapshot_counter += 1
+            record = {
+                # Unique across VMs and across delete/re-create:
+                # never derived from the name alone.
+                "snapshot_id": (
+                    f"SNAP-MOCK-{self._snapshot_counter:06d}"),
+                "id": f"SNAP-MOCK-{self._snapshot_counter:06d}",
+                "name": snapname,
+                "vmid": vm["vmid"],
+                "description": str(description or ""),
+                "state_at_snapshot": vm["state"],
+                "mock": True,
+            }
+            vm["snapshots"][snapname] = record
+            return dict(record)
+
+    def rollback_snapshot(self, node: str | None, vmid: int,
+                          snapname: str) -> dict:
+        snapname = _validate_snapshot_name(snapname)
+        with self._lock:
+            vm = self._require(node, vmid)
+            record = vm["snapshots"].get(snapname)
+            if record is None:
+                raise ProxmoxNotFound(
+                    f"snapshot {snapname!r} does not exist on VM "
+                    f"{vmid}", status=404)
+            vm["state"] = "stopped"
+            result = self._public(vm)
+            result.update(restored=True, snapshot=snapname,
+                          snapshot_id=record["snapshot_id"])
+            return result
+
+    def delete_snapshot(self, node: str | None, vmid: int,
+                        snapname: str) -> dict:
+        snapname = _validate_snapshot_name(snapname)
+        with self._lock:
+            vm = self._require(node, vmid)
+            record = vm["snapshots"].pop(snapname, None)
+            if record is None:
+                raise ProxmoxNotFound(
+                    f"snapshot {snapname!r} does not exist on VM "
+                    f"{vmid}", status=404)
+            return {"vmid": vmid, "snapshot": snapname,
+                    "snapshot_id": record["snapshot_id"],
+                    "deleted": True, "mock": True}
+
+    snapshot_create = create_snapshot
+    snapshot_rollback = rollback_snapshot
+    snapshot_delete = delete_snapshot
+
+    def recovery_plan(self, node: str | None, vmid: int,
+                      snapname: str) -> dict:
+        snapname = _validate_snapshot_name(snapname)
+        try:
+            snapshots = self.list_snapshots(node, vmid)
+            state = self.vm_resources(node, vmid)["state"]
+        except Exception as exc:
+            return {
+                "vmid": vmid, "snapshot": snapname,
+                "snapshot_available": False, "snapshots": [],
+                "vm_state": "unknown", "mock": True,
+                "connected": False,
+                "connection_state": "disconnected",
+                "requires_approval": True, "steps": [],
+                "detail": sanitize_secret_text(exc),
+            }
+        names = [item["name"] for item in snapshots]
+        return {
+            "vmid": vmid, "snapshot": snapname,
+            "snapshot_available": snapname in names,
+            "snapshots": names, "vm_state": state, "mock": True,
+            "connected": False, "connection_state": "disconnected",
+            "requires_approval": True,
+            "steps": [
+                "Request rollback_snapshot for this VM and snapshot.",
+                "A second person approves; the requester cannot.",
+                "After rollback, verify endpoint agents and "
+                "isolation in the real lab.",
+            ],
+            "detail": (
+                "Mock snapshot record only; no hypervisor connected."
+            ),
+        }
+
+    def task_status(self, node: str | None, upid: str) -> dict:
+        self._check_node(node)
+        return {"status": "stopped", "exitstatus": "OK", "mock": True}
+
+    def wait_task(self, node: str | None, upid: str, **kwargs) -> dict:
+        return self.task_status(node, upid)

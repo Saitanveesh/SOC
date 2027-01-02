@@ -551,6 +551,8 @@ def reconstruct(
             bucket["count"] += 1
             for record in (first, second):
                 rid = _record_id(record)
+                if rid and rid not in bucket.get("_all_event_ids", set()):
+                    bucket.setdefault("_all_event_ids", set()).add(rid)
                 if rid and rid not in bucket["event_ids"] \
                         and len(bucket["event_ids"]) < 10:
                     bucket["event_ids"].append(rid)
@@ -581,6 +583,10 @@ def reconstruct(
                      + ". Timing and user matches suggest a link but do "
                        "not confirm one",
             "event_ids": bucket["event_ids"],
+            "event_id_total": len(bucket.get("_all_event_ids", set())),
+            "event_ids_truncated": len(
+                bucket.get("_all_event_ids", set()))
+            > len(bucket["event_ids"]),
             "evidence_event_ids": [],
             "count": bucket["count"], "ports": [], "protocols": [],
             "first_seen": None, "last_seen": None,
@@ -864,3 +870,160 @@ def reconstruction_markdown(report: dict) -> str:
             lines.append(f"- {note}")
         lines.append("")
     return "\n".join(lines)
+
+
+def incident_visualization_data(report: dict) -> dict:
+    """Affected nodes/edges of a reconstruction, ready to render.
+
+    Nodes/edges come only from the reconstruction report (which
+    itself comes only from stored records). Missing telemetry is
+    returned as unavailable gaps, never as invented nodes. Edge
+    styles distinguish observed, inferred-unconfirmed and unknown
+    (including future-dated/clock-skew edges).
+    """
+    if not isinstance(report, dict):
+        raise ValueError("report must be a reconstruction object")
+    display = {"observed": "observed", "configured": "registered",
+               "inferred": "inferred-unconfirmed",
+               "stale": "outdated", "unknown": "unknown"}
+    nodes = []
+    for node in report.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        nodes.append({
+            **node,
+            "affected": True,
+            "symbol": node.get("role") or "unknown",
+            "provenance_display": display.get(
+                str(node.get("provenance") or "unknown"), "unknown"),
+        })
+    edges = []
+    for edge in report.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        label = display.get(str(edge.get("provenance") or "unknown"),
+                            "unknown")
+        edges.append({
+            **edge,
+            "incident_edge": True,
+            "style": label,
+            "provenance_display": label,
+            # Inferred/unknown edges are never confirmed, whatever
+            # a hand-built report claims.
+            "confirmed": bool(edge.get("confirmed"))
+            and edge.get("provenance") == "observed",
+        })
+    gaps = [{
+        "role": item.get("role"), "expected": item.get("expected"),
+        "status": "unavailable",
+        "provenance_display": "unavailable",
+        "basis": item.get("basis"),
+    } for item in (report.get("missing_telemetry") or [])
+        if isinstance(item, dict)]
+    return {
+        "incident_id": report.get("incident_id"),
+        "nodes": nodes,
+        "node_ids": [n.get("id") for n in nodes],
+        "edges": edges,
+        "affected_node_ids": [n.get("id") for n in nodes],
+        "affected_roles": (report.get("summary") or {}).get(
+            "affected_roles", []),
+        "unavailable_gaps": gaps,
+        "truncated": any(e.get("event_ids_truncated") for e in edges),
+        "legend": {
+            "edge_styles": {
+                "observed": "solid: stored record names both roles",
+                "registered": "dashed: configured only",
+                "inferred-unconfirmed": "dotted: timing/user "
+                                        "inference, not confirmed",
+                "outdated": "faded: stale observation",
+                "unavailable": "grey: telemetry missing",
+                "unknown": "grey: cannot be checked here",
+            },
+        },
+        "basis": "reconstruction report only; no node or edge "
+                 "invented for missing telemetry",
+    }
+
+
+def verify_reconstruction(report: dict, *, now: Any = None) -> dict:
+    """Check a reconstruction report for internal honesty.
+
+    Verifies timeline ordering, that confirmed edges are observed
+    with evidence ids, inferred edges are unconfirmed, future-dated
+    entries are not labelled observed, and summary counts match the
+    body. Returns per-check results; a failed check names the
+    offending ids. This verifies the report, not the incident.
+    """
+    if not isinstance(report, dict):
+        raise ValueError("report must be a reconstruction object")
+    moment = _parse_time(now) or datetime.now(timezone.utc)
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str,
+              offenders: list | None = None) -> None:
+        checks.append({"check": name, "passed": bool(ok),
+                       "detail": detail,
+                       "offenders": offenders or []})
+
+    timeline = [t for t in (report.get("timeline") or [])
+                if isinstance(t, dict)]
+    stamps = [_parse_time(t.get("timestamp")) for t in timeline]
+    dated = [s for s in stamps if s is not None]
+    check("timeline_sorted", dated == sorted(dated),
+          "dated timeline entries are in time order")
+    future_observed = [
+        t.get("id") for t in timeline
+        if _parse_time(t.get("timestamp")) is not None
+        and _parse_time(t.get("timestamp")) > moment
+        and t.get("provenance") == "observed"]
+    check("future_not_observed", not future_observed,
+          "future-dated entries are clock skew, not observed",
+          future_observed)
+    edges = [e for e in (report.get("edges") or [])
+             if isinstance(e, dict)]
+    bad_confirmed = [
+        e.get("id") for e in edges if e.get("confirmed")
+        and (e.get("provenance") != "observed"
+             or not (e.get("evidence_event_ids")
+                     or e.get("event_ids")))]
+    check("confirmed_edges_evidenced", not bad_confirmed,
+          "confirmed edges are observed and cite stored events",
+          bad_confirmed)
+    bad_inferred = [e.get("id") for e in edges
+                    if e.get("provenance") == "inferred"
+                    and e.get("confirmed")]
+    check("inferred_never_confirmed", not bad_inferred,
+          "inferred edges are unconfirmed", bad_inferred)
+    summary = report.get("summary") or {}
+    mismatches = []
+    expected_counts = {
+        "timeline_count": len(timeline),
+        "confirmed_edge_count": sum(1 for e in edges
+                                    if e.get("confirmed")),
+        "inferred_edge_count": sum(
+            1 for e in edges if e.get("provenance") == "inferred"),
+        "missing_telemetry_count": len(
+            report.get("missing_telemetry") or []),
+    }
+    for key, expected in expected_counts.items():
+        if key in summary and summary[key] != expected:
+            mismatches.append(
+                f"{key}: summary {summary[key]} != body {expected}")
+    check("summary_counts_match", not mismatches,
+          "summary counts match the report body", mismatches)
+    nodes = [n for n in (report.get("nodes") or [])
+             if isinstance(n, dict)]
+    bad_nodes = [n.get("id") for n in nodes
+                 if n.get("provenance") == "observed"
+                 and n.get("last_seen") is None]
+    check("observed_nodes_have_last_seen", not bad_nodes,
+          "observed affected nodes carry a last-seen time", bad_nodes)
+    return {
+        "verified": all(c["passed"] for c in checks),
+        "checks": checks,
+        "passed": sum(1 for c in checks if c["passed"]),
+        "failed": sum(1 for c in checks if not c["passed"]),
+        "basis": "internal consistency of the report only; this "
+                 "does not prove the incident happened as shown",
+    }

@@ -46,7 +46,8 @@ from pathlib import Path
 from typing import Any
 
 from .twin_entities import (
-    EntityStore, map_event_to_asset, parse_time, time_text,
+    EntityStore, compare_states, map_event_to_asset, parse_time,
+    provenance_display, representation_summary, time_text,
 )
 
 _SCHEMA = """
@@ -158,7 +159,8 @@ class SyncEngine:
             raise ValueError("events must be a list of event objects")
         report = {"applied": 0, "duplicates": 0, "rejected": 0,
                   "unattributed": 0, "conflicts": [], "errors": [],
-                  "transitions": [], "cursor": None, "state_hash": None}
+                  "transitions": [], "cursor": None, "state_hash": None,
+                  "clock_skew": 0, "future_dated_event_ids": []}
         moment = parse_time(now) or datetime.now(timezone.utc)
         new_rows: list[tuple] = []
         with self.store.lock, self.store.batch():
@@ -182,6 +184,15 @@ class SyncEngine:
                     report["errors"].append(
                         {"event_id": event_id, "error": str(exc)})
                     continue
+                stamp_value = event.get("timestamp") or event.get("time")
+                parsed_stamp = parse_time(stamp_value)
+                if parsed_stamp is not None and (
+                        parsed_stamp - moment).total_seconds() > 300:
+                    # Future-dated telemetry is recorded as clock
+                    # skew and stored unconfirmed (entity layer),
+                    # never as observed present state.
+                    report["clock_skew"] += 1
+                    report["future_dated_event_ids"].append(event_id)
                 self._applied.add(event_id)
                 stamp = event.get("timestamp") or event.get("time")
                 seq = event.get("seq", event.get("rowid"))
@@ -245,7 +256,7 @@ class SyncEngine:
             if not spec.get("entity_type"):
                 raise ValueError("upsert_entity needs entity_type")
             self._upsert_tracked(spec, source, provenance, stamp,
-                                 report)
+                                 report, now=moment)
             return "applied"
         if op == "upsert_relationship" or (
                 not op and event.get("source_id")
@@ -257,7 +268,8 @@ class SyncEngine:
                 str(event["target_id"]),
                 dict(event.get("attributes") or {}),
                 source=source, provenance=provenance,
-                confidence=event.get("confidence"), timestamp=stamp)
+                confidence=event.get("confidence"), timestamp=stamp,
+                now=moment)
             if result.get("tombstoned_endpoint"):
                 return "unattributed"
             return "applied"
@@ -291,11 +303,12 @@ class SyncEngine:
         self._upsert_tracked(
             {"entity_type": entity["type"],
              "entity_id": entity["id"], "attributes": attrs},
-            source, provenance, stamp, report)
+            source, provenance, stamp, report, now=moment)
         return "applied"
 
     def _upsert_tracked(self, spec: dict, source: str, provenance: str,
-                        stamp: Any, report: dict) -> dict:
+                        stamp: Any, report: dict,
+                        now: Any = None) -> dict:
         entity_id = spec.get("entity_id")
         if not entity_id and spec.get("natural_key"):
             from .twin_entities import entity_id_for
@@ -310,7 +323,8 @@ class SyncEngine:
             source=str(spec.get("source") or source),
             provenance=str(spec.get("provenance") or provenance),
             confidence=spec.get("confidence"),
-            timestamp=stamp, detail=False)
+            timestamp=stamp, detail=False,
+            now=now if now is not None else stamp)
         report["conflicts"].extend(result["conflicts"])
         after = result["entity"]
         if before is None and entity_id is None:
@@ -331,14 +345,15 @@ class SyncEngine:
     # -- collectors (read-only, fail-closed) -------------------------
     def _stamp_adapter(self, name: str, status: str, provenance: str,
                        detail: str, stamp: str,
-                       transitions: list) -> str:
+                       transitions: list, now: Any = None) -> str:
         report = {"conflicts": [], "transitions": transitions}
         result = self._upsert_tracked(
             {"entity_type": "service", "natural_key": f"name={name}",
              "attributes": {"name": name, "status": status,
                             "detail": detail, "adapter": True}},
             source=f"adapter:{name}", provenance=provenance,
-            stamp=stamp, report=report)
+            stamp=stamp, report=report,
+            now=now if now is not None else stamp)
         return result["entity"]["id"]
 
     def collect_adapter_health(self, health: Any, *,
@@ -385,7 +400,7 @@ class SyncEngine:
                     name, status, provenance,
                     str(entry.get("detail") or ""),
                     time_text(checked) if checked else stamp,
-                    transitions))
+                    transitions, now=moment))
         return {"status": "ok", "stamped": stamped,
                 "transitions": transitions, "provenance": "observed"
                 if stamped else "unknown"}
@@ -481,7 +496,8 @@ class SyncEngine:
                     self.store.upsert_relationship(
                         result["entity"]["id"], "hosted_on", hyper_id,
                         {"node": name}, source="proxmox",
-                        provenance="observed", timestamp=stamp)
+                        provenance="observed", timestamp=stamp,
+                        now=stamp)
         return {"status": "ok", "entities": entity_ids,
                 "transitions": transitions,
                 "conflicts": report["conflicts"],
@@ -570,7 +586,7 @@ class SyncEngine:
                             agent_entity_id, "monitors",
                             match["entity_id"], {"agent_status": status},
                             source="wazuh", provenance="observed",
-                            timestamp=stamp)
+                            timestamp=stamp, now=stamp)
         return {"status": "ok", "entities": entity_ids,
                 "transitions": transitions,
                 "conflicts": report["conflicts"],
@@ -583,8 +599,9 @@ class SyncEngine:
         """Report conflicts/missing/stale/disconnected/unknown entities."""
         threshold = self.stale_after_seconds \
             if stale_after_seconds is None else stale_after_seconds
-        entities = self.store.list_entities(
+        page = self.store.list_entities_page(
             now=now, stale_after_seconds=threshold, limit=10000)
+        entities = page["entities"]
         live_ids = {e["id"] for e in entities}
         tombstones = set(self.store.state()["tombstone_ids"])
         expected = [str(x) for x in (expected_ids or [])]
@@ -597,7 +614,20 @@ class SyncEngine:
             in _DISCONNECTED]
         unknown = [e["id"] for e in entities
                    if e["provenance"] == "unknown"]
+        displays: dict[str, int] = {}
+        for entity in entities:
+            label = provenance_display(entity, now, threshold)
+            displays[label] = displays.get(label, 0) + 1
         return {
+            "truncated": page["truncated"],
+            "entity_total": page["total"],
+            "provenance_display_counts": displays,
+            "unavailable": [e["id"] for e in entities
+                            if provenance_display(e, now, threshold)
+                            == "unavailable"],
+            "outdated": stale,
+            "representation": representation_summary(
+                self.store, now=now, stale_after_seconds=threshold),
             "generated_at": time_text(parse_time(now)
                                       or datetime.now(timezone.utc)),
             "entity_count": len(entities),
@@ -676,6 +706,28 @@ class SyncEngine:
         return {"snapshot_id": row[0], "parent_id": row[1],
                 "created_at": row[2], "label": row[3],
                 "state_hash": row[4], "state": json.loads(row[5])}
+
+    def compare_snapshots(self, before_id: str,
+                          after_id: str) -> dict:
+        """Before/after comparison of two saved snapshots."""
+        before = self.get_snapshot(before_id)
+        after = self.get_snapshot(after_id)
+        if before is None:
+            raise ValueError(f"snapshot {before_id!r} does not exist")
+        if after is None:
+            raise ValueError(f"snapshot {after_id!r} does not exist")
+        result = compare_states(before["state"], after["state"])
+        result["from_snapshot_id"] = before_id
+        result["to_snapshot_id"] = after_id
+        return result
+
+    def configuration_drift(self, registered: Any, *,
+                            now: Any = None) -> dict:
+        """Registered baseline vs current observed twin drift."""
+        from .exposure import configuration_drift
+        return configuration_drift(
+            registered, self.store, now=now,
+            stale_after_seconds=self.stale_after_seconds)
 
     def prune_snapshots(self, retention: int) -> int:
         """Keep the newest ``retention`` snapshots; return pruned count."""

@@ -80,5 +80,45 @@
     "Create fictional local accounts by hand as the instructor directs; setup scripts only print the steps.",
     "Install approved applications only from the verified offline package.",
     "Never copy real personal or college documents onto a training workstation."
+  ],
+  "environment_profile_ids": [
+    "employee-workstation",
+    "windows11-victim",
+    "ubuntu-victim"
+  ],
+  "fictional_groups": [
+    "Training-Finance-Example",
+    "Training-Operations-Example",
+    "Training-ITSupport-Example"
+  ],
+  "document_templates": [
+    {
+      "name": "Training welcome note",
+      "folder": "Documents/Training",
+      "format": "txt",
+      "fictional": true,
+      "label": "FICTIONAL TRAINING DOCUMENT - invented data, not real."
+    },
+    {
+      "name": "Monthly summary example",
+      "folder": "Documents/Finance-Examples",
+      "format": "md",
+      "fictional": true,
+      "label": "FICTIONAL TRAINING DOCUMENT - invented amounts, not real."
+    },
+    {
+      "name": "Invoice register example",
+      "folder": "Documents/Finance-Examples",
+      "format": "csv",
+      "fictional": true,
+      "label": "FICTIONAL TRAINING DOCUMENT - invented invoices, not real."
+    },
+    {
+      "name": "Weekly checklist example",
+      "folder": "Documents/Operations-Examples",
+      "format": "md",
+      "fictional": true,
+      "label": "FICTIONAL TRAINING DOCUMENT - invented tasks, not real."
+    }
   ]
 }

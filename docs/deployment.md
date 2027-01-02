@@ -6,7 +6,7 @@ nothing else** — standard library only, no pip packages, no npm, no
 downloads at install or run time (see
 [deployment/package-manifest.txt](../deployment/package-manifest.txt)).
 
-**Honest status:** for the college lab, follow [lab-deployment-guide.md](lab-deployment-guide.md) step by step. This page covers the software install mechanics. It installs the platform software for local/demo
+**Honest status:** for the college lab, follow [monday-deployment.md](monday-deployment.md) for the first day (2027-01-04) and [lab-deployment-guide.md](lab-deployment-guide.md) step by step. This page covers the software install mechanics. It installs the platform software for local/demo
 use. It does **not** build the physical cyber range. Lab machines,
 network isolation and monitoring tools are a separate, later step —
 see the CONFIGURE checklist at the end. Nothing here may be applied to
@@ -80,6 +80,9 @@ as evidence.
 ```bash
 deployment/start.sh     # background, pid file + log in the data directory
 deployment/status.sh    # process state + /api/health check
+bash deployment/health-check.sh   # install verification + health endpoint;
+                                  # with SOC_CONFIG set, also platform
+                                  # verification and Proxmox/Wazuh health
 deployment/stop.sh      # graceful stop
 ```
 
@@ -114,8 +117,14 @@ python3 -m unittest discover -s tests -v    # automated tests (synthetic data)
 
 Verification checks Python, files, placeholders and health. Passing
 tests prove the software behaves as written; they do not prove the lab
-works. Lab acceptance checks ([tests/acceptance.md](../tests/acceptance.md))
+works. Lab acceptance checks ([tests/acceptance.md](../tests/acceptance.md),
+plus proposed T20–T28 in [monday-deployment.md](monday-deployment.md))
 remain not run until the physical pilot exists.
+
+The offline package manifest lists every repository file with its
+checksum, so it must be rebuilt by the lead after the final code lands
+and verified without `--dev` before it is carried into the lab; see
+[deployment/offline-package/README.md](../deployment/offline-package/README.md).
 
 ## CONFIGURE — physical lab checklist (later, gated)
 

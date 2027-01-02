@@ -56,7 +56,9 @@ class VmProfileTests(unittest.TestCase):
         self.assertEqual(
             {p["profile_id"] for p in profiles},
             {"windows11-victim", "ubuntu-victim",
-             "windows-server-training"})
+             "windows-server-training", "active-directory-lab",
+             "internal-web-server", "internal-dns-server",
+             "file-server", "employee-workstation"})
         for profile in profiles:
             self.assertEqual(validate_vm_profile(profile), [])
             self.assertEqual(profile["official_media"]["sha256"],
@@ -319,8 +321,9 @@ class OfflinePackageTests(unittest.TestCase):
         slots = read_json(OFFLINE / "package-slots.example.json")
         ids = {slot["slot_id"] for slot in slots["slots"]}
         self.assertEqual(ids, {
-            "wazuh", "suricata", "zeek", "sysmon", "windows-media",
-            "ubuntu-iso", "windows-server-media", "approved-apps"})
+            "proxmox", "kali", "wazuh", "suricata", "zeek", "sysmon",
+            "windows-media", "ubuntu-iso", "windows-server-media",
+            "approved-apps", "python", "opnsense"})
         for slot in slots["slots"]:
             self.assertEqual(slot["filename"], "CONFIGURE")
             self.assertEqual(slot["sha256"], "CONFIGURE")
@@ -349,17 +352,17 @@ class OfflinePackageTests(unittest.TestCase):
         self.assertIn("src/soc/profiles.py", paths)
         self.assertIn("scenarios/packs/index.json", paths)
         self.assertFalse(manifest["complete"])
-        self.assertEqual(len(manifest["missing_configure"]), 8)
+        self.assertEqual(len(manifest["missing_configure"]), 7)
         # Laboratory mode fails while slots are CONFIGURE.
         failures, warnings, checked = self.verify.verify_manifest(
             manifest, repo)
-        self.assertEqual(len(failures), 8)
+        self.assertEqual(len(failures), 7)
         self.assertEqual(checked, len(manifest["repo_files"]))
         # Development mode only warns.
         failures, warnings, _ = self.verify.verify_manifest(
             manifest, repo, dev=True)
         self.assertEqual(failures, [])
-        self.assertEqual(len(warnings), 8)
+        self.assertEqual(len(warnings), 12)
 
     def test_present_slot_and_zip_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

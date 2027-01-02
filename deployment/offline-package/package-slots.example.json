@@ -1,85 +1,125 @@
 {
-  "description": "One slot per installer or media file supplied from an official source. Copy this file locally, fill every CONFIGURE value, and never commit the filled copy or the files themselves.",
-  "slots": [
-    {
-      "slot_id": "wazuh",
-      "name": "Wazuh manager, indexer, dashboard and agent installers",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "suricata",
-      "name": "Suricata installer and approved rule set",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "zeek",
-      "name": "Zeek installer (later phase, if CPU and storage allow)",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "sysmon",
-      "name": "Sysmon installer and reviewed configuration",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "windows-media",
-      "name": "Windows 11 official installation media",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "ubuntu-iso",
-      "name": "Ubuntu official installation image",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "windows-server-media",
-      "name": "Windows Server official installation media",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    },
-    {
-      "slot_id": "approved-apps",
-      "name": "Approved desktop and training applications",
-      "required": true,
-      "source": "CONFIGURE",
-      "filename": "CONFIGURE",
-      "sha256": "CONFIGURE",
-      "local_path": "CONFIGURE",
-      "licence_note": "Official licensed source only. Record the licence in the private local inventory."
-    }
-  ]
+    "description": "One slot per installer or media file supplied from an official source. Copy this file locally, fill every CONFIGURE value, and never commit the filled copy or the files themselves. Required slots are the Windows-first pilot set; slots marked required false are later-phase or if-used items and must be filled before that phase or tool is used.",
+    "slots": [
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Proxmox VE official installer (victim host)",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "proxmox",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Kali Linux official image (attacker role)",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "kali",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Wazuh manager, indexer, dashboard and agent installers",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "wazuh",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Suricata installer and approved rule set",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "suricata",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Sysmon installer and reviewed configuration",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "sysmon",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Windows 11 official installation media",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "windows-media",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Approved desktop and training applications",
+            "required": true,
+            "sha256": "CONFIGURE",
+            "slot_id": "approved-apps",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Python 3.11 or newer offline installer (only if not already present and verified on the monitor)",
+            "required": false,
+            "sha256": "CONFIGURE",
+            "slot_id": "python",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "OPNsense official installer (only if used as the firewall)",
+            "required": false,
+            "sha256": "CONFIGURE",
+            "slot_id": "opnsense",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Zeek installer (later phase, if CPU and storage allow)",
+            "required": false,
+            "sha256": "CONFIGURE",
+            "slot_id": "zeek",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Ubuntu official installation image (later phase, Linux victim)",
+            "required": false,
+            "sha256": "CONFIGURE",
+            "slot_id": "ubuntu-iso",
+            "source": "CONFIGURE"
+        },
+        {
+            "filename": "CONFIGURE",
+            "licence_note": "Official licensed source only. Record the licence in the private local inventory.",
+            "local_path": "CONFIGURE",
+            "name": "Windows Server official installation media (later phase)",
+            "required": false,
+            "sha256": "CONFIGURE",
+            "slot_id": "windows-server-media",
+            "source": "CONFIGURE"
+        }
+    ]
 }
