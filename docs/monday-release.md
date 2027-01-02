@@ -12,7 +12,7 @@ first-deployment phases.
 | Item | Value |
 | --- | --- |
 | Version | 0.2.0 (`pyproject.toml`, `src/soc/__init__.py`) |
-| Main commit | Release merge commit, tagged `v0.2.0` |
+| Main commit | `ca69f97` (version 0.2.0) |
 | Automated tests | 1685 passing (1523 baseline + 162 new), full suite OK |
 | Runtime | Python 3.11+, standard library only, `dependencies = []` |
 | Install method | `PYTHONPATH=src` (deployment scripts set it). Do not `pip install` in the lab: the build-system setuptools requirement would need an index the isolated lab does not have. It is build-time only. |
